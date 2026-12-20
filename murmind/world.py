@@ -14,6 +14,7 @@ import numpy as np
 import warp as wp
 
 from murmind import metrics, sensing, skills
+from murmind.environment import Environment
 from murmind.skills import N_PARAMS, Skill, SkillParams
 
 
@@ -69,6 +70,9 @@ def contact_forces(
     k_drive: float,
     ground_damping: float,
     half_size: float,
+    boxes: wp.array(dtype=wp.vec4),
+    box_active: wp.array(dtype=int),
+    n_boxes: int,
     force: wp.array(dtype=wp.vec3),
 ):
     i = wp.tid()
@@ -88,6 +92,36 @@ def contact_forces(
                 fn = k_contact * pen - c_contact * wp.dot(v - vel[j], n)
                 if fn > 0.0:
                     f = f + n * fn
+    for b in range(n_boxes):
+        if box_active[b] != 0:
+            bx = boxes[b]
+            qx = wp.clamp(p[0], bx[0], bx[2])
+            qy = wp.clamp(p[1], bx[1], bx[3])
+            d = wp.vec3(p[0] - qx, p[1] - qy, 0.0)
+            dist = wp.length(d)
+            if dist > 1.0e-6:
+                n = d / dist
+                pen = ri - dist
+                if pen > 0.0:
+                    fn = k_contact * pen - c_contact * wp.dot(v, n)
+                    if fn > 0.0:
+                        f = f + n * fn
+            else:
+                # Center inside the box (an obstacle switched on under the agent): ease it out
+                # through the nearest face instead of a stiff contact impulse.
+                e0 = p[0] - bx[0]
+                e1 = bx[2] - p[0]
+                e2 = p[1] - bx[1]
+                e3 = bx[3] - p[1]
+                em = wp.min(wp.min(e0, e1), wp.min(e2, e3))
+                n = wp.vec3(0.0, 1.0, 0.0)
+                if em == e0:
+                    n = wp.vec3(-1.0, 0.0, 0.0)
+                elif em == e1:
+                    n = wp.vec3(1.0, 0.0, 0.0)
+                elif em == e2:
+                    n = wp.vec3(0.0, -1.0, 0.0)
+                f = f + n * (mass[i] * 20.0)
     for a in range(2):
         lo = p[a] - ri + half_size
         hi = half_size - (p[a] + ri)
@@ -118,9 +152,10 @@ def integrate(
 
 
 class World:
-    def __init__(self, cfg: WorldConfig, agents: AgentSpec):
+    def __init__(self, cfg: WorldConfig, agents: AgentSpec, env: Environment | None = None):
         wp.init()
         self.cfg = cfg
+        self.env = env = env or Environment()
         self.n = n = len(agents)
         d = cfg.device
         rng = np.random.default_rng(cfg.seed)
@@ -162,6 +197,21 @@ class World:
         self.sense_grid = wp.HashGrid(128, 128, 1, device=d)
         self.metrics = metrics.Metrics(n, d)
 
+        boxes = env.boxes if len(env.boxes) else np.zeros((1, 4), np.float32)
+        self.boxes = wp.array(boxes, dtype=wp.vec4, device=d)
+        self.box_active = wp.array(np.r_[env.active.astype(np.int32), 0][: max(1, len(env.boxes))], dtype=int, device=d)
+        self.n_boxes = len(env.boxes)
+        nf = env.fields
+        if nf is None:
+            self.field_dir = wp.zeros(1, dtype=wp.vec2, device=d)
+            self.field_dist = wp.zeros(1, dtype=float, device=d)
+            self.field_meta = (0.0, 0.0, 1.0, 1, 1)
+        else:
+            self.field_dir = wp.array(nf.direction.reshape(-1, 2), dtype=wp.vec2, device=d)
+            self.field_dist = wp.array(np.minimum(nf.distance, 1e9).reshape(-1), dtype=float, device=d)
+            self.field_meta = (float(nf.origin[0]), float(nf.origin[1]), float(nf.cell), nf.direction.shape[2], nf.direction.shape[1])
+        self.events: list[dict] = []  # environment changes, with their simulated time
+
         self.tick = 0
         self._observers: list = []  # e.g. recorders; called after every physics tick
         self.ticks_per_skill = cfg.physics_hz // cfg.skill_hz
@@ -188,12 +238,12 @@ class World:
         c = self.cfg
         self.sense_grid.build(self.pos, self.max_sense)
         wp.launch(sensing.find_neighbors, dim=self.n, inputs=[self.sense_grid.id, self.pos, self.n, self.sense_radius, self.k_nearest, c.neighbor_capacity, self.max_sense, self.nbr, self.nbr_dist, self.nbr_count], device=c.device)
-        wp.launch(skills.run_skills, dim=self.n, inputs=[self.pos, self.vel, self.heading, self.skill, self.params, self.nbr, self.nbr_dist, self.nbr_count, c.neighbor_capacity, c.half_size, c.seed * 1_000_003 + self.tick, self.v_des, self.status], device=c.device)
+        wp.launch(skills.run_skills, dim=self.n, inputs=[self.pos, self.vel, self.heading, self.skill, self.params, self.nbr, self.nbr_dist, self.nbr_count, c.neighbor_capacity, c.half_size, c.seed * 1_000_003 + self.tick, self.field_dir, self.field_dist, *self.field_meta, self.v_des, self.status], device=c.device)
 
     def _physics(self) -> None:
         c = self.cfg
         self.phys_grid.build(self.pos, 2.0 * self.max_radius)
-        wp.launch(contact_forces, dim=self.n, inputs=[self.phys_grid.id, self.pos, self.vel, self.radius, self.mass, self.v_des, self.max_radius, c.k_contact, c.c_contact, c.k_drive, c.ground_damping, c.half_size, self.force], device=c.device)
+        wp.launch(contact_forces, dim=self.n, inputs=[self.phys_grid.id, self.pos, self.vel, self.radius, self.mass, self.v_des, self.max_radius, c.k_contact, c.c_contact, c.k_drive, c.ground_damping, c.half_size, self.boxes, self.box_active, self.n_boxes, self.force], device=c.device)
         wp.launch(integrate, dim=self.n, inputs=[self.pos, self.vel, self.force, self.mass, self.dt], device=c.device)
 
     def step(self, n_ticks: int = 1) -> None:
@@ -204,6 +254,14 @@ class World:
             self.tick += 1
             for o in self._observers:
                 o.on_tick(self)
+
+    def set_box_active(self, index: int, active: bool) -> None:
+        """Switch an obstacle on or off during the run (the environment changes)."""
+        self.env.active[index] = active
+        a = self.box_active.numpy()
+        a[index] = int(active)
+        self.box_active.assign(a)
+        self.events.append({"time": self.time, "type": "box_active", "index": int(index), "active": bool(active)})
 
     def attach(self, observer) -> None:
         """Register an observer (e.g. a Recorder) whose `on_tick(world)` runs after every tick."""

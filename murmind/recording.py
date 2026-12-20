@@ -60,12 +60,14 @@ class Recorder:
     """
 
     def __init__(self, world, path: str | Path, fps: float = 25.0, fields=DEFAULT_FIELDS,
-                 chunk_frames: int = 64, info: dict | None = None):
+                 chunk_frames: int = 64, info: dict | None = None, extra: dict | None = None):
+        """extra: additional per-agent fields, name -> (callable returning an (N, ...) array, dtype)."""
         unknown = set(fields) - FIELDS.keys()
         assert not unknown, f"unknown fields {unknown}; available {list(FIELDS)}"
         self.world = world
         self.path = Path(path)
-        self.fields = tuple(fields)
+        self.extra = dict(extra or {})
+        self.fields = tuple(fields) + tuple(self.extra)
         self.every = max(1, round(world.cfg.physics_hz / fps))
         self.fps = world.cfg.physics_hz / self.every
         self.chunk_frames = chunk_frames
@@ -79,14 +81,19 @@ class Recorder:
         cfg = asdict(world.cfg)
         meta = {
             "format": FORMAT, "version": VERSION, "n_agents": world.n, "fps": self.fps,
-            "world": cfg, "fields": {f: {"dtype": np.dtype(FIELDS[f][0]).str, "shape": list(FIELDS[f][1])} for f in self.fields},
+            "world": cfg, "fields": {f: {"dtype": np.dtype(self._dtype(f)).str} for f in self.fields},
+            "environment": {"boxes": world.env.boxes.tolist(), "active": world.env.active.tolist()},
             "static": list(STATIC), "info": info or {},
         }
         self._zf.writestr("meta.json", json.dumps(meta, indent=1))
         for name in STATIC:
             a = getattr(world, name)
             self._zf.writestr(f"static/{name}.npy", _npy_bytes(a.numpy() if hasattr(a, "numpy") else np.asarray(a)))
+        self._t0 = world.time
         world.attach(self)
+
+    def _dtype(self, f):
+        return self.extra[f][1] if f in self.extra else FIELDS[f][0]
 
     # Called by World.step after each physics tick.
     def on_tick(self, world) -> None:
@@ -103,7 +110,8 @@ class Recorder:
             "status": lambda: w.status.numpy(),
         }
         for f in self.fields:
-            self._buf[f].append(get[f]().astype(FIELDS[f][0]))
+            fn = self.extra[f][0] if f in self.extra else get[f]
+            self._buf[f].append(np.asarray(fn()).astype(self._dtype(f)))
         self._times.append(w.time)
         self.n_frames += 1
         if len(self._times) >= self.chunk_frames:
@@ -125,7 +133,8 @@ class Recorder:
         if self._zf is None:
             return
         self._flush()
-        self._zf.writestr("index.json", json.dumps({"n_frames": self.n_frames, "chunks": self._chunks}))
+        events = [e for e in self.world.events if e["time"] >= self._t0]
+        self._zf.writestr("index.json", json.dumps({"n_frames": self.n_frames, "chunks": self._chunks, "events": events}))
         self._zf.close()
         self._zf = None
         self.world.detach(self)
@@ -149,8 +158,11 @@ class Recording:
         assert self.meta["version"] <= VERSION, f"recording version {self.meta['version']} is newer than this reader"
         self.fields = tuple(self.meta["fields"])
         self.static = {s: _npy_load(self._zf, f"static/{s}.npy") for s in self.meta["static"]}
+        self.events: list[dict] = []
         if "index.json" in names:
-            self._chunks = json.loads(self._zf.read("index.json"))["chunks"]
+            index = json.loads(self._zf.read("index.json"))
+            self._chunks = index["chunks"]
+            self.events = index.get("events", [])
         else:  # unfinished run: rebuild the index from the chunks that made it to disk
             self._chunks, start = [], 0
             ids = sorted({n.split("/")[1] for n in names if n.startswith("frames/") and n.endswith("/time.npy")})
@@ -172,6 +184,18 @@ class Recording:
     @property
     def half_size(self) -> float:
         return self.meta["world"]["half_size"]
+
+    @property
+    def boxes(self) -> np.ndarray:
+        return np.asarray(self.meta.get("environment", {}).get("boxes", []), np.float32).reshape(-1, 4)
+
+    def box_active_at(self, t: float) -> np.ndarray:
+        """Which obstacles are on at simulated time t, replaying the recorded events."""
+        a = np.asarray(self.meta.get("environment", {}).get("active", []), bool).copy()
+        for e in self.events:
+            if e["type"] == "box_active" and e["time"] <= t:
+                a[e["index"]] = e["active"]
+        return a
 
     def chunk(self, c: int) -> dict[str, np.ndarray]:
         if self._cached is None or self._cached[0] != c:

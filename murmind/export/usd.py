@@ -88,6 +88,19 @@ def to_usd(recording: str | Path | Recording, out: str | Path, stride: int = 1,
         w.CreateDisplayColorAttr([(0.35, 0.35, 0.38)])
         UsdGeom.XformCommonAPI(w).SetTranslate(Gf.Vec3d(*c))
         UsdGeom.XformCommonAPI(w).SetScale(Gf.Vec3f(*s))
+    t_first = float(rec.frame(0)["time"]) if rec.n_frames else 0.0
+    for b, (x0, y0, x1, y1) in enumerate(rec.boxes):
+        cube = UsdGeom.Cube.Define(stage, f"/World/Arena/obstacle_{b:04d}")
+        cube.CreateSizeAttr(2.0)
+        cube.CreateDisplayColorAttr([(0.62, 0.52, 0.38)])
+        hz = 1.0
+        UsdGeom.XformCommonAPI(cube).SetTranslate(Gf.Vec3d((x0 + x1) / 2, (y0 + y1) / 2, hz))
+        UsdGeom.XformCommonAPI(cube).SetScale(Gf.Vec3f((x1 - x0) / 2, (y1 - y0) / 2, hz))
+        vis = cube.CreateVisibilityAttr()
+        times = [0.0] + [e["time"] for e in rec.events if e["type"] == "box_active" and e["index"] == b]
+        for t in times:
+            on = rec.box_active_at(t)[b]
+            vis.Set(UsdGeom.Tokens.inherited if on else UsdGeom.Tokens.invisible, max(0.0, (t - t_first) * fps))
     UsdLux.DistantLight.Define(stage, "/World/Sun").CreateIntensityAttr(3000)
     UsdLux.DomeLight.Define(stage, "/World/Sky").CreateIntensityAttr(500)
 

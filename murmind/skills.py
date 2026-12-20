@@ -21,6 +21,7 @@ class Skill(IntEnum):
     FLOCK = 1  # params: w_align, w_cohere, w_separate, sep_dist, speed, noise, w_wall, -
     NAVIGATE = 2  # params: x, y, speed, tolerance
     FOLLOW = 3  # params: target agent id, distance, speed (target must be a current neighbor)
+    FIELD = 4  # params: field id, speed, w_separate, sep_dist, lane_bias, tolerance, noise, jam_noise
 
 
 class Status(IntEnum):
@@ -33,6 +34,7 @@ class Status(IntEnum):
 _FLOCK = wp.constant(int(Skill.FLOCK))
 _NAVIGATE = wp.constant(int(Skill.NAVIGATE))
 _FOLLOW = wp.constant(int(Skill.FOLLOW))
+_FIELD = wp.constant(int(Skill.FIELD))
 _RUNNING = wp.constant(int(Status.RUNNING))
 _DONE = wp.constant(int(Status.DONE))
 _FAILED = wp.constant(int(Status.FAILED))
@@ -72,6 +74,13 @@ def run_skills(
     capacity: int,
     half_size: float,
     seed: int,
+    field_dir: wp.array(dtype=wp.vec2),
+    field_dist: wp.array(dtype=float),
+    field_x0: float,
+    field_y0: float,
+    field_cell: float,
+    field_w: int,
+    field_h: int,
     v_des: wp.array(dtype=wp.vec3),
     status: wp.array(dtype=int),
 ):
@@ -127,6 +136,39 @@ def run_skills(
             gap = d - q[1]
             if d > 1.0e-6:
                 out = q[2] * wp.clamp(gap, -1.0, 1.0) * to / d
+    elif s == _FIELD:
+        # Map direction from the agent's own navigation field, plus local avoidance.
+        cx = wp.clamp(int((p[0] - field_x0) / field_cell), 0, field_w - 1)
+        cy = wp.clamp(int((p[1] - field_y0) / field_cell), 0, field_h - 1)
+        k = (int(q[0]) * field_h + cy) * field_w + cx
+        g2 = field_dir[k]
+        g = wp.vec3(g2[0], g2[1], 0.0)
+        if field_dist[k] < q[5]:
+            st = _DONE
+        else:
+            right = wp.vec3(g[1], -g[0], 0.0)
+            sep = wp.vec3(0.0, 0.0, 0.0)
+            lane = float(0.0)
+            slow = float(1.0)
+            base = i * capacity
+            for m in range(nbr_count[i]):
+                j = nbr[base + m]
+                d = nbr_dist[base + m]
+                rel = pos[j] - p
+                ahead = wp.dot(rel, g)
+                if d < q[3] and d > 1.0e-6:
+                    sep = sep - rel / (d * d)
+                    if ahead > 0.0:
+                        # Someone close in front: slow down; if they come toward us, keep right.
+                        slow = wp.min(slow, wp.max(0.2, (d - 0.5 * q[3]) / (0.5 * q[3])))
+                        if wp.dot(vel[j], g) < 0.0:
+                            lane = lane + 1.0
+            dirv = safe_normalize(g + q[2] * sep + q[4] * lane * right, h)
+            rng = wp.rand_init(seed, i)
+            # Heading noise grows when the agent is stuck, which breaks deadlocks in crowds.
+            stuck = wp.clamp(1.0 - wp.length(vel[i]) / wp.max(q[1], 1.0e-3), 0.0, 1.0)
+            ang = wp.atan2(dirv[1], dirv[0]) + (q[6] + q[7] * stuck) * (wp.randf(rng) - 0.5) * 2.0 * wp.pi
+            out = q[1] * slow * wp.vec3(wp.cos(ang), wp.sin(ang), 0.0)
     # STOP: zero velocity
 
     v_des[i] = out

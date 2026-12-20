@@ -11,7 +11,8 @@ from murmind.recording import Recording
 PALETTE = np.array([[42, 120, 181], [227, 120, 33], [77, 158, 82], [140, 140, 140]], np.uint8)
 
 
-def to_rerun(recording: str | Path | Recording, out: str | Path, stride: int = 1) -> Path:
+def to_rerun(recording: str | Path | Recording, out: str | Path, stride: int = 1, color_by: str | None = None) -> Path:
+    """color_by: name of an integer per-agent field to color by (default: type_id)."""
     import rerun as rr
 
     rec = recording if isinstance(recording, Recording) else Recording(recording)
@@ -23,10 +24,21 @@ def to_rerun(recording: str | Path | Recording, out: str | Path, stride: int = 1
     type_id = rec.static["type_id"].astype(np.int64)
     colors = PALETTE[np.minimum(type_id, len(PALETTE) - 1)]
     radii = rec.static["radius"].astype(np.float32)
+    boxes = rec.boxes
+    last_active = None
     for i, f in enumerate(rec):
         if i % stride:
             continue
-        rr.set_time("sim_time", duration=float(f["time"]))
+        t = float(f["time"])
+        rr.set_time("sim_time", duration=t)
+        if len(boxes):
+            act = rec.box_active_at(t)
+            if last_active is None or (act != last_active).any():
+                b = boxes[act]
+                rr.log("environment/obstacles", rr.Boxes2D(mins=b[:, :2], sizes=b[:, 2:] - b[:, :2], colors=[90, 90, 96]))
+                last_active = act
+        if color_by:
+            colors = PALETTE[np.minimum(f[color_by].astype(np.int64), len(PALETTE) - 1)]
         rr.log("swarm/agents", rr.Points2D(f["pos"], radii=radii, colors=colors))
         if "yaw" in f:
             yaw = f["yaw"].astype(np.float32)
