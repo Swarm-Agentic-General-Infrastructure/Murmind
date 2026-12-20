@@ -83,6 +83,8 @@ def run_skills(
     field_h: int,
     v_des: wp.array(dtype=wp.vec3),
     status: wp.array(dtype=int),
+    turn_rate: wp.array(dtype=float),
+    dt: float,
 ):
     i = wp.tid()
     p = pos[i]
@@ -171,6 +173,18 @@ def run_skills(
             out = q[1] * slow * wp.vec3(wp.cos(ang), wp.sin(ang), 0.0)
     # STOP: zero velocity
 
+    # Body dynamics: the heading turns toward the commanded direction at a limited rate, and
+    # the robot drives along its heading, slowing down while it is still turning. A robot
+    # that is told to stop keeps its heading.
+    speed = wp.length(out)
+    if speed > 1.0e-3:
+        want = out / speed
+        err = wp.atan2(h[0] * want[1] - h[1] * want[0], wp.dot(h, want))
+        step = wp.clamp(err, -turn_rate[i] * dt, turn_rate[i] * dt)
+        cs = wp.cos(step)
+        sn = wp.sin(step)
+        h = safe_normalize(wp.vec3(cs * h[0] - sn * h[1], sn * h[0] + cs * h[1], 0.0), h)
+        out = h * (speed * wp.max(0.0, wp.cos(err)))
     v_des[i] = out
     status[i] = st
-    heading[i] = safe_normalize(out, h)
+    heading[i] = h

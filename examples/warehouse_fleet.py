@@ -30,9 +30,9 @@ from warehouse import BLOCK, HALF, layout, spawn
 
 AMR, ARM, DOG, HUMANOID = 0, 1, 2, 3
 TYPE_NAMES = ["amr", "arm_amr", "dog", "humanoid"]
-# radius, mass, speed, sense radius, neighbors
-BODY = {AMR: (0.30, 20.0, 1.0, 3.0, 8), ARM: (0.35, 40.0, 0.7, 3.0, 8), DOG: (0.30, 15.0, 1.4, 6.0, 8),
-        HUMANOID: (0.28, 60.0, 0.8, 3.0, 8)}
+# radius, mass, speed, sense radius, neighbors, turn rate [rad/s]
+BODY = {AMR: (0.30, 20.0, 1.0, 3.0, 8, 2.5), ARM: (0.35, 40.0, 0.7, 3.0, 8, 1.5), DOG: (0.30, 15.0, 1.4, 6.0, 8, 4.0),
+        HUMANOID: (0.28, 60.0, 0.8, 3.0, 8, 3.0)}
 
 # Per-agent state codes, recorded for rendering.
 # AMR: 0 to pick, 1 to dock, 2 waiting for a handoff, 3 in a handoff
@@ -102,7 +102,8 @@ def main() -> None:
     pos[ia] = free[: len(ia)]
     pos[id_] = free[len(ia): len(ia) + len(id_)]
     col = lambda j: np.array([BODY[k][j] for k in kind])
-    agents = AgentSpec(pos=pos, radius=col(0), mass=col(1), sense_radius=col(3), k_nearest=col(4).astype(int), type_id=kind)
+    agents = AgentSpec(pos=pos, radius=col(0), mass=col(1), sense_radius=col(3), k_nearest=col(4).astype(int), type_id=kind,
+                       turn_rate=col(5))
     world = World(WorldConfig(half_size=HALF, seed=args.seed, device=args.device), agents, env)
     speed = col(2).astype(np.float32) * rng.uniform(0.9, 1.1, n).astype(np.float32)
 
@@ -122,6 +123,7 @@ def main() -> None:
     carry = np.zeros(n, np.int8)
     carry[ir] = 1
     knows = np.zeros(n, np.int8)
+    told_by = np.full(n, -1, np.int32)  # who passed the news on (-2: saw it), for rendering
     stats = {"handoffs_pick": 0, "handoffs_dock": 0}
 
     def push():
@@ -129,7 +131,7 @@ def main() -> None:
         p = np.zeros((n, 8), np.float32)
         p[:, 0] = goal + G * knows
         p[:, 1] = speed
-        p[:, 2], p[:, 3], p[:, 4], p[:, 6], p[:, 7] = 0.3, 1.4, 0.6, 0.02, 0.25
+        p[:, 2], p[:, 3], p[:, 4], p[:, 6], p[:, 7] = 0.3, 1.4, 0.6, 0.0, 0.0
         p[:, 5] = 1.5
         p[id_, 5] = 2.0
         # Robots that are working in place hold still.
@@ -153,7 +155,7 @@ def main() -> None:
         rec = Recorder(world, args.record, fps=args.record_fps,
                        info={"example": "warehouse_fleet", "types": TYPE_NAMES, **vars(args)},
                        extra={"state": (lambda: state, np.int8), "knows": (lambda: knows, np.int8),
-                              "carry": (lambda: carry, np.int8)})
+                              "carry": (lambda: carry, np.int8), "told_by": (lambda: told_by, np.int32)})
 
     control_dt = 0.2
     ticks = int(control_dt * world.cfg.physics_hz)
@@ -180,6 +182,11 @@ def main() -> None:
             heard = (knows[np.maximum(nbr, 0)] * valid).any(1)
             if first_knower is None and sees.any():
                 first_knower = TYPE_NAMES[kind[np.nonzero(sees)[0][0]]]
+            new = ~knows.astype(bool) & (sees | heard)
+            told_by[new & sees] = -2
+            for i in np.nonzero(new & ~sees)[0]:
+                src = nbr[i][valid[i]]
+                told_by[i] = src[knows[src] > 0][0]
             knows = (knows.astype(bool) | sees | heard).astype(np.int8)
 
         # Dogs: next patrol point on arrival.

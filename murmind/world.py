@@ -40,6 +40,7 @@ class AgentSpec:
     radius: np.ndarray | float = 0.15
     mass: np.ndarray | float = 1.0
     sense_radius: np.ndarray | float = 3.0
+    turn_rate: np.ndarray | float = 3.0  # max heading change [rad/s]
     k_nearest: np.ndarray | int = 7
     heading: np.ndarray | None = None  # (N, 2) unit vectors; random if None
     type_id: np.ndarray | int = 0
@@ -183,6 +184,7 @@ class World:
         self.mass = wp.array(agents.column("mass", np.float32), dtype=float, device=d)
         self.sense_radius = wp.array(sense, dtype=float, device=d)
         self.k_nearest = wp.array(agents.column("k_nearest", np.int32), dtype=int, device=d)
+        self.turn_rate = wp.array(agents.column("turn_rate", np.float32), dtype=float, device=d)
         self.skill = wp.zeros(n, dtype=int, device=d)
         self.params = wp.zeros(n, dtype=SkillParams, device=d)
         self.status = wp.zeros(n, dtype=int, device=d)
@@ -246,7 +248,7 @@ class World:
         c = self.cfg
         self.sense_grid.build(self.pos, self.max_sense)
         wp.launch(sensing.find_neighbors, dim=self.n, inputs=[self.sense_grid.id, self.pos, self.n, self.sense_radius, self.k_nearest, c.neighbor_capacity, self.max_sense, self.nbr, self.nbr_dist, self.nbr_count], device=c.device)
-        wp.launch(skills.run_skills, dim=self.n, inputs=[self.pos, self.vel, self.heading, self.skill, self.params, self.nbr, self.nbr_dist, self.nbr_count, c.neighbor_capacity, c.half_size, c.seed * 1_000_003 + self.tick, self.field_dir, self.field_dist, *self.field_meta, self.v_des, self.status], device=c.device)
+        wp.launch(skills.run_skills, dim=self.n, inputs=[self.pos, self.vel, self.heading, self.skill, self.params, self.nbr, self.nbr_dist, self.nbr_count, c.neighbor_capacity, c.half_size, c.seed * 1_000_003 + self.tick, self.field_dir, self.field_dist, *self.field_meta, self.v_des, self.status, self.turn_rate, 1.0 / c.skill_hz], device=c.device)
 
     def _physics(self) -> None:
         c = self.cfg
