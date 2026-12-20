@@ -1,11 +1,13 @@
 """A mixed fleet in the warehouse: AMRs, arm-AMRs, robot dogs and humanoids.
 
     AMR        carries goods from a pick face to a dock
-    arm-AMR    stationed at a pick face; picks items off the rack and hands them to an AMR
+    arm-AMR    works one side of an aisle: picks an item off the rack, waits for an AMR, hands
+               the item over, then drives to another pick face in its aisle for the next one
     robot dog  patrols the corridors; its sensors spot hazards from a distance
     humanoid   stands at a dock; takes goods from an AMR and stacks them by the wall
 
-Every interaction is local: a handoff happens only between two robots that are next to each
+An AMR is sent to an aisle, not to a robot: it checks the pick faces of that aisle one by one
+until it sees the arm-AMR there. Every interaction is local: a handoff happens only between two robots that are next to each
 other, and news of a blocked aisle spreads only from a robot that has seen it to its neighbors.
 Only the dogs' inspection sensors recognize the blockage (from 6 m); every other robot learns
 about it from a neighbor.
@@ -29,22 +31,22 @@ from warehouse import BLOCK, HALF, layout, spawn
 AMR, ARM, DOG, HUMANOID = 0, 1, 2, 3
 TYPE_NAMES = ["amr", "arm_amr", "dog", "humanoid"]
 # radius, mass, speed, sense radius, neighbors
-BODY = {AMR: (0.30, 20.0, 1.0, 3.0, 8), ARM: (0.35, 40.0, 0.5, 3.0, 8), DOG: (0.30, 15.0, 1.4, 6.0, 8),
+BODY = {AMR: (0.30, 20.0, 1.0, 3.0, 8), ARM: (0.35, 40.0, 0.7, 3.0, 8), DOG: (0.30, 15.0, 1.4, 6.0, 8),
         HUMANOID: (0.28, 60.0, 0.8, 3.0, 8)}
 
 # Per-agent state codes, recorded for rendering.
 # AMR: 0 to pick, 1 to dock, 2 waiting for a handoff, 3 in a handoff
-# arm-AMR: 0 ready (holding an item), 1 picking from the rack, 2 handing over
+# arm-AMR: 0 ready (holding an item), 1 picking from the rack, 2 handing over, 3 driving to a face
 # dog: 0 patrolling
 # humanoid: 0 free, 1 receiving, 2 walking to the stack, 3 walking back, 4 walking to an AMR
 TO_PICK, TO_DOCK, WAITING, HANDOFF = 0, 1, 2, 3
-READY, PICKING, GIVING = 0, 1, 2
+READY, PICKING, GIVING, MOVING = 0, 1, 2, 3
 FREE, RECEIVING, TO_STACK, BACK, FETCH = 0, 1, 2, 3, 4
 
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--amr", type=int, default=500)
+    ap.add_argument("--amr", type=int, default=350)
     ap.add_argument("--dogs", type=int, default=16)
     ap.add_argument("--humanoids-per-dock", type=int, default=5)
     ap.add_argument("--seconds", type=float, default=300.0)
@@ -59,8 +61,9 @@ def main() -> None:
     rng = np.random.default_rng(args.seed)
 
     racks, picks, docks = layout()
-    # Half of the pick faces have an arm-AMR, alternating between the upper and lower bank.
-    stations = [i for i in range(len(picks)) if (i // 2) % 2 == i % 2]
+    # One arm-AMR per aisle side (zone), working the three pick faces of that zone.
+    n_aisles = len(picks) // 6
+    zone_faces = np.array([[(k * 3 + j) * 2 + b for j in range(3)] for k in range(n_aisles) for b in (0, 1)])
     patrol = [(x, y) for y in (35.0, -35.0) for x in (-30.0, -10.0, 10.0, 30.0)] + \
              [(x, 0.0) for x in (-24.0, -8.0, 12.0, 26.0)] + [(sx * 34.0, y) for sx in (-1, 1) for y in (-10.0, 10.0)]
     goals = picks + docks + patrol
@@ -77,13 +80,14 @@ def main() -> None:
     block_index = len(racks)
 
     # ---- the fleet -----------------------------------------------------------------------
-    n_arm, n_hum = len(stations), len(docks) * args.humanoids_per_dock
+    n_arm, n_hum = len(zone_faces), len(docks) * args.humanoids_per_dock
     kind = np.r_[np.full(args.amr, AMR), np.full(n_arm, ARM), np.full(args.dogs, DOG), np.full(n_hum, HUMANOID)]
     n = len(kind)
     ia, ir, id_, ih = (np.nonzero(kind == k)[0] for k in (AMR, ARM, DOG, HUMANOID))
     pos = np.zeros((n, 2))
-    arm_station = np.array(stations)
-    pos[ir] = np.array(picks)[arm_station]
+    picks_xy = np.array(picks)
+    arm_face0 = zone_faces[np.arange(n_arm), rng.integers(0, 3, n_arm)]
+    pos[ir] = picks_xy[arm_face0]
     hum_dock = np.repeat(np.arange(len(docks)), args.humanoids_per_dock)
     offs = (np.arange(args.humanoids_per_dock) - (args.humanoids_per_dock - 1) / 2) * 1.4
     hum_home = np.array([(np.sign(docks[d][0][0]) * 37.6, docks[d][6][1] + offs[k % args.humanoids_per_dock])
@@ -105,8 +109,12 @@ def main() -> None:
     # ---- per-agent state (each robot's own memory) ---------------------------------------
     state = np.zeros(n, np.int8)
     goal = np.zeros(n, np.int64)
-    goal[ia] = rng.choice(arm_station, len(ia))
-    goal[ir] = arm_station
+    zone = np.full(n, -1)
+    zone[ia] = rng.integers(0, n_arm, len(ia))
+    zone[ir] = np.arange(n_arm)
+    zone_arm = ir  # zone z is worked by arm-AMR ir[z]
+    goal[ia] = zone_faces[zone[ia], rng.integers(0, 3, len(ia))]
+    goal[ir] = arm_face0
     goal[id_] = patrol0 + rng.integers(0, len(patrol), len(id_))
     timer = np.zeros(n)
     partner = np.full(n, -1)
@@ -114,7 +122,6 @@ def main() -> None:
     carry = np.zeros(n, np.int8)
     carry[ir] = 1
     knows = np.zeros(n, np.int8)
-    station_arm = {s: a for s, a in zip(arm_station, ir)}
     stats = {"handoffs_pick": 0, "handoffs_dock": 0}
 
     def push():
@@ -128,10 +135,10 @@ def main() -> None:
         # Robots that are working in place hold still.
         hold = ((kind == AMR) & (state >= WAITING)) | ((kind == ARM)) | ((kind == HUMANOID) & (state <= RECEIVING))
         skill[hold] = int(Skill.STOP)
-        # Arm-AMRs return to their face if pushed away; humanoids walk to the stack and back.
-        arm_off = ir[np.linalg.norm(cur_pos[ir] - np.array(picks)[goal[ir]], axis=1) > 0.6]
-        skill[arm_off] = int(Skill.FIELD)
-        p[arm_off, 1], p[arm_off, 5] = 0.3, 0.3
+        # Arm-AMRs drive between pick faces (and back to theirs if pushed away).
+        arm_go = ir[(state[ir] == MOVING) | (np.linalg.norm(cur_pos[ir] - picks_xy[goal[ir]], axis=1) > 2.5)]
+        skill[arm_go] = int(Skill.FIELD)
+        p[arm_go, 5] = 0.3
         walk = ih[state[ih] >= TO_STACK]
         tgt = np.where((state[walk] == TO_STACK)[:, None], hum_stack[walk - ih[0]], hum_home[walk - ih[0]])
         tgt = np.where((state[walk] == FETCH)[:, None], fetch_pt[walk], tgt)
@@ -179,26 +186,40 @@ def main() -> None:
         arrived = id_[status[id_] == 1]
         goal[arrived] = patrol0 + rng.integers(0, len(patrol), len(arrived))
 
-        # Arm-AMRs: finish picking or giving.
-        for a in ir[(state[ir] != READY) & (timer[ir] <= now)]:
-            if state[a] == GIVING:
-                state[a], timer[a] = PICKING, now + 6.0  # reach into the rack for the next item
-            else:
-                state[a], carry[a] = READY, 1
+        # Arm-AMRs: after a handoff drive to another face of the zone, pick, then wait.
+        for a in ir[(state[ir] == GIVING) & (timer[ir] <= now)]:
+            faces = zone_faces[zone[a]]
+            goal[a] = rng.choice(faces[faces != goal[a]])
+            state[a] = MOVING
+        moving = ir[state[ir] == MOVING]
+        # Close enough to reach the shelf (an AMR may already be parked on the spot).
+        at_face = moving[(status[moving] == 1) | (np.linalg.norm(cur_pos[moving] - picks_xy[goal[moving]], axis=1) < 2.0)]
+        state[at_face], timer[at_face] = PICKING, now + 4.0  # reach into the rack
+        done_pick = ir[(state[ir] == PICKING) & (timer[ir] <= now)]
+        state[done_pick], carry[done_pick] = READY, 1
 
-        # AMRs: arrive, wait, hand off.
-        # At a pick face the arm-AMR stands on the goal itself, so being right next to it counts.
-        to_pick = ia[state[ia] == TO_PICK]
-        beside = np.zeros(n, bool)
-        if len(to_pick):
-            arm_of = np.array([station_arm[g] for g in goal[to_pick]])
-            beside[to_pick] = np.linalg.norm(cur_pos[arm_of] - cur_pos[to_pick], axis=1) < 1.5
-        amr_arrived = ia[((status[ia] == 1) | beside[ia]) & (state[ia] <= TO_DOCK)]
-        state[amr_arrived] = WAITING
+        # AMRs: search the zone for its arm-AMR, wait beside it, hand off.
+        sense_r = world.sense_radius.numpy()
+        for i in ia[state[ia] == TO_PICK]:
+            a = zone_arm[zone[i]]
+            d = np.linalg.norm(cur_pos[a] - cur_pos[i])
+            if d < 2.0 and state[a] != MOVING:
+                state[i] = WAITING  # found it
+            elif d < sense_r[i] * 2 and state[a] == MOVING:
+                goal[i] = goal[a]  # it is in sight and driving off: follow it to its next face
+            elif status[i] == 1 or np.linalg.norm(picks_xy[goal[i]] - cur_pos[i]) < 1.6:
+                faces = list(zone_faces[zone[i]])
+                goal[i] = faces[(faces.index(goal[i]) + 1) % 3]  # not here: try the next face
+        dock_arrived = ia[(status[ia] == 1) & (state[ia] == TO_DOCK)]
+        state[dock_arrived] = WAITING
         for i in ia[state[ia] == WAITING]:
-            if goal[i] < dock0:  # at a pick face: need the arm-AMR there, holding an item
-                a = station_arm[goal[i]]
-                if state[a] == READY and np.linalg.norm(cur_pos[a] - cur_pos[i]) < 2.2:
+            if goal[i] < dock0:  # beside the arm-AMR: hand off once it holds an item
+                a = zone_arm[zone[i]]
+                d = np.linalg.norm(cur_pos[a] - cur_pos[i])
+                if state[a] == MOVING or d > 2.6:  # it drove off to its next face: follow it
+                    state[i] = TO_PICK
+                    goal[i] = goal[a]
+                elif state[a] == READY and d < 2.2:
                     state[i], state[a], partner[i] = HANDOFF, GIVING, a
                     timer[i] = timer[a] = now + 3.0
                     carry[a] = 0
@@ -226,7 +247,8 @@ def main() -> None:
                 stats["handoffs_pick"] += 1
                 window["handoffs_pick"] += 1
             else:
-                carry[i], goal[i], state[i] = 0, rng.choice(arm_station), TO_PICK
+                zone[i] = rng.integers(0, n_arm)
+                carry[i], goal[i], state[i] = 0, zone_faces[zone[i], rng.integers(0, 3)], TO_PICK
                 stats["handoffs_dock"] += 1
                 window["handoffs_dock"] += 1
             partner[i] = -1
