@@ -12,6 +12,12 @@ No swarm exists in a vacuum. In Murmind, the environment is not a backdrop but t
 
 Build, train and test your swarm in one place, from a handful of robots to tens of thousands.
 
+## Open Source
+
+Murmind is open source. We want it to be a shared platform for research on swarm robotics, collective behavior and embodied intelligence, and we welcome researchers to use it, build on it and help shape it.
+
+Murmind is released under the [Apache License 2.0](LICENSE).
+
 ## Status
 
 🚧 Early development.
