@@ -144,7 +144,7 @@ def to_usd(recording: str | Path | Recording, out: str | Path, stride: int = 1,
     n = rec.n_agents
     p3 = np.zeros((n, 3), np.float32)
     v3 = np.zeros((n, 3), np.float32)
-    q = np.zeros((n, 4), np.float16)  # quath as (real, i, j, k): rotation about z by yaw
+    q = np.zeros((n, 4), np.float16)  # GfQuath memory layout is (i, j, k, real); rotation about z by yaw
     code = 0
     for i in frames:
         f = rec.frame(int(i))
@@ -152,8 +152,8 @@ def to_usd(recording: str | Path | Recording, out: str | Path, stride: int = 1,
         pos_attr.Set(Vt.Vec3fArray.FromNumpy(p3), code)
         if "yaw" in f:
             half = 0.5 * f["yaw"].astype(np.float32)
-            q[:, 0] = np.cos(half)
-            q[:, 3] = np.sin(half)
+            q[:, 2] = np.sin(half)
+            q[:, 3] = np.cos(half)
             ori_attr.Set(Vt.QuathArray.FromNumpy(q), code)
         if vel_attr is not None:
             v3[:, :2] = f["vel"]
