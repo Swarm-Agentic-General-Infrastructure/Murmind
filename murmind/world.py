@@ -1,0 +1,214 @@
+"""World layer: agent state on the GPU, 2.5D disc physics, and the multi-rate step loop.
+
+All agent properties are stored per agent (structure of arrays on the GPU), so a homogeneous
+swarm is just the special case where every agent has the same values.
+
+Rates: physics runs every tick; sensing and skills run every `physics_hz // skill_hz` ticks.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+import numpy as np
+import warp as wp
+
+from murmind import metrics, sensing, skills
+from murmind.skills import N_PARAMS, Skill, SkillParams
+
+
+@dataclass
+class WorldConfig:
+    half_size: float  # square arena [-half_size, half_size]^2 with walls
+    physics_hz: int = 500
+    skill_hz: int = 50
+    neighbor_capacity: int = 16  # max neighbors stored per agent
+    k_contact: float = 2.0e4
+    c_contact: float = 50.0
+    k_drive: float = 10.0  # velocity tracking gain [1/s]
+    ground_damping: float = 1.0
+    seed: int = 0
+    device: str = "cuda:0"
+
+
+@dataclass
+class AgentSpec:
+    """Per-agent properties. Every field is an array of length N (or broadcast from a scalar)."""
+
+    pos: np.ndarray  # (N, 2)
+    radius: np.ndarray | float = 0.15
+    mass: np.ndarray | float = 1.0
+    sense_radius: np.ndarray | float = 3.0
+    k_nearest: np.ndarray | int = 7
+    heading: np.ndarray | None = None  # (N, 2) unit vectors; random if None
+    type_id: np.ndarray | int = 0
+    extra: dict = field(default_factory=dict)
+
+    def __len__(self) -> int:
+        return len(self.pos)
+
+    def column(self, name: str, dtype) -> np.ndarray:
+        v = getattr(self, name)
+        n = len(self)
+        a = np.full(n, v, dtype) if np.isscalar(v) else np.asarray(v, dtype)
+        assert a.shape == (n,), f"{name} must have length {n}"
+        return a
+
+
+@wp.kernel
+def contact_forces(
+    grid: wp.uint64,
+    pos: wp.array(dtype=wp.vec3),
+    vel: wp.array(dtype=wp.vec3),
+    radius: wp.array(dtype=float),
+    mass: wp.array(dtype=float),
+    v_des: wp.array(dtype=wp.vec3),
+    max_radius: float,
+    k_contact: float,
+    c_contact: float,
+    k_drive: float,
+    ground_damping: float,
+    half_size: float,
+    force: wp.array(dtype=wp.vec3),
+):
+    i = wp.tid()
+    p = pos[i]
+    v = vel[i]
+    ri = radius[i]
+    f = wp.vec3(0.0, 0.0, 0.0)
+    query = wp.hash_grid_query(grid, p, ri + max_radius)
+    j = int(0)
+    while wp.hash_grid_query_next(query, j):
+        if j != i:
+            d = p - pos[j]
+            dist = wp.length(d)
+            pen = ri + radius[j] - dist
+            if pen > 0.0 and dist > 1.0e-6:
+                n = d / dist
+                fn = k_contact * pen - c_contact * wp.dot(v - vel[j], n)
+                if fn > 0.0:
+                    f = f + n * fn
+    for a in range(2):
+        lo = p[a] - ri + half_size
+        hi = half_size - (p[a] + ri)
+        if lo < 0.0:
+            f[a] = f[a] - k_contact * lo - c_contact * wp.min(v[a], 0.0)
+        if hi < 0.0:
+            f[a] = f[a] + k_contact * hi - c_contact * wp.max(v[a], 0.0)
+    m = mass[i]
+    f = f + m * k_drive * (v_des[i] - v) - m * ground_damping * v
+    force[i] = f
+
+
+@wp.kernel
+def integrate(
+    pos: wp.array(dtype=wp.vec3),
+    vel: wp.array(dtype=wp.vec3),
+    force: wp.array(dtype=wp.vec3),
+    mass: wp.array(dtype=float),
+    dt: float,
+):
+    i = wp.tid()
+    v = vel[i] + force[i] * (dt / mass[i])
+    v[2] = 0.0
+    vel[i] = v
+    p = pos[i] + v * dt
+    p[2] = 0.0
+    pos[i] = p
+
+
+class World:
+    def __init__(self, cfg: WorldConfig, agents: AgentSpec):
+        wp.init()
+        self.cfg = cfg
+        self.n = n = len(agents)
+        d = cfg.device
+        rng = np.random.default_rng(cfg.seed)
+
+        pos = np.zeros((n, 3), np.float32)
+        pos[:, :2] = agents.pos
+        if agents.heading is None:
+            a = rng.uniform(0, 2 * np.pi, n)
+            head2 = np.stack([np.cos(a), np.sin(a)], 1)
+        else:
+            head2 = np.asarray(agents.heading)
+        head = np.zeros((n, 3), np.float32)
+        head[:, :2] = head2
+
+        radius = agents.column("radius", np.float32)
+        sense = agents.column("sense_radius", np.float32)
+        self.type_id = agents.column("type_id", np.int32)
+
+        self.pos = wp.array(pos, dtype=wp.vec3, device=d)
+        self.vel = wp.zeros(n, dtype=wp.vec3, device=d)
+        self.force = wp.zeros(n, dtype=wp.vec3, device=d)
+        self.heading = wp.array(head, dtype=wp.vec3, device=d)
+        self.v_des = wp.zeros(n, dtype=wp.vec3, device=d)
+        self.radius = wp.array(radius, dtype=float, device=d)
+        self.mass = wp.array(agents.column("mass", np.float32), dtype=float, device=d)
+        self.sense_radius = wp.array(sense, dtype=float, device=d)
+        self.k_nearest = wp.array(agents.column("k_nearest", np.int32), dtype=int, device=d)
+        self.skill = wp.zeros(n, dtype=int, device=d)
+        self.params = wp.zeros(n, dtype=SkillParams, device=d)
+        self.status = wp.zeros(n, dtype=int, device=d)
+        cap = cfg.neighbor_capacity
+        self.nbr = wp.full(n * cap, -1, dtype=int, device=d)
+        self.nbr_dist = wp.zeros(n * cap, dtype=float, device=d)
+        self.nbr_count = wp.zeros(n, dtype=int, device=d)
+
+        self.max_radius = float(radius.max())
+        self.max_sense = float(sense.max())
+        self.phys_grid = wp.HashGrid(128, 128, 1, device=d)
+        self.sense_grid = wp.HashGrid(128, 128, 1, device=d)
+        self.metrics = metrics.Metrics(n, d)
+
+        self.tick = 0
+        self.ticks_per_skill = cfg.physics_hz // cfg.skill_hz
+        self.dt = 1.0 / cfg.physics_hz
+
+    # ---- control -------------------------------------------------------------------------
+    def set_skill(self, ids: np.ndarray | slice, skill: Skill, params) -> None:
+        """Assign a skill and its parameters to a set of agents (params: (8,) or (len(ids), 8))."""
+        sk = self.skill.numpy()
+        pr = self.params.numpy()
+        sk[ids] = int(skill)
+        p = np.zeros(N_PARAMS, np.float32)
+        q = np.asarray(params, np.float32)
+        if q.ndim == 1:
+            p[: len(q)] = q
+            pr[ids] = p
+        else:
+            pr[ids, : q.shape[1]] = q
+        self.skill.assign(sk)
+        self.params.assign(pr)
+
+    # ---- stepping ------------------------------------------------------------------------
+    def _sense_and_act(self) -> None:
+        c = self.cfg
+        self.sense_grid.build(self.pos, self.max_sense)
+        wp.launch(sensing.find_neighbors, dim=self.n, inputs=[self.sense_grid.id, self.pos, self.n, self.sense_radius, self.k_nearest, c.neighbor_capacity, self.max_sense, self.nbr, self.nbr_dist, self.nbr_count], device=c.device)
+        wp.launch(skills.run_skills, dim=self.n, inputs=[self.pos, self.vel, self.heading, self.skill, self.params, self.nbr, self.nbr_dist, self.nbr_count, c.neighbor_capacity, c.half_size, c.seed * 1_000_003 + self.tick, self.v_des, self.status], device=c.device)
+
+    def _physics(self) -> None:
+        c = self.cfg
+        self.phys_grid.build(self.pos, 2.0 * self.max_radius)
+        wp.launch(contact_forces, dim=self.n, inputs=[self.phys_grid.id, self.pos, self.vel, self.radius, self.mass, self.v_des, self.max_radius, c.k_contact, c.c_contact, c.k_drive, c.ground_damping, c.half_size, self.force], device=c.device)
+        wp.launch(integrate, dim=self.n, inputs=[self.pos, self.vel, self.force, self.mass, self.dt], device=c.device)
+
+    def step(self, n_ticks: int = 1) -> None:
+        for _ in range(n_ticks):
+            if self.tick % self.ticks_per_skill == 0:
+                self._sense_and_act()
+            self._physics()
+            self.tick += 1
+
+    @property
+    def time(self) -> float:
+        return self.tick * self.dt
+
+    def sync(self) -> None:
+        wp.synchronize_device(self.cfg.device)
+
+    def observe(self) -> dict[str, float]:
+        """Observer-side collective metrics (global view, never fed to agents)."""
+        return self.metrics.compute(self.pos, self.vel, self.nbr, self.nbr_count, self.cfg.neighbor_capacity)
