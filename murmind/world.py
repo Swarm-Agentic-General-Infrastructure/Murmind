@@ -233,6 +233,14 @@ class World:
         self.skill.assign(sk)
         self.params.assign(pr)
 
+    def assign_skills(self, skill: np.ndarray, params: np.ndarray) -> None:
+        """Set every agent's skill (N,) and parameters (N, <=8) in one transfer."""
+        p = np.zeros((self.n, N_PARAMS), np.float32)
+        q = np.asarray(params, np.float32)
+        p[:, : q.shape[1]] = q
+        self.skill.assign(np.asarray(skill, np.int32))
+        self.params.assign(p)
+
     # ---- stepping ------------------------------------------------------------------------
     def _sense_and_act(self) -> None:
         c = self.cfg

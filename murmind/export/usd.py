@@ -51,10 +51,15 @@ def _prototype(stage, path: str, shape: str, height: float):
 
 
 def to_usd(recording: str | Path | Recording, out: str | Path, stride: int = 1,
-           prototypes: list[dict] | None = None, height_ratio: float = 1.0) -> Path:
-    """Write `out` (.usd/.usdc binary or .usda text). `stride` keeps every k-th frame.
+           prototypes: list[dict] | None = None, height_ratio: float = 1.0,
+           start: float | None = None, end: float | None = None, obstacle_height: float = 2.0) -> Path:
+    """Write `out` (.usd/.usdc binary or .usda text).
 
-    height_ratio: body height as a multiple of the radius (cylinders and boxes).
+    stride: keep every k-th frame. start, end: simulated time window to export.
+    prototypes: one dict per type_id. Either a primitive look
+        {"shape": "cylinder" | "box" | "sphere", "height": h, "color": (r, g, b)}, scaled per agent
+    by its radius, or a robot model {"asset": "path/to/robot.usd"} referenced at its true size
+    (meters, +X forward, standing on z = 0).
     """
     from pxr import Gf, Sdf, Usd, UsdGeom, UsdLux, Vt
 
@@ -64,7 +69,9 @@ def to_usd(recording: str | Path | Recording, out: str | Path, stride: int = 1,
     stage = Usd.Stage.CreateNew(str(out))
     UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
     UsdGeom.SetStageMetersPerUnit(stage, 1.0)
-    frames = range(0, rec.n_frames, stride)
+    times = rec.times()
+    sel = np.nonzero((times >= (start if start is not None else -np.inf)) & (times <= (end if end is not None else np.inf)))[0]
+    frames = sel[::stride]
     fps = rec.fps / stride
     stage.SetTimeCodesPerSecond(fps)
     stage.SetFramesPerSecond(fps)
@@ -88,12 +95,12 @@ def to_usd(recording: str | Path | Recording, out: str | Path, stride: int = 1,
         w.CreateDisplayColorAttr([(0.35, 0.35, 0.38)])
         UsdGeom.XformCommonAPI(w).SetTranslate(Gf.Vec3d(*c))
         UsdGeom.XformCommonAPI(w).SetScale(Gf.Vec3f(*s))
-    t_first = float(rec.frame(0)["time"]) if rec.n_frames else 0.0
-    for b, (x0, y0, x1, y1) in enumerate(rec.boxes):
+    t_first = float(times[frames[0]]) if len(frames) else 0.0
+    for b, (x0, y0, x1, y1) in enumerate(rec.boxes.astype(float).tolist()):
         cube = UsdGeom.Cube.Define(stage, f"/World/Arena/obstacle_{b:04d}")
         cube.CreateSizeAttr(2.0)
         cube.CreateDisplayColorAttr([(0.62, 0.52, 0.38)])
-        hz = 1.0
+        hz = obstacle_height / 2
         UsdGeom.XformCommonAPI(cube).SetTranslate(Gf.Vec3d((x0 + x1) / 2, (y0 + y1) / 2, hz))
         UsdGeom.XformCommonAPI(cube).SetScale(Gf.Vec3f((x1 - x0) / 2, (y1 - y0) / 2, hz))
         vis = cube.CreateVisibilityAttr()
@@ -101,6 +108,7 @@ def to_usd(recording: str | Path | Recording, out: str | Path, stride: int = 1,
         for t in times:
             on = rec.box_active_at(t)[b]
             vis.Set(UsdGeom.Tokens.inherited if on else UsdGeom.Tokens.invisible, max(0.0, (t - t_first) * fps))
+        cube.GetPrim().SetCustomDataByKey("murmind:obstacle", b)
     UsdLux.DistantLight.Define(stage, "/World/Sun").CreateIntensityAttr(3000)
     UsdLux.DomeLight.Define(stage, "/World/Sky").CreateIntensityAttr(500)
 
@@ -110,16 +118,23 @@ def to_usd(recording: str | Path | Recording, out: str | Path, stride: int = 1,
     remap = {t: i for i, t in enumerate(types)}
     inst = UsdGeom.PointInstancer.Define(stage, "/World/Swarm")
     targets = []
-    for t in types:
+    true_size = np.zeros(len(types), bool)
+    for ti, t in enumerate(types):
         p = protos[min(t, len(protos) - 1)]
         path = f"/World/Swarm/Prototypes/type_{t}"
-        xf, geoms = _prototype(stage, path, p.get("shape", "cylinder"), p.get("height", 1.0) * height_ratio)
-        for g in geoms:
-            g.CreateDisplayColorAttr([Gf.Vec3f(*p["color"])])
+        if "asset" in p:
+            xf = UsdGeom.Xform.Define(stage, path)
+            xf.GetPrim().GetReferences().AddReference(str(p["asset"]))
+            true_size[ti] = True
+        else:
+            xf, geoms = _prototype(stage, path, p.get("shape", "cylinder"), p.get("height", 1.0) * height_ratio)
+            for g in geoms:
+                g.CreateDisplayColorAttr([Gf.Vec3f(*p["color"])])
         targets.append(xf.GetPath())
     inst.CreatePrototypesRel().SetTargets(targets)
     inst.CreateProtoIndicesAttr(Vt.IntArray([remap[t] for t in type_id.tolist()]))
-    r = rec.static["radius"].astype(np.float32)
+    r = rec.static["radius"].astype(np.float32).copy()
+    r[true_size[[remap[t] for t in type_id.tolist()]]] = 1.0
     inst.CreateScalesAttr(Vt.Vec3fArray.FromNumpy(np.stack([r, r, r], 1)))
     inst.CreateIdsAttr(Vt.Int64Array.FromNumpy(np.arange(rec.n_agents, dtype=np.int64)))
 
@@ -130,11 +145,9 @@ def to_usd(recording: str | Path | Recording, out: str | Path, stride: int = 1,
     p3 = np.zeros((n, 3), np.float32)
     v3 = np.zeros((n, 3), np.float32)
     q = np.zeros((n, 4), np.float16)  # quath as (real, i, j, k): rotation about z by yaw
-    keep = set(frames)
     code = 0
-    for i, f in enumerate(rec):
-        if i not in keep:
-            continue
+    for i in frames:
+        f = rec.frame(int(i))
         p3[:, :2] = f["pos"]
         pos_attr.Set(Vt.Vec3fArray.FromNumpy(p3), code)
         if "yaw" in f:
