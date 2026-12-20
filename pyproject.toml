@@ -11,5 +11,9 @@ license = "Apache-2.0"
 requires-python = ">=3.10"
 dependencies = ["warp-lang>=1.9", "numpy"]
 
+[project.optional-dependencies]
+usd = ["usd-core"]
+rerun = ["rerun-sdk>=0.23"]
+
 [tool.setuptools.packages.find]
 include = ["murmind*"]

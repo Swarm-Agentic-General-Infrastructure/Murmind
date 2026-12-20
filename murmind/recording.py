@@ -1,0 +1,214 @@
+"""Recording: stream the swarm state to disk during a run, and read it back.
+
+A recording is the single source of truth for everything that happens after a run: replay,
+analysis, and export to standard formats (OpenUSD for Isaac Sim / Omniverse, Rerun for
+debugging). The simulation never renders; it only records.
+
+File layout (`.mrec`, an uncompressed zip so it can be appended to while the run is going):
+
+    meta.json                 format, version, world config, field table, written at open
+    static/<name>.npy         per-agent constants: radius, mass, type_id, sense_radius, k_nearest
+    frames/<chunk>/<field>.npy  K consecutive frames, field arrays shaped (K, N, ...)
+    frames/<chunk>/time.npy     (K,) simulated time of each frame
+    index.json                frame count and chunk table, written at close
+
+If a run dies before `close()`, the reader rebuilds the index from the chunks on disk.
+"""
+
+from __future__ import annotations
+
+import io
+import json
+import zipfile
+from dataclasses import asdict
+from pathlib import Path
+
+import numpy as np
+
+FORMAT = "murmind-recording"
+VERSION = 1
+
+# name -> (dtype on disk, trailing shape). Positions keep full precision, the rest is halved.
+FIELDS = {
+    "pos": (np.float32, (2,)),
+    "vel": (np.float16, (2,)),
+    "yaw": (np.float16, ()),
+    "skill": (np.int8, ()),
+    "status": (np.int8, ()),
+}
+DEFAULT_FIELDS = ("pos", "vel", "yaw", "skill", "status")
+STATIC = ("radius", "mass", "type_id", "sense_radius", "k_nearest")
+
+
+def _npy_bytes(a: np.ndarray) -> bytes:
+    buf = io.BytesIO()
+    np.save(buf, a, allow_pickle=False)
+    return buf.getvalue()
+
+
+def _npy_load(zf: zipfile.ZipFile, name: str) -> np.ndarray:
+    with zf.open(name) as f:
+        return np.load(io.BytesIO(f.read()), allow_pickle=False)
+
+
+class Recorder:
+    """Captures the world state every `1/fps` simulated seconds while attached to a World.
+
+        rec = Recorder(world, "run.mrec", fps=25)
+        world.step(...)          # frames are captured inside step()
+        rec.close()
+    """
+
+    def __init__(self, world, path: str | Path, fps: float = 25.0, fields=DEFAULT_FIELDS,
+                 chunk_frames: int = 64, info: dict | None = None):
+        unknown = set(fields) - FIELDS.keys()
+        assert not unknown, f"unknown fields {unknown}; available {list(FIELDS)}"
+        self.world = world
+        self.path = Path(path)
+        self.fields = tuple(fields)
+        self.every = max(1, round(world.cfg.physics_hz / fps))
+        self.fps = world.cfg.physics_hz / self.every
+        self.chunk_frames = chunk_frames
+        self._buf: dict[str, list[np.ndarray]] = {f: [] for f in self.fields}
+        self._times: list[float] = []
+        self._chunks: list[dict] = []
+        self.n_frames = 0
+
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._zf = zipfile.ZipFile(self.path, "w", zipfile.ZIP_STORED, allowZip64=True)
+        cfg = asdict(world.cfg)
+        meta = {
+            "format": FORMAT, "version": VERSION, "n_agents": world.n, "fps": self.fps,
+            "world": cfg, "fields": {f: {"dtype": np.dtype(FIELDS[f][0]).str, "shape": list(FIELDS[f][1])} for f in self.fields},
+            "static": list(STATIC), "info": info or {},
+        }
+        self._zf.writestr("meta.json", json.dumps(meta, indent=1))
+        for name in STATIC:
+            a = getattr(world, name)
+            self._zf.writestr(f"static/{name}.npy", _npy_bytes(a.numpy() if hasattr(a, "numpy") else np.asarray(a)))
+        world.attach(self)
+
+    # Called by World.step after each physics tick.
+    def on_tick(self, world) -> None:
+        if world.tick % self.every == 0:
+            self.capture()
+
+    def capture(self) -> None:
+        w = self.world
+        get = {
+            "pos": lambda: w.pos.numpy()[:, :2],
+            "vel": lambda: w.vel.numpy()[:, :2],
+            "yaw": lambda: np.arctan2(*w.heading.numpy()[:, 1::-1].T),
+            "skill": lambda: w.skill.numpy(),
+            "status": lambda: w.status.numpy(),
+        }
+        for f in self.fields:
+            self._buf[f].append(get[f]().astype(FIELDS[f][0]))
+        self._times.append(w.time)
+        self.n_frames += 1
+        if len(self._times) >= self.chunk_frames:
+            self._flush()
+
+    def _flush(self) -> None:
+        if not self._times:
+            return
+        c = len(self._chunks)
+        base = f"frames/{c:06d}"
+        for f in self.fields:
+            self._zf.writestr(f"{base}/{f}.npy", _npy_bytes(np.stack(self._buf[f])))
+            self._buf[f].clear()
+        self._zf.writestr(f"{base}/time.npy", _npy_bytes(np.asarray(self._times, np.float64)))
+        self._chunks.append({"start": self.n_frames - len(self._times), "count": len(self._times)})
+        self._times.clear()
+
+    def close(self) -> None:
+        if self._zf is None:
+            return
+        self._flush()
+        self._zf.writestr("index.json", json.dumps({"n_frames": self.n_frames, "chunks": self._chunks}))
+        self._zf.close()
+        self._zf = None
+        self.world.detach(self)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+
+class Recording:
+    """Read access to a `.mrec` file. Frames are loaded one chunk at a time."""
+
+    def __init__(self, path: str | Path):
+        self.path = Path(path)
+        self._zf = zipfile.ZipFile(self.path, "r")
+        names = set(self._zf.namelist())
+        self.meta = json.loads(self._zf.read("meta.json"))
+        assert self.meta["format"] == FORMAT, f"{path} is not a Murmind recording"
+        assert self.meta["version"] <= VERSION, f"recording version {self.meta['version']} is newer than this reader"
+        self.fields = tuple(self.meta["fields"])
+        self.static = {s: _npy_load(self._zf, f"static/{s}.npy") for s in self.meta["static"]}
+        if "index.json" in names:
+            self._chunks = json.loads(self._zf.read("index.json"))["chunks"]
+        else:  # unfinished run: rebuild the index from the chunks that made it to disk
+            self._chunks, start = [], 0
+            ids = sorted({n.split("/")[1] for n in names if n.startswith("frames/") and n.endswith("/time.npy")})
+            for c in ids:
+                k = len(_npy_load(self._zf, f"frames/{c}/time.npy"))
+                self._chunks.append({"start": start, "count": k})
+                start += k
+        self.n_frames = sum(c["count"] for c in self._chunks)
+        self._cached: tuple[int, dict] | None = None
+
+    @property
+    def n_agents(self) -> int:
+        return self.meta["n_agents"]
+
+    @property
+    def fps(self) -> float:
+        return self.meta["fps"]
+
+    @property
+    def half_size(self) -> float:
+        return self.meta["world"]["half_size"]
+
+    def chunk(self, c: int) -> dict[str, np.ndarray]:
+        if self._cached is None or self._cached[0] != c:
+            base = f"frames/{c:06d}"
+            data = {f: _npy_load(self._zf, f"{base}/{f}.npy") for f in self.fields}
+            data["time"] = _npy_load(self._zf, f"{base}/time.npy")
+            self._cached = (c, data)
+        return self._cached[1]
+
+    def frame(self, i: int) -> dict[str, np.ndarray]:
+        if i < 0:
+            i += self.n_frames
+        for c, ch in enumerate(self._chunks):
+            if ch["start"] <= i < ch["start"] + ch["count"]:
+                d = self.chunk(c)
+                k = i - ch["start"]
+                return {f: v[k] for f, v in d.items()}
+        raise IndexError(i)
+
+    def __len__(self) -> int:
+        return self.n_frames
+
+    def __iter__(self):
+        for c in range(len(self._chunks)):
+            d = self.chunk(c)
+            for k in range(len(d["time"])):
+                yield {f: v[k] for f, v in d.items()}
+
+    def times(self) -> np.ndarray:
+        return np.concatenate([_npy_load(self._zf, f"frames/{c:06d}/time.npy") for c in range(len(self._chunks))]) \
+            if self._chunks else np.zeros(0)
+
+    def close(self) -> None:
+        self._zf.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()

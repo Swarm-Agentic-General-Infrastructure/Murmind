@@ -163,6 +163,7 @@ class World:
         self.metrics = metrics.Metrics(n, d)
 
         self.tick = 0
+        self._observers: list = []  # e.g. recorders; called after every physics tick
         self.ticks_per_skill = cfg.physics_hz // cfg.skill_hz
         self.dt = 1.0 / cfg.physics_hz
 
@@ -201,6 +202,16 @@ class World:
                 self._sense_and_act()
             self._physics()
             self.tick += 1
+            for o in self._observers:
+                o.on_tick(self)
+
+    def attach(self, observer) -> None:
+        """Register an observer (e.g. a Recorder) whose `on_tick(world)` runs after every tick."""
+        self._observers.append(observer)
+        observer.on_tick(self)
+
+    def detach(self, observer) -> None:
+        self._observers.remove(observer)
 
     @property
     def time(self) -> float:

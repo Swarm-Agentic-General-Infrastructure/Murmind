@@ -1,0 +1,140 @@
+"""Export a recording to OpenUSD.
+
+The swarm becomes one `UsdGeom.PointInstancer`: one prototype per agent type, per-agent scale
+from the recorded radius, and time-sampled positions and orientations. Units are meters, Z up,
+one time code per recorded frame. The arena floor and walls are added as plain geometry.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import numpy as np
+
+from murmind.recording import Recording
+
+# Default look per type_id; unknown types fall back to the last entry.
+DEFAULT_PROTOTYPES = [
+    {"shape": "cylinder", "height": 1.0, "color": (0.16, 0.47, 0.71)},
+    {"shape": "cylinder", "height": 1.0, "color": (0.89, 0.47, 0.13)},
+    {"shape": "cylinder", "height": 1.0, "color": (0.30, 0.62, 0.32)},
+    {"shape": "cylinder", "height": 1.0, "color": (0.55, 0.55, 0.55)},
+]
+
+
+def _prototype(stage, path: str, shape: str, height: float):
+    """Unit-radius body standing on z=0; scaled per instance by the agent radius."""
+    from pxr import Gf, UsdGeom
+
+    xf = UsdGeom.Xform.Define(stage, path)
+    if shape == "sphere":
+        g = UsdGeom.Sphere.Define(stage, f"{path}/body")
+        g.CreateRadiusAttr(1.0)
+        UsdGeom.XformCommonAPI(g).SetTranslate(Gf.Vec3d(0, 0, 1.0))
+    elif shape == "box":
+        g = UsdGeom.Cube.Define(stage, f"{path}/body")
+        g.CreateSizeAttr(2.0)
+        UsdGeom.XformCommonAPI(g).SetScale(Gf.Vec3f(1.0, 1.0, height / 2))
+        UsdGeom.XformCommonAPI(g).SetTranslate(Gf.Vec3d(0, 0, height / 2))
+    else:
+        g = UsdGeom.Cylinder.Define(stage, f"{path}/body")
+        g.CreateRadiusAttr(1.0)
+        g.CreateHeightAttr(height)
+        g.CreateAxisAttr("Z")
+        UsdGeom.XformCommonAPI(g).SetTranslate(Gf.Vec3d(0, 0, height / 2))
+    # Nose marker so heading is visible.
+    nose = UsdGeom.Cube.Define(stage, f"{path}/nose")
+    nose.CreateSizeAttr(1.0)
+    UsdGeom.XformCommonAPI(nose).SetScale(Gf.Vec3f(0.6, 0.25, 0.25))
+    UsdGeom.XformCommonAPI(nose).SetTranslate(Gf.Vec3d(0.8, 0, height if shape != "sphere" else 1.6))
+    return xf, [g, nose]
+
+
+def to_usd(recording: str | Path | Recording, out: str | Path, stride: int = 1,
+           prototypes: list[dict] | None = None, height_ratio: float = 1.0) -> Path:
+    """Write `out` (.usd/.usdc binary or .usda text). `stride` keeps every k-th frame.
+
+    height_ratio: body height as a multiple of the radius (cylinders and boxes).
+    """
+    from pxr import Gf, Sdf, Usd, UsdGeom, UsdLux, Vt
+
+    rec = recording if isinstance(recording, Recording) else Recording(recording)
+    protos = prototypes or DEFAULT_PROTOTYPES
+    out = Path(out)
+    stage = Usd.Stage.CreateNew(str(out))
+    UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
+    UsdGeom.SetStageMetersPerUnit(stage, 1.0)
+    frames = range(0, rec.n_frames, stride)
+    fps = rec.fps / stride
+    stage.SetTimeCodesPerSecond(fps)
+    stage.SetFramesPerSecond(fps)
+    stage.SetStartTimeCode(0)
+    stage.SetEndTimeCode(max(0, len(frames) - 1))
+    world = UsdGeom.Xform.Define(stage, "/World")
+    stage.SetDefaultPrim(world.GetPrim())
+
+    # Arena.
+    h = rec.half_size
+    floor = UsdGeom.Mesh.Define(stage, "/World/Arena/floor")
+    floor.CreatePointsAttr([(-h, -h, 0), (h, -h, 0), (h, h, 0), (-h, h, 0)])
+    floor.CreateFaceVertexCountsAttr([4])
+    floor.CreateFaceVertexIndicesAttr([0, 1, 2, 3])
+    floor.CreateDisplayColorAttr([(0.82, 0.82, 0.80)])
+    t = max(0.05, 0.002 * h)
+    for name, c, s in [("wall_n", (0, h + t, 0.25), (h + 2 * t, t, 0.25)), ("wall_s", (0, -h - t, 0.25), (h + 2 * t, t, 0.25)),
+                       ("wall_e", (h + t, 0, 0.25), (t, h + 2 * t, 0.25)), ("wall_w", (-h - t, 0, 0.25), (t, h + 2 * t, 0.25))]:
+        w = UsdGeom.Cube.Define(stage, f"/World/Arena/{name}")
+        w.CreateSizeAttr(2.0)
+        w.CreateDisplayColorAttr([(0.35, 0.35, 0.38)])
+        UsdGeom.XformCommonAPI(w).SetTranslate(Gf.Vec3d(*c))
+        UsdGeom.XformCommonAPI(w).SetScale(Gf.Vec3f(*s))
+    UsdLux.DistantLight.Define(stage, "/World/Sun").CreateIntensityAttr(3000)
+    UsdLux.DomeLight.Define(stage, "/World/Sky").CreateIntensityAttr(500)
+
+    # Swarm.
+    type_id = rec.static["type_id"].astype(np.int64)
+    types = sorted(set(type_id.tolist()))
+    remap = {t: i for i, t in enumerate(types)}
+    inst = UsdGeom.PointInstancer.Define(stage, "/World/Swarm")
+    targets = []
+    for t in types:
+        p = protos[min(t, len(protos) - 1)]
+        path = f"/World/Swarm/Prototypes/type_{t}"
+        xf, geoms = _prototype(stage, path, p.get("shape", "cylinder"), p.get("height", 1.0) * height_ratio)
+        for g in geoms:
+            g.CreateDisplayColorAttr([Gf.Vec3f(*p["color"])])
+        targets.append(xf.GetPath())
+    inst.CreatePrototypesRel().SetTargets(targets)
+    inst.CreateProtoIndicesAttr(Vt.IntArray([remap[t] for t in type_id.tolist()]))
+    r = rec.static["radius"].astype(np.float32)
+    inst.CreateScalesAttr(Vt.Vec3fArray.FromNumpy(np.stack([r, r, r], 1)))
+    inst.CreateIdsAttr(Vt.Int64Array.FromNumpy(np.arange(rec.n_agents, dtype=np.int64)))
+
+    pos_attr = inst.CreatePositionsAttr()
+    ori_attr = inst.CreateOrientationsAttr()
+    vel_attr = inst.CreateVelocitiesAttr() if "vel" in rec.fields else None
+    n = rec.n_agents
+    p3 = np.zeros((n, 3), np.float32)
+    v3 = np.zeros((n, 3), np.float32)
+    q = np.zeros((n, 4), np.float16)  # quath as (real, i, j, k): rotation about z by yaw
+    keep = set(frames)
+    code = 0
+    for i, f in enumerate(rec):
+        if i not in keep:
+            continue
+        p3[:, :2] = f["pos"]
+        pos_attr.Set(Vt.Vec3fArray.FromNumpy(p3), code)
+        if "yaw" in f:
+            half = 0.5 * f["yaw"].astype(np.float32)
+            q[:, 0] = np.cos(half)
+            q[:, 3] = np.sin(half)
+            ori_attr.Set(Vt.QuathArray.FromNumpy(q), code)
+        if vel_attr is not None:
+            v3[:, :2] = f["vel"]
+            vel_attr.Set(Vt.Vec3fArray.FromNumpy(v3), code)
+        code += 1
+
+    world.GetPrim().SetCustomDataByKey("murmind", {"n_agents": n, "fps": rec.fps, "half_size": h})
+    stage.GetRootLayer().documentation = f"Murmind swarm recording: {n} agents, {code} frames at {fps:g} fps"
+    stage.GetRootLayer().Save()
+    return out

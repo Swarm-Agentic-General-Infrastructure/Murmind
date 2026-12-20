@@ -16,7 +16,7 @@ import time
 
 import numpy as np
 
-from murmind import AgentSpec, Skill, World, WorldConfig
+from murmind import AgentSpec, Recorder, Skill, World, WorldConfig
 
 
 def make_agents(n: int, half: float, hetero: bool, rng) -> tuple[AgentSpec, np.ndarray]:
@@ -46,6 +46,8 @@ def main() -> None:
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--report-every", type=float, default=5.0)
     ap.add_argument("--out", default=None, help="write the time series as JSON lines")
+    ap.add_argument("--record", default=None, help="record the run to this .mrec file")
+    ap.add_argument("--record-fps", type=float, default=25.0)
     args = ap.parse_args()
 
     rng = np.random.default_rng(args.seed)
@@ -53,6 +55,7 @@ def main() -> None:
     agents, params = make_agents(args.n, half, args.hetero, rng)
     world = World(WorldConfig(half_size=half, seed=args.seed, device=args.device), agents)
     world.set_skill(slice(None), Skill.FLOCK, params)
+    rec = Recorder(world, args.record, fps=args.record_fps, info={"example": "flocking", **vars(args)}) if args.record else None
 
     ticks = int(args.report_every * world.cfg.physics_hz)
     world.step(1)  # first sensing pass, so the initial (random) state can be measured
@@ -70,6 +73,8 @@ def main() -> None:
                "realtime_factor": round((world.time - args.report_every) / wall, 3)}
         rows.append(row)
         print(json.dumps(row), flush=True)
+    if rec:
+        rec.close()
     if args.out:
         with open(args.out, "a") as f:
             for r in rows:
