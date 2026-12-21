@@ -29,3 +29,16 @@ Murmind is released under the [Apache License 2.0](LICENSE).
 ## Status
 
 🚧 Early development.
+
+## Citation
+
+If you use Murmind in your research, please cite:
+
+```bibtex
+@software{murmind2026,
+  title  = {Murmind: Large-scale agent-based simulator for embodied swarms with foundation-model-based controllers},
+  author = {Zhang, Tianfu},
+  year   = {2026},
+  url    = {https://github.com/Swarm-Agentic-General-Infrastructure/Murmind}
+}
+```
