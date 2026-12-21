@@ -44,6 +44,8 @@ def main() -> None:
     ap.add_argument("--mutation", type=float, default=0.05, help="mutation size as a fraction of each trait's range")
     ap.add_argument("--genomes-in", default=None, help="start from these traits (.npz from --genomes-out)")
     ap.add_argument("--genomes-out", default=None, help="save the traits of the living at the end")
+    ap.add_argument("--genomes-every", type=float, default=0.0,
+                    help="also save them every this many minutes, as <genomes-out stem>_t<minutes>.npz")
     ap.add_argument("--report-every", type=float, default=30.0)
     ap.add_argument("--out", default=None, help="time series as JSON lines")
     ap.add_argument("--births", default=None, help="birth log as JSON lines (lineages)")
@@ -79,6 +81,11 @@ def main() -> None:
         rec = Recorder(world, args.record, fps=args.record_fps, fields=("pos", "vel", "yaw", "alive", "energy", "params"),
                        info={"example": "evolution", **vars(args), "traits": genome.names})
 
+    def save_genomes(path: str) -> None:
+        alive = world.alive.numpy().astype(bool)
+        np.savez(path, params=world.params.numpy().reshape(world.n, -1)[alive, : len(genome.names)],
+                 names=np.array(genome.names), generation=life.generation[alive], time=world.time)
+
     cap = world.cfg.neighbor_capacity
     ticks = int(args.report_every * world.cfg.physics_hz)
     rows = []
@@ -105,13 +112,14 @@ def main() -> None:
                "realtime_factor": round(world.time / (time.perf_counter() - t0), 2)}
         rows.append(row)
         print(json.dumps(row), flush=True)
+        every = args.genomes_every * 60
+        if args.genomes_out and every and int(world.time // every) > int((world.time - args.report_every) // every):
+            save_genomes(f"{args.genomes_out.removesuffix('.npz')}_t{round(world.time / 60)}.npz")
         if st["alive"] == 0:
             print(json.dumps({"extinct_at": world.time}), flush=True)
             break
     if args.genomes_out:
-        alive = world.alive.numpy().astype(bool)
-        np.savez(args.genomes_out, params=world.params.numpy().reshape(world.n, -1)[alive, : len(genome.names)],
-                 names=np.array(genome.names), generation=life.generation[alive])
+        save_genomes(args.genomes_out)
     life.close()
     if rec:
         rec.close()
