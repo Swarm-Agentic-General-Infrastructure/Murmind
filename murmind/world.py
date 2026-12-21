@@ -4,10 +4,13 @@ All agent properties are stored per agent (structure of arrays on the GPU), so a
 swarm is just the special case where every agent has the same values.
 
 Rates: physics runs every tick; sensing and skills run every `physics_hz // skill_hz` ticks.
+On CUDA devices one such skill period (sensing, skills and its physics ticks) is captured once
+as a CUDA graph and replayed, which gives the same results with far fewer kernel launches.
 """
 
 from __future__ import annotations
 
+import warnings
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -16,6 +19,7 @@ import warp as wp
 from murmind import ecology, metrics, sensing, skills
 from murmind.ecology import EcologyConfig
 from murmind.environment import Environment, repulsion_field
+from murmind.grid import Grid, GridView, grid_bucket, grid_coord, grid_end
 from murmind.skills import N_PARAMS, Skill, SkillParams
 
 
@@ -32,6 +36,7 @@ class WorldConfig:
     seed: int = 0
     device: str = "cuda:0"
     ecology: EcologyConfig | None = None  # energy and resources; None: agents never run out
+    cuda_graph: bool = True  # on CUDA devices, replay each skill period as one CUDA graph (same results, fewer launches)
 
 
 @dataclass
@@ -61,7 +66,7 @@ class AgentSpec:
 
 @wp.kernel
 def contact_forces(
-    grid: wp.uint64,
+    grid: GridView,
     pos: wp.array(dtype=wp.vec3),
     vel: wp.array(dtype=wp.vec3),
     radius: wp.array(dtype=float),
@@ -88,18 +93,25 @@ def contact_forces(
     v = vel[i]
     ri = radius[i]
     f = wp.vec3(0.0, 0.0, 0.0)
-    query = wp.hash_grid_query(grid, p, ri + max_radius)
-    j = int(0)
-    while wp.hash_grid_query_next(query, j):
-        if j != i and alive[j] != 0:
-            d = p - pos[j]
-            dist = wp.length(d)
-            pen = ri + radius[j] - dist
-            if pen > 0.0 and dist > 1.0e-6:
-                n = d / dist
-                fn = k_contact * pen - c_contact * wp.dot(v - vel[j], n)
-                if fn > 0.0:
-                    f = f + n * fn
+    rq = ri + max_radius
+    x0 = grid_coord((p[0] - rq) * grid.inv)
+    x1 = grid_end(x0, grid_coord((p[0] + rq) * grid.inv), grid.dim)
+    y0 = grid_coord((p[1] - rq) * grid.inv)
+    y1 = grid_end(y0, grid_coord((p[1] + rq) * grid.inv), grid.dim)
+    for cy in range(y0, y1 + 1):
+        for cx in range(x0, x1 + 1):
+            bk = grid_bucket(cx, cy, grid.dim)
+            for s in range(grid.starts[bk], grid.ends[bk]):
+                j = grid.ids[s]
+                if j != i and alive[j] != 0:
+                    d = p - pos[j]
+                    dist = wp.length(d)
+                    pen = ri + radius[j] - dist
+                    if pen > 0.0 and dist > 1.0e-6:
+                        n = d / dist
+                        fn = k_contact * pen - c_contact * wp.dot(v - vel[j], n)
+                        if fn > 0.0:
+                            f = f + n * fn
     for b in range(n_boxes):
         if box_active[b] != 0:
             bx = boxes[b]
@@ -159,6 +171,30 @@ def integrate(
     pos[i] = p
 
 
+@wp.kernel
+def copy_vec3(src: wp.array(dtype=wp.vec3), dst: wp.array(dtype=wp.vec3)):
+    i = wp.tid()
+    dst[i] = src[i]
+
+
+@wp.kernel
+def advance_tick(tick: wp.array(dtype=int), k: int):
+    tick[0] = tick[0] + k
+
+
+def _wrap_i32(x: int) -> int:
+    return (x + (1 << 31)) % (1 << 32) - (1 << 31)
+
+
+def _ops_key(ops: list) -> tuple:
+    """What a captured graph depends on: array addresses, grids and scalar arguments."""
+    out = []
+    for op in ops:
+        for x in (op if isinstance(op[0], Grid) else (op[0], op[1], *op[2])):
+            out.append(x.ptr if isinstance(x, wp.array) else x if isinstance(x, (int, float)) else id(x))
+    return tuple(out)
+
+
 class World:
     def __init__(self, cfg: WorldConfig, agents: AgentSpec, env: Environment | None = None):
         wp.init()
@@ -186,6 +222,7 @@ class World:
         self.vel = wp.zeros(n, dtype=wp.vec3, device=d)
         self.force = wp.zeros(n, dtype=wp.vec3, device=d)
         self.heading = wp.array(head, dtype=wp.vec3, device=d)
+        self.heading_next = wp.zeros(n, dtype=wp.vec3, device=d)
         self.v_des = wp.zeros(n, dtype=wp.vec3, device=d)
         self.radius = wp.array(radius, dtype=float, device=d)
         self.mass = wp.array(agents.column("mass", np.float32), dtype=float, device=d)
@@ -202,8 +239,8 @@ class World:
 
         self.max_radius = float(radius.max())
         self.max_sense = float(sense.max())
-        self.phys_grid = wp.HashGrid(128, 128, 1, device=d)
-        self.sense_grid = wp.HashGrid(128, 128, 1, device=d)
+        self.phys_grid = Grid(n, 2.0 * self.max_radius, cfg.half_size, d)
+        self.sense_grid = Grid(n, self.max_sense, cfg.half_size, d)
         self.metrics = metrics.Metrics(n, d)
 
         boxes = env.boxes if len(env.boxes) else np.zeros((1, 4), np.float32)
@@ -249,6 +286,12 @@ class World:
         self._observers: list = []  # e.g. recorders; called after every physics tick
         self.ticks_per_skill = cfg.physics_hz // cfg.skill_hz
         self.dt = 1.0 / cfg.physics_hz
+        self._tick_zero = wp.zeros(1, dtype=int, device=d)
+        self._tick_dev = wp.zeros(1, dtype=int, device=d)  # current tick on the device, for captured graphs
+        self._tick_dev_value = None
+        self._graph_on = cfg.cuda_graph and wp.get_device(d).is_cuda
+        self._graph = None
+        self._graph_key = None
 
     # ---- control -------------------------------------------------------------------------
     def set_skill(self, ids: np.ndarray | slice, skill: Skill, params) -> None:
@@ -288,41 +331,109 @@ class World:
         self.params.assign(p)
 
     # ---- stepping ------------------------------------------------------------------------
-    def _sense_and_act(self) -> None:
+    # The per-tick GPU work is a list of operations: a grid build (grid, points)
+    # or a kernel launch (kernel, dim, inputs). The same lists run eagerly or are captured once
+    # into a CUDA graph that covers one skill period (sensing plus ticks_per_skill physics ticks).
+    def _sense_ops(self, captured: bool) -> list:
         c = self.cfg
-        self.last_sense_tick = self.tick
-        self.sense_grid.build(self.pos, self.max_sense)
-        wp.launch(sensing.find_neighbors, dim=self.n, inputs=[self.sense_grid.id, self.pos, self.n, self.sense_radius, self.k_nearest, c.neighbor_capacity, self.max_sense, self.nbr, self.nbr_dist, self.nbr_count, self.alive], device=c.device)
-        wp.launch(skills.run_skills, dim=self.n, inputs=[self.pos, self.vel, self.heading, self.skill, self.params, self.nbr, self.nbr_dist, self.nbr_count, c.neighbor_capacity, c.half_size, c.seed * 1_000_003 + self.tick, self.field_dir, self.field_dist, *self.field_meta, self.rep, *self.rep_meta, self.res, *self.res_meta, self.res_scale, self.alive, self.v_des, self.status, self.turn_rate, 1.0 / c.skill_hz], device=c.device)
+        seed = c.seed * 1_000_003
+        # In a graph the tick comes from a device counter that the graph advances itself.
+        seed, tick = (_wrap_i32(seed), self._tick_dev) if captured else (_wrap_i32(seed + self.tick), self._tick_zero)
+        ops = [(self.sense_grid, self.pos),
+               (sensing.find_neighbors, self.n, [self.sense_grid.view, self.pos, self.n, self.sense_radius, self.k_nearest, c.neighbor_capacity, self.max_sense, self.nbr, self.nbr_dist, self.nbr_count, self.alive]),
+               (skills.run_skills, self.n, [self.pos, self.vel, self.heading, self.skill, self.params, self.nbr, self.nbr_dist, self.nbr_count, c.neighbor_capacity, c.half_size, seed, tick, self.field_dir, self.field_dist, *self.field_meta, self.rep, *self.rep_meta, self.res, *self.res_meta, self.res_scale, self.alive, self.v_des, self.status, self.turn_rate, 1.0 / c.skill_hz, self.heading_next]),
+               (copy_vec3, self.n, [self.heading_next, self.heading])]
         if c.ecology is not None:
-            self._ecology(1.0 / c.skill_hz)
+            ops += self._ecology_ops(1.0 / c.skill_hz)
+        return ops
 
-    def _ecology(self, dt: float) -> None:
-        c, e = self.cfg, self.cfg.ecology
+    def _ecology_ops(self, dt: float) -> list:
+        e = self.cfg.ecology
         want = e.intake_rate * dt
+        ops = []
         if self.env.resources is not None:
-            wp.launch(ecology.ask, dim=self.n, inputs=[self.pos, self.alive, *self.res_meta, want, self.demand], device=c.device)
-        wp.launch(ecology.feed, dim=self.n, inputs=[self.pos, self.vel, self.alive, self.res, self.demand, *self.res_meta, want,
-                                                  e.base_cost, e.move_cost, e.max_energy, dt, self.energy, self.eaten, self.age,
-                                                  self.v_des], device=c.device)
+            ops.append((ecology.ask, self.n, [self.pos, self.alive, *self.res_meta, want, self.demand]))
+        ops.append((ecology.feed, self.n, [self.pos, self.vel, self.alive, self.res, self.demand, *self.res_meta, want,
+                                           e.base_cost, e.move_cost, e.max_energy, dt, self.energy, self.eaten, self.age,
+                                           self.v_des]))
         if self.env.resources is not None:
-            wp.launch(ecology.regrow, dim=self.res.shape[0], inputs=[self.res, self.res_cap, self.demand,
-                                                                    self.env.resources.regrow, dt], device=c.device)
+            ops.append((ecology.regrow, self.res.shape[0], [self.res, self.res_cap, self.demand, self.env.resources.regrow, dt]))
+        return ops
+
+    def _physics_ops(self) -> list:
+        c = self.cfg
+        return [(self.phys_grid, self.pos),
+                (contact_forces, self.n, [self.phys_grid.view, self.pos, self.vel, self.radius, self.mass, self.v_des, self.max_radius, c.k_contact, c.c_contact, c.k_drive, c.ground_damping, c.half_size, self.boxes, self.box_active, self.n_boxes, self.alive, self.force]),
+                (integrate, self.n, [self.pos, self.vel, self.force, self.mass, self.dt])]
+
+    def _run(self, ops: list) -> None:
+        for op in ops:
+            if isinstance(op[0], Grid):
+                op[0].build(op[1])
+            else:
+                wp.launch(op[0], dim=op[1], inputs=op[2], device=self.cfg.device)
+
+    def _sense_and_act(self) -> None:
+        self.last_sense_tick = self.tick
+        self._run(self._sense_ops(False))
 
     def _physics(self) -> None:
-        c = self.cfg
-        self.phys_grid.build(self.pos, 2.0 * self.max_radius)
-        wp.launch(contact_forces, dim=self.n, inputs=[self.phys_grid.id, self.pos, self.vel, self.radius, self.mass, self.v_des, self.max_radius, c.k_contact, c.c_contact, c.k_drive, c.ground_damping, c.half_size, self.boxes, self.box_active, self.n_boxes, self.alive, self.force], device=c.device)
-        wp.launch(integrate, dim=self.n, inputs=[self.pos, self.vel, self.force, self.mass, self.dt], device=c.device)
+        self._run(self._physics_ops())
 
     def step(self, n_ticks: int = 1) -> None:
-        for _ in range(n_ticks):
+        end = self.tick + n_ticks
+        while self.tick < end:
+            if self.tick + self.ticks_per_skill <= end and self._graph_fits():
+                self._launch_period()
+                continue
             if self.tick % self.ticks_per_skill == 0:
                 self._sense_and_act()
             self._physics()
             self.tick += 1
             for o in self._observers:
                 o.on_tick(self)
+
+    # ---- CUDA graph ----------------------------------------------------------------------
+    def _graph_fits(self) -> bool:
+        """A whole skill period starts now and no observer needs to run inside it."""
+        if not self._graph_on or self.tick % self.ticks_per_skill:
+            return False
+        t, k = self.tick, self.ticks_per_skill
+        for o in self._observers:
+            e = getattr(o, "every", None)
+            if not isinstance(e, int) or e < 1 or (t + k - 1) // e != t // e:
+                return False
+        return True
+
+    def _launch_period(self) -> None:
+        k = self.ticks_per_skill
+        sense, phys = self._sense_ops(True), self._physics_ops()
+        key = _ops_key(sense + phys)
+        if self._graph is None or key != self._graph_key:
+            if not self._capture(sense, phys, key):
+                return  # graphs turned off; the caller's loop goes on tick by tick
+        if self._tick_dev_value != self.tick:
+            self._tick_dev.assign(np.array([self.tick], np.int32))
+        self.last_sense_tick = self.tick
+        wp.capture_launch(self._graph)
+        self.tick += k
+        self._tick_dev_value = self.tick
+        for o in self._observers:
+            if self.tick % o.every == 0:
+                o.on_tick(self)
+
+    def _capture(self, sense: list, phys: list, key: tuple) -> bool:
+        self._graph = None
+        try:
+            with wp.ScopedCapture(device=self.cfg.device) as cap:
+                self._run(sense + phys * self.ticks_per_skill + [(advance_tick, 1, [self._tick_dev, self.ticks_per_skill])])
+        except Exception as e:  # noqa: BLE001
+            warnings.warn(f"CUDA graph capture failed, stepping without graphs: {e}")
+            self._graph_on = False
+            return False
+        self._graph, self._graph_key = cap.graph, key
+        self._tick_dev_value = None
+        return True
 
     def set_box_active(self, index: int, active: bool) -> None:
         """Switch an obstacle on or off during the run (the environment changes)."""
@@ -344,7 +455,12 @@ class World:
         self.rep_meta = (float(origin[0]), float(origin[1]), float(cell), f.shape[0])
 
     def attach(self, observer) -> None:
-        """Register an observer (e.g. a Recorder) whose `on_tick(world)` runs after every tick."""
+        """Register an observer (e.g. a Recorder) whose `on_tick(world)` runs after every tick.
+
+        An observer with an integer attribute `every` acts only when `world.tick % every == 0`
+        and may then be called only at those ticks, which lets the steps in between run as CUDA
+        graphs. Without `every` it is called after every tick and graphs are not used.
+        """
         self._observers.append(observer)
         observer.on_tick(self)
 

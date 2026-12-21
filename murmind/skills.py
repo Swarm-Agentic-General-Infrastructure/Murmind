@@ -116,6 +116,7 @@ def run_skills(
     capacity: int,
     half_size: float,
     seed: int,
+    tick: wp.array(dtype=int),  # added to seed on the device, so a captured CUDA graph sees the current tick
     field_dir: wp.array(dtype=wp.vec2),
     field_dist: wp.array(dtype=float),
     field_x0: float,
@@ -140,6 +141,7 @@ def run_skills(
     status: wp.array(dtype=int),
     turn_rate: wp.array(dtype=float),
     dt: float,
+    heading_out: wp.array(dtype=wp.vec3),  # new headings; neighbors read `heading`, so it must not change here
 ):
     i = wp.tid()
     p = pos[i]
@@ -151,14 +153,16 @@ def run_skills(
 
     if alive[i] == 0:
         v_des[i] = wp.vec3(0.0, 0.0, 0.0)
+        heading_out[i] = h
         return
+    seed_t = seed + tick[0]
     if s == _FLOCK:
         dirv = flock_vector(i, p, h, q[0], q[1], q[2], q[3], q[6], pos, vel, heading, nbr, nbr_dist, nbr_count,
                             capacity, half_size)
         if q[7] > 0.0:
             dirv = dirv + q[7] * obstacle_push(p, rep, rep_x0, rep_y0, rep_cell, rep_n)
         dirv = safe_normalize(dirv, h)
-        rng = wp.rand_init(seed, i)
+        rng = wp.rand_init(seed_t, i)
         ang = wp.atan2(dirv[1], dirv[0]) + q[5] * (wp.randf(rng) - 0.5) * 2.0 * wp.pi
         out = q[4] * wp.vec3(wp.cos(ang), wp.sin(ang), 0.0)
     elif s == _FORAGE:
@@ -176,7 +180,7 @@ def run_skills(
                 dirv = dirv + q[6] * wp.normalize(g)
             here = grid_value(res, p[0], p[1], res_x0, res_y0, res_cell, res_w, res_h)
         dirv = safe_normalize(dirv, h)
-        rng = wp.rand_init(seed, i)
+        rng = wp.rand_init(seed_t, i)
         ang = wp.atan2(dirv[1], dirv[0]) + q[4] * (wp.randf(rng) - 0.5) * 2.0 * wp.pi
         slow = 1.0 - wp.clamp(q[7], 0.0, 1.0) * wp.clamp(here / wp.max(res_scale, 1.0e-6), 0.0, 1.0)
         out = q[3] * slow * wp.vec3(wp.cos(ang), wp.sin(ang), 0.0)
@@ -231,7 +235,7 @@ def run_skills(
                         if wp.dot(vel[j], g) < 0.0:
                             lane = lane + 1.0
             dirv = safe_normalize(g + q[2] * sep + q[4] * lane * right, h)
-            rng = wp.rand_init(seed, i)
+            rng = wp.rand_init(seed_t, i)
             # Heading noise grows when the agent is stuck, which breaks deadlocks in crowds.
             stuck = wp.clamp(1.0 - wp.length(vel[i]) / wp.max(q[1], 1.0e-3), 0.0, 1.0)
             ang = wp.atan2(dirv[1], dirv[0]) + (q[6] + q[7] * stuck) * (wp.randf(rng) - 0.5) * 2.0 * wp.pi
@@ -252,4 +256,4 @@ def run_skills(
         out = h * (speed * wp.max(0.0, wp.cos(err)))
     v_des[i] = out
     status[i] = st
-    heading[i] = h
+    heading_out[i] = h
