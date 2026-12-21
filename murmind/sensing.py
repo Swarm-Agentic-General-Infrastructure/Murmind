@@ -22,9 +22,13 @@ def find_neighbors(
     nbr: wp.array(dtype=int),
     nbr_dist: wp.array(dtype=float),
     nbr_count: wp.array(dtype=int),
+    alive: wp.array(dtype=int),
 ):
     i = wp.tid()
     if i >= n_agents:
+        return
+    if alive[i] == 0:
+        nbr_count[i] = 0
         return
     p = pos[i]
     r = sense_radius[i]
@@ -34,7 +38,7 @@ def find_neighbors(
     query = wp.hash_grid_query(grid, p, max_radius)
     j = int(0)
     while wp.hash_grid_query_next(query, j):
-        if j != i and j < n_agents:
+        if j != i and j < n_agents and alive[j] != 0:
             d = wp.length(pos[j] - p)
             if d < r:
                 slot = int(-1)

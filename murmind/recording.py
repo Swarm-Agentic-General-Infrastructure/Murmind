@@ -35,6 +35,9 @@ FIELDS = {
     "yaw": (np.float16, ()),
     "skill": (np.int8, ()),
     "status": (np.int8, ()),
+    "alive": (np.int8, ()),
+    "energy": (np.float16, ()),
+    "params": (np.float16, (8,)),  # per-agent skill parameters, e.g. the evolving traits
 }
 DEFAULT_FIELDS = ("pos", "vel", "yaw", "skill", "status")
 STATIC = ("radius", "mass", "type_id", "sense_radius", "k_nearest")
@@ -108,6 +111,9 @@ class Recorder:
             "yaw": lambda: np.arctan2(*w.heading.numpy()[:, 1::-1].T),
             "skill": lambda: w.skill.numpy(),
             "status": lambda: w.status.numpy(),
+            "alive": lambda: w.alive.numpy(),
+            "energy": lambda: w.energy.numpy(),
+            "params": lambda: w.params.numpy().reshape(w.n, -1),
         }
         for f in self.fields:
             fn = self.extra[f][0] if f in self.extra else get[f]

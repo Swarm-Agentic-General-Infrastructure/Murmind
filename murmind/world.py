@@ -13,7 +13,8 @@ from dataclasses import dataclass, field
 import numpy as np
 import warp as wp
 
-from murmind import metrics, sensing, skills
+from murmind import ecology, metrics, sensing, skills
+from murmind.ecology import EcologyConfig
 from murmind.environment import Environment, repulsion_field
 from murmind.skills import N_PARAMS, Skill, SkillParams
 
@@ -30,6 +31,7 @@ class WorldConfig:
     ground_damping: float = 1.0
     seed: int = 0
     device: str = "cuda:0"
+    ecology: EcologyConfig | None = None  # energy and resources; None: agents never run out
 
 
 @dataclass
@@ -74,9 +76,14 @@ def contact_forces(
     boxes: wp.array(dtype=wp.vec4),
     box_active: wp.array(dtype=int),
     n_boxes: int,
+    alive: wp.array(dtype=int),
     force: wp.array(dtype=wp.vec3),
 ):
     i = wp.tid()
+    if alive[i] == 0:
+        force[i] = wp.vec3(0.0, 0.0, 0.0)
+        vel[i] = wp.vec3(0.0, 0.0, 0.0)
+        return
     p = pos[i]
     v = vel[i]
     ri = radius[i]
@@ -84,7 +91,7 @@ def contact_forces(
     query = wp.hash_grid_query(grid, p, ri + max_radius)
     j = int(0)
     while wp.hash_grid_query_next(query, j):
-        if j != i:
+        if j != i and alive[j] != 0:
             d = p - pos[j]
             dist = wp.length(d)
             pen = ri + radius[j] - dist
@@ -212,6 +219,26 @@ class World:
             self.field_dir = wp.array(nf.direction.reshape(-1, 2), dtype=wp.vec2, device=d)
             self.field_dist = wp.array(np.minimum(nf.distance, 1e9).reshape(-1), dtype=float, device=d)
             self.field_meta = (float(nf.origin[0]), float(nf.origin[1]), float(nf.cell), nf.direction.shape[2], nf.direction.shape[1])
+        self.alive = wp.ones(n, dtype=int, device=d)
+        eco = cfg.ecology
+        self.energy = wp.full(n, eco.initial_energy if eco else 0.0, dtype=float, device=d)
+        self.eaten = wp.zeros(n, dtype=float, device=d)  # resource eaten since birth
+        self.age = wp.zeros(n, dtype=float, device=d)  # seconds since birth (counted when ecology is on)
+        rf = env.resources
+        if rf is None:
+            self.res = wp.zeros(1, dtype=float, device=d)
+            self.res_cap = self.res
+            self.demand = wp.zeros(1, dtype=float, device=d)
+            self.res_meta = (0.0, 0.0, 1.0, 1, 1)
+            self.res_scale = 1.0
+        else:
+            cap = np.asarray(rf.capacity, np.float32)
+            init = cap if rf.initial is None else np.asarray(rf.initial, np.float32)
+            self.res = wp.array(init.reshape(-1), dtype=float, device=d)
+            self.res_cap = wp.array(cap.reshape(-1), dtype=float, device=d)
+            self.demand = wp.zeros(cap.size, dtype=float, device=d)
+            self.res_meta = (float(rf.origin[0]), float(rf.origin[1]), float(rf.cell), cap.shape[1], cap.shape[0])
+            self.res_scale = float(cap.max())
         self.rep = wp.zeros(1, dtype=wp.vec2, device=d)
         self.rep_meta = (0.0, 0.0, 1.0, 1)
         self._build_repulsion()
@@ -265,13 +292,27 @@ class World:
         c = self.cfg
         self.last_sense_tick = self.tick
         self.sense_grid.build(self.pos, self.max_sense)
-        wp.launch(sensing.find_neighbors, dim=self.n, inputs=[self.sense_grid.id, self.pos, self.n, self.sense_radius, self.k_nearest, c.neighbor_capacity, self.max_sense, self.nbr, self.nbr_dist, self.nbr_count], device=c.device)
-        wp.launch(skills.run_skills, dim=self.n, inputs=[self.pos, self.vel, self.heading, self.skill, self.params, self.nbr, self.nbr_dist, self.nbr_count, c.neighbor_capacity, c.half_size, c.seed * 1_000_003 + self.tick, self.field_dir, self.field_dist, *self.field_meta, self.rep, *self.rep_meta, self.v_des, self.status, self.turn_rate, 1.0 / c.skill_hz], device=c.device)
+        wp.launch(sensing.find_neighbors, dim=self.n, inputs=[self.sense_grid.id, self.pos, self.n, self.sense_radius, self.k_nearest, c.neighbor_capacity, self.max_sense, self.nbr, self.nbr_dist, self.nbr_count, self.alive], device=c.device)
+        wp.launch(skills.run_skills, dim=self.n, inputs=[self.pos, self.vel, self.heading, self.skill, self.params, self.nbr, self.nbr_dist, self.nbr_count, c.neighbor_capacity, c.half_size, c.seed * 1_000_003 + self.tick, self.field_dir, self.field_dist, *self.field_meta, self.rep, *self.rep_meta, self.res, *self.res_meta, self.res_scale, self.alive, self.v_des, self.status, self.turn_rate, 1.0 / c.skill_hz], device=c.device)
+        if c.ecology is not None:
+            self._ecology(1.0 / c.skill_hz)
+
+    def _ecology(self, dt: float) -> None:
+        c, e = self.cfg, self.cfg.ecology
+        want = e.intake_rate * dt
+        if self.env.resources is not None:
+            wp.launch(ecology.ask, dim=self.n, inputs=[self.pos, self.alive, *self.res_meta, want, self.demand], device=c.device)
+        wp.launch(ecology.feed, dim=self.n, inputs=[self.pos, self.vel, self.alive, self.res, self.demand, *self.res_meta, want,
+                                                  e.base_cost, e.move_cost, e.max_energy, dt, self.energy, self.eaten, self.age,
+                                                  self.v_des], device=c.device)
+        if self.env.resources is not None:
+            wp.launch(ecology.regrow, dim=self.res.shape[0], inputs=[self.res, self.res_cap, self.demand,
+                                                                    self.env.resources.regrow, dt], device=c.device)
 
     def _physics(self) -> None:
         c = self.cfg
         self.phys_grid.build(self.pos, 2.0 * self.max_radius)
-        wp.launch(contact_forces, dim=self.n, inputs=[self.phys_grid.id, self.pos, self.vel, self.radius, self.mass, self.v_des, self.max_radius, c.k_contact, c.c_contact, c.k_drive, c.ground_damping, c.half_size, self.boxes, self.box_active, self.n_boxes, self.force], device=c.device)
+        wp.launch(contact_forces, dim=self.n, inputs=[self.phys_grid.id, self.pos, self.vel, self.radius, self.mass, self.v_des, self.max_radius, c.k_contact, c.c_contact, c.k_drive, c.ground_damping, c.half_size, self.boxes, self.box_active, self.n_boxes, self.alive, self.force], device=c.device)
         wp.launch(integrate, dim=self.n, inputs=[self.pos, self.vel, self.force, self.mass, self.dt], device=c.device)
 
     def step(self, n_ticks: int = 1) -> None:
@@ -319,4 +360,55 @@ class World:
 
     def observe(self) -> dict[str, float]:
         """Observer-side collective metrics (global view, never fed to agents)."""
-        return self.metrics.compute(self.pos, self.vel, self.nbr, self.nbr_count, self.cfg.neighbor_capacity)
+        return self.metrics.compute(self.pos, self.vel, self.nbr, self.nbr_count, self.cfg.neighbor_capacity, self.alive)
+
+    # ---- population ----------------------------------------------------------------------
+    @property
+    def n_alive(self) -> int:
+        return int(self.alive.numpy().sum())
+
+    def kill(self, ids) -> None:
+        """Remove agents: they stop, are no longer sensed or collided with, and stay where they are."""
+        a = self.alive.numpy()
+        a[ids] = 0
+        self.alive.assign(a)
+        v = self.vel.numpy()
+        v[ids] = 0.0
+        self.vel.assign(v)
+
+    def spawn(self, ids, pos, skill: Skill, params, energy=None, heading=None) -> None:
+        """Bring agents (dead slots) to life at `pos` (len(ids), 2) with a skill and per-agent params."""
+        ids = np.asarray(ids)
+        if len(ids) == 0:
+            return
+        p = self.pos.numpy()
+        p[ids, :2] = pos
+        p[ids, 2] = 0.0
+        self.pos.assign(p)
+        v = self.vel.numpy()
+        v[ids] = 0.0
+        self.vel.assign(v)
+        if heading is None:
+            a = np.random.default_rng(self.tick).uniform(0, 2 * np.pi, len(ids))
+            heading = np.c_[np.cos(a), np.sin(a)]
+        h = self.heading.numpy()
+        h[ids, :2] = heading
+        h[ids, 2] = 0.0
+        self.heading.assign(h)
+        q = np.asarray(params, np.float32)
+        if q.ndim == 1:
+            q = np.tile(q, (len(ids), 1))
+        self.set_skills(ids, np.full(len(ids), int(skill)), q)
+        for arr, val in ((self.energy, energy), (self.eaten, 0.0), (self.age, 0.0)):
+            x = arr.numpy()
+            x[ids] = (self.cfg.ecology.initial_energy if self.cfg.ecology else 0.0) if val is None else val
+            arr.assign(x)
+        a = self.alive.numpy()
+        a[ids] = 1
+        self.alive.assign(a)
+
+    def agent_state(self) -> dict[str, np.ndarray]:
+        """Per-agent state for analysis or for selection outside the simulation (observer side)."""
+        return {"alive": self.alive.numpy().astype(bool), "pos": self.pos.numpy()[:, :2], "energy": self.energy.numpy(),
+                "eaten": self.eaten.numpy(), "age": self.age.numpy(), "skill": self.skill.numpy(),
+                "params": self.params.numpy().reshape(self.n, -1)}

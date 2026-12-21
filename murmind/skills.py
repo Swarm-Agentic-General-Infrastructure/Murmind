@@ -22,6 +22,7 @@ class Skill(IntEnum):
     NAVIGATE = 2  # params: x, y, speed, tolerance
     FOLLOW = 3  # params: target agent id, distance, speed (target must be a current neighbor)
     FIELD = 4  # params: field id, speed, w_separate, sep_dist, lane_bias, tolerance, noise, jam_noise
+    FORAGE = 5  # params: w_align, w_cohere, w_separate, speed, noise, w_obstacle, w_resource, slow_on_food
 
 
 class Status(IntEnum):
@@ -35,6 +36,7 @@ _FLOCK = wp.constant(int(Skill.FLOCK))
 _NAVIGATE = wp.constant(int(Skill.NAVIGATE))
 _FOLLOW = wp.constant(int(Skill.FOLLOW))
 _FIELD = wp.constant(int(Skill.FIELD))
+_FORAGE = wp.constant(int(Skill.FORAGE))
 _RUNNING = wp.constant(int(Status.RUNNING))
 _DONE = wp.constant(int(Status.DONE))
 _FAILED = wp.constant(int(Status.FAILED))
@@ -59,6 +61,46 @@ def wall_push(p: wp.vec3, half_size: float, margin: float):
         if hi < margin:
             f[a] = f[a] - (margin - hi) / margin
     return f
+
+
+@wp.func
+def flock_vector(i: int, p: wp.vec3, h: wp.vec3, w_align: float, w_cohere: float, w_sep: float, sep_dist: float,
+                 w_wall: float, pos: wp.array(dtype=wp.vec3), vel: wp.array(dtype=wp.vec3),
+                 heading: wp.array(dtype=wp.vec3), nbr: wp.array(dtype=int), nbr_dist: wp.array(dtype=float),
+                 nbr_count: wp.array(dtype=int), capacity: int, half_size: float):
+    base = i * capacity
+    c = nbr_count[i]
+    align = h  # own heading counts, as in the Vicsek model
+    centroid = wp.vec3(0.0, 0.0, 0.0)
+    sep = wp.vec3(0.0, 0.0, 0.0)
+    for m in range(c):
+        j = nbr[base + m]
+        d = nbr_dist[base + m]
+        align = align + safe_normalize(vel[j], heading[j])
+        centroid = centroid + pos[j]
+        if d < sep_dist and d > 1.0e-6:
+            sep = sep + (p - pos[j]) / (d * d)
+    cohere = wp.vec3(0.0, 0.0, 0.0)
+    if c > 0:
+        cohere = centroid / float(c) - p
+    return w_align * safe_normalize(align, h) + w_cohere * cohere + w_sep * sep + w_wall * wall_push(p, half_size, 2.0)
+
+
+@wp.func
+def grid_value(a: wp.array(dtype=float), x: float, y: float, x0: float, y0: float, cell: float, w: int, h: int):
+    cx = wp.clamp(int((x - x0) / cell), 0, w - 1)
+    cy = wp.clamp(int((y - y0) / cell), 0, h - 1)
+    return a[cy * w + cx]
+
+
+@wp.func
+def obstacle_push(p: wp.vec3, rep: wp.array(dtype=wp.vec2), x0: float, y0: float, cell: float, n: int):
+    if n <= 1:
+        return wp.vec3(0.0, 0.0, 0.0)
+    rx = wp.clamp(int((p[0] - x0) / cell), 0, n - 1)
+    ry = wp.clamp(int((p[1] - y0) / cell), 0, n - 1)
+    r2 = rep[ry * n + rx]
+    return wp.vec3(r2[0], r2[1], 0.0)
 
 
 @wp.kernel
@@ -86,6 +128,14 @@ def run_skills(
     rep_y0: float,
     rep_cell: float,
     rep_n: int,
+    res: wp.array(dtype=float),  # resource per cell (see ecology); a single zero when there are none
+    res_x0: float,
+    res_y0: float,
+    res_cell: float,
+    res_w: int,
+    res_h: int,
+    res_scale: float,  # resource amount counted as "plenty" when slowing down on food
+    alive: wp.array(dtype=int),
     v_des: wp.array(dtype=wp.vec3),
     status: wp.array(dtype=int),
     turn_rate: wp.array(dtype=float),
@@ -99,32 +149,37 @@ def run_skills(
     out = wp.vec3(0.0, 0.0, 0.0)
     st = _RUNNING
 
+    if alive[i] == 0:
+        v_des[i] = wp.vec3(0.0, 0.0, 0.0)
+        return
     if s == _FLOCK:
-        base = i * capacity
-        c = nbr_count[i]
-        align = h  # own heading counts, as in the Vicsek model
-        centroid = wp.vec3(0.0, 0.0, 0.0)
-        sep = wp.vec3(0.0, 0.0, 0.0)
-        for m in range(c):
-            j = nbr[base + m]
-            d = nbr_dist[base + m]
-            align = align + safe_normalize(vel[j], heading[j])
-            centroid = centroid + pos[j]
-            if d < q[3] and d > 1.0e-6:
-                sep = sep + (p - pos[j]) / (d * d)
-        cohere = wp.vec3(0.0, 0.0, 0.0)
-        if c > 0:
-            cohere = centroid / float(c) - p
-        dirv = q[0] * safe_normalize(align, h) + q[1] * cohere + q[2] * sep + q[6] * wall_push(p, half_size, 2.0)
-        if q[7] > 0.0 and rep_n > 1:
-            rx = wp.clamp(int((p[0] - rep_x0) / rep_cell), 0, rep_n - 1)
-            ry = wp.clamp(int((p[1] - rep_y0) / rep_cell), 0, rep_n - 1)
-            r2 = rep[ry * rep_n + rx]
-            dirv = dirv + q[7] * wp.vec3(r2[0], r2[1], 0.0)
+        dirv = flock_vector(i, p, h, q[0], q[1], q[2], q[3], q[6], pos, vel, heading, nbr, nbr_dist, nbr_count,
+                            capacity, half_size)
+        if q[7] > 0.0:
+            dirv = dirv + q[7] * obstacle_push(p, rep, rep_x0, rep_y0, rep_cell, rep_n)
         dirv = safe_normalize(dirv, h)
         rng = wp.rand_init(seed, i)
         ang = wp.atan2(dirv[1], dirv[0]) + q[5] * (wp.randf(rng) - 0.5) * 2.0 * wp.pi
         out = q[4] * wp.vec3(wp.cos(ang), wp.sin(ang), 0.0)
+    elif s == _FORAGE:
+        # Flocking plus the local resource gradient; slow down where food is plentiful.
+        dirv = flock_vector(i, p, h, q[0], q[1], q[2], 0.4, 2.0, pos, vel, heading, nbr, nbr_dist, nbr_count,
+                            capacity, half_size)
+        dirv = dirv + q[5] * obstacle_push(p, rep, rep_x0, rep_y0, rep_cell, rep_n)
+        here = float(0.0)
+        if res_w > 1:
+            e = res_cell
+            gx = grid_value(res, p[0] + e, p[1], res_x0, res_y0, res_cell, res_w, res_h) - grid_value(res, p[0] - e, p[1], res_x0, res_y0, res_cell, res_w, res_h)
+            gy = grid_value(res, p[0], p[1] + e, res_x0, res_y0, res_cell, res_w, res_h) - grid_value(res, p[0], p[1] - e, res_x0, res_y0, res_cell, res_w, res_h)
+            g = wp.vec3(gx, gy, 0.0)
+            if wp.length(g) > 1.0e-6:
+                dirv = dirv + q[6] * wp.normalize(g)
+            here = grid_value(res, p[0], p[1], res_x0, res_y0, res_cell, res_w, res_h)
+        dirv = safe_normalize(dirv, h)
+        rng = wp.rand_init(seed, i)
+        ang = wp.atan2(dirv[1], dirv[0]) + q[4] * (wp.randf(rng) - 0.5) * 2.0 * wp.pi
+        slow = 1.0 - wp.clamp(q[7], 0.0, 1.0) * wp.clamp(here / wp.max(res_scale, 1.0e-6), 0.0, 1.0)
+        out = q[3] * slow * wp.vec3(wp.cos(ang), wp.sin(ang), 0.0)
     elif s == _NAVIGATE:
         to = wp.vec3(q[0] - p[0], q[1] - p[1], 0.0)
         d = wp.length(to)

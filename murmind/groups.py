@@ -47,8 +47,13 @@ def group_labels(pos: np.ndarray, heading: np.ndarray, nbr: np.ndarray, nbr_coun
     return connected_components(n, i[keep], j[keep])
 
 
-def group_stats(labels: np.ndarray, min_size: int = 5) -> dict[str, float]:
-    """Number of groups of at least min_size, share of agents in them, and the largest group's share."""
+def group_stats(labels: np.ndarray, min_size: int = 5, alive: np.ndarray | None = None) -> dict[str, float]:
+    """Number of groups of at least min_size, share of agents in them, and the largest group's share.
+    With `alive`, dead agents are left out (shares are of the living)."""
+    if alive is not None:
+        labels = labels[np.asarray(alive, bool)]
+    if len(labels) == 0:
+        return {"groups": 0, "in_groups": 0.0, "largest_group": 0.0, "mean_group_size": 0.0}
     size = np.bincount(labels)
     size = size[size > 0]
     big = size[size >= min_size]

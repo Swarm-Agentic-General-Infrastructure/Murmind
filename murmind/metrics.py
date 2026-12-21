@@ -14,9 +14,13 @@ import warp as wp
 def _sums(
     pos: wp.array(dtype=wp.vec3),
     vel: wp.array(dtype=wp.vec3),
-    out: wp.array(dtype=float),  # [sum ux, sum uy, sum speed, n moving, sum x, sum y]
+    alive: wp.array(dtype=int),
+    out: wp.array(dtype=float),  # [sum ux, sum uy, sum speed, n moving, sum x, sum y, n alive]
 ):
     i = wp.tid()
+    if alive[i] == 0:
+        return
+    wp.atomic_add(out, 6, 1.0)
     v = vel[i]
     s = wp.length(v)
     if s > 1.0e-3:
@@ -56,13 +60,15 @@ def _local_order(
 class Metrics:
     def __init__(self, n: int, device: str):
         self.n = n
-        self.buf = wp.zeros(6, dtype=float, device=device)
+        self.buf = wp.zeros(7, dtype=float, device=device)
         self.lbuf = wp.zeros(2, dtype=float, device=device)
         self.device = device
 
-    def compute(self, pos, vel, nbr=None, nbr_count=None, capacity: int = 0) -> dict[str, float]:
+    def compute(self, pos, vel, nbr=None, nbr_count=None, capacity: int = 0, alive=None) -> dict[str, float]:
+        if alive is None:
+            alive = wp.ones(self.n, dtype=int, device=self.device)
         self.buf.zero_()
-        wp.launch(_sums, dim=self.n, inputs=[pos, vel, self.buf], device=self.device)
+        wp.launch(_sums, dim=self.n, inputs=[pos, vel, alive, self.buf], device=self.device)
         s = self.buf.numpy().astype(np.float64)
         moving = max(s[3], 1.0)
         extra = {}
@@ -76,5 +82,6 @@ class Metrics:
             **extra,
             # polarization: 1 when all agents move in the same direction, ~0 when headings are random
             "polarization": float(np.hypot(s[0], s[1]) / moving),
-            "mean_speed": float(s[2] / self.n),
+            "mean_speed": float(s[2] / max(s[6], 1.0)),
+            "alive": int(s[6]),
         }

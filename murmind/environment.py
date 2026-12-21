@@ -33,6 +33,7 @@ class Environment:
     boxes: np.ndarray = field(default_factory=lambda: np.zeros((0, 4), np.float32))  # (M, 4) xmin ymin xmax ymax
     active: np.ndarray | None = None  # (M,) bool, default all on
     fields: NavFields | None = None
+    resources: object | None = None  # murmind.ecology.ResourceField
 
     def __post_init__(self):
         self.boxes = np.asarray(self.boxes, np.float32).reshape(-1, 4)

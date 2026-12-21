@@ -41,7 +41,7 @@ def _groups(world, link: float, angle_deg: float, min_size: int) -> dict:
     pos = world.pos.numpy()[:, :2]
     head = world.heading.numpy()[:, :2]
     lab = group_labels(pos, head, world.nbr.numpy().reshape(-1, cap), world.nbr_count.numpy(), link, np.deg2rad(angle_deg))
-    return group_stats(lab, min_size)
+    return group_stats(lab, min_size, world.alive.numpy())
 
 
 class Flocking(Task):
