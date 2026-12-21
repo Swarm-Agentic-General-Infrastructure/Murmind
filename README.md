@@ -1,5 +1,13 @@
 # Murmind
 
+<p align="center">
+  <img src="assets/flocking.gif" width="32%" alt="flocking">
+  <img src="assets/informed_flock.gif" width="32%" alt="informed flock">
+  <img src="assets/warehouse.gif" width="32%" alt="warehouse">
+</p>
+
+*Left to right: 10,000 robots flocking at 11x real time on one GPU. Robots that know the goal (orange) lead the swarm there. News of a blocked aisle passes from robot to robot.*
+
 **Large-scale embodied swarm simulation, powered by foundation models**
 
 > *To scale is to coordinate. Collective intelligence emerges from interaction.*
@@ -11,16 +19,6 @@ In Murmind, every robot is controlled by a foundation model. The model looks at 
 No swarm exists in a vacuum. In Murmind, the environment is not a backdrop but the force that steers how a swarm emerges and evolves.
 
 Build, train and test your swarm in one place, from a handful of robots to tens of thousands.
-
-## Demos
-
-<p align="center">
-  <img src="assets/flocking.gif" width="32%" alt="flocking">
-  <img src="assets/informed_flock.gif" width="32%" alt="informed flock">
-  <img src="assets/warehouse.gif" width="32%" alt="warehouse">
-</p>
-
-*Left to right: 10,000 robots flocking at 11x real time on one GPU. Robots that know the goal (orange) lead the swarm there. News of a blocked aisle passes from robot to robot.*
 
 ## Open Source
 
