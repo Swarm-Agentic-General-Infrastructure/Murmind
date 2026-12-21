@@ -8,7 +8,7 @@
 
 *Left to right: 10,000 robots flocking at 11x real time on one GPU. Robots that know the goal (orange) lead the swarm there. News of a blocked aisle passes from robot to robot.*
 
-**Large-scale embodied swarm simulation, powered by foundation models**
+**Large-scale agent-based simulator for embodied swarms with foundation-model-based controllers**
 
 > *To scale is to coordinate. Collective intelligence emerges from interaction.*
 
