@@ -215,6 +215,7 @@ class World:
         self.events: list[dict] = []  # environment changes, with their simulated time
 
         self.tick = 0
+        self.last_sense_tick = -1  # skill status is fresh for skills assigned before this tick
         self._observers: list = []  # e.g. recorders; called after every physics tick
         self.ticks_per_skill = cfg.physics_hz // cfg.skill_hz
         self.dt = 1.0 / cfg.physics_hz
@@ -235,6 +236,19 @@ class World:
         self.skill.assign(sk)
         self.params.assign(pr)
 
+    def set_skills(self, ids: np.ndarray, skill: np.ndarray, params: np.ndarray) -> None:
+        """Assign a skill (len(ids),) and parameters (len(ids), <=8) to each listed agent, in one transfer."""
+        if len(ids) == 0:
+            return
+        sk = self.skill.numpy()
+        pr = self.params.numpy()
+        sk[ids] = np.asarray(skill, np.int32)
+        q = np.asarray(params, np.float32)
+        pr[ids] = 0.0
+        pr[ids, : q.shape[1]] = q
+        self.skill.assign(sk)
+        self.params.assign(pr)
+
     def assign_skills(self, skill: np.ndarray, params: np.ndarray) -> None:
         """Set every agent's skill (N,) and parameters (N, <=8) in one transfer."""
         p = np.zeros((self.n, N_PARAMS), np.float32)
@@ -246,6 +260,7 @@ class World:
     # ---- stepping ------------------------------------------------------------------------
     def _sense_and_act(self) -> None:
         c = self.cfg
+        self.last_sense_tick = self.tick
         self.sense_grid.build(self.pos, self.max_sense)
         wp.launch(sensing.find_neighbors, dim=self.n, inputs=[self.sense_grid.id, self.pos, self.n, self.sense_radius, self.k_nearest, c.neighbor_capacity, self.max_sense, self.nbr, self.nbr_dist, self.nbr_count], device=c.device)
         wp.launch(skills.run_skills, dim=self.n, inputs=[self.pos, self.vel, self.heading, self.skill, self.params, self.nbr, self.nbr_dist, self.nbr_count, c.neighbor_capacity, c.half_size, c.seed * 1_000_003 + self.tick, self.field_dir, self.field_dist, *self.field_meta, self.v_des, self.status, self.turn_rate, 1.0 / c.skill_hz], device=c.device)

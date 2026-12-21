@@ -1,0 +1,250 @@
+"""Inference gateway: batches model requests from many agents and returns their answers later.
+
+The gateway sits between the cognitive layer and a model server. Requests from agents that wake
+up around the same time are merged into batches; each answer arrives after a latency that
+depends on the batch, the prompt length and the answer length. Physics never waits for it in
+asynchronous mode: the latency is mapped to simulated time and the decision lands late, as it
+would on a real robot.
+
+MockBackend stands in for a model server (for example vLLM serving an 8B model). It does not
+run a model: a Python function writes the answer, and a cost model of a GPU server decides how
+long the answer takes. This is enough to test scheduling, batching and back-pressure at scale
+before any GPU is spent on inference.
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, field
+from typing import Callable
+
+import numpy as np
+
+from murmind.agents import Decision, Event, Observation
+
+
+def count_tokens(text: str) -> int:
+    """Rough token count (about 4 characters per token for English and JSON)."""
+    return max(1, len(text) // 4)
+
+
+@dataclass
+class Request:
+    agent_id: int
+    prompt: str
+    max_tokens: int
+    submit_time: float  # simulated seconds
+    prompt_tokens: int = 0
+
+    def __post_init__(self):
+        self.prompt_tokens = self.prompt_tokens or count_tokens(self.prompt)
+
+
+class Ticket:
+    """One request in flight. `done` turns true once the answer has arrived."""
+
+    def __init__(self, request: Request):
+        self.request = request
+        self.done = False
+        self.text: str | None = None
+        self.output_tokens = 0
+        self.latency = 0.0  # server-side seconds from submission to answer
+        self.finish_time = np.inf  # simulated time at which the answer is available
+
+
+@dataclass
+class ServerModel:
+    """Cost model of one model replica with continuous batching.
+
+    Defaults are rough figures for an 8B model in bf16 on one H100 (to be replaced by measurements):
+    prefill about 20k tokens/s, one decode step about 12 ms plus 0.15 ms per sequence in the batch.
+    """
+
+    replicas: int = 1
+    max_batch: int = 128
+    prefill_tokens_per_s: float = 20_000.0
+    decode_step_s: float = 0.012
+    decode_step_per_seq_s: float = 0.00015
+
+    def batch_times(self, prompt_tokens: np.ndarray, output_tokens: np.ndarray) -> np.ndarray:
+        """Seconds until each sequence of one batch is finished (prefill first, then decode)."""
+        b = len(prompt_tokens)
+        prefill = prompt_tokens.sum() / self.prefill_tokens_per_s
+        step = self.decode_step_s + self.decode_step_per_seq_s * b
+        return prefill + output_tokens * step
+
+
+class MockBackend:
+    """A model server that is not a model: `respond(prompt) -> text`, timed by a ServerModel."""
+
+    def __init__(self, respond: Callable[[str], str], server: ServerModel | None = None):
+        self.respond = respond
+        self.server = server or ServerModel()
+
+    def run_batch(self, requests: list[Request]) -> tuple[list[str], np.ndarray, np.ndarray]:
+        texts = [self.respond(r.prompt) for r in requests]
+        out_tok = np.array([min(count_tokens(t), r.max_tokens) for t, r in zip(texts, requests)], float)
+        dur = self.server.batch_times(np.array([r.prompt_tokens for r in requests], float), out_tok)
+        return texts, out_tok, dur
+
+
+@dataclass
+class GatewayStats:
+    requests: int = 0
+    answered: int = 0
+    batches: int = 0
+    prompt_tokens: int = 0
+    output_tokens: int = 0
+    batch_sizes: list = field(default_factory=list)
+    latencies: list = field(default_factory=list)
+    max_queue: int = 0
+    stall: float = 0.0  # synchronous mode: server seconds the simulation waited
+
+    def summary(self) -> dict:
+        lat = np.array(self.latencies) if self.latencies else np.zeros(1)
+        bs = np.array(self.batch_sizes) if self.batch_sizes else np.zeros(1)
+        return {"requests": self.requests, "answered": self.answered, "batches": self.batches,
+                "mean_batch": round(float(bs.mean()), 1), "max_batch": int(bs.max()),
+                "latency_p50": round(float(np.percentile(lat, 50)), 3), "latency_p95": round(float(np.percentile(lat, 95)), 3),
+                "latency_max": round(float(lat.max()), 3), "max_queue": self.max_queue,
+                "prompt_tokens": self.prompt_tokens, "output_tokens": self.output_tokens, "stall_s": round(self.stall, 2)}
+
+
+class Gateway:
+    """Queues requests, forms batches when a replica is free, and releases answers on time.
+
+    Server time and simulated time are linked by `time_scale` (simulated seconds per server
+    second): 1.0 means the simulation runs at real-time speed relative to the model server.
+    """
+
+    def __init__(self, backend: MockBackend, time_scale: float = 1.0):
+        self.backend = backend
+        self.time_scale = time_scale
+        self.queue: list[Ticket] = []
+        self.in_flight: list[Ticket] = []
+        self.free_at = np.zeros(backend.server.replicas)  # simulated time each replica becomes free
+        self.stats = GatewayStats()
+
+    def submit(self, request: Request) -> Ticket:
+        t = Ticket(request)
+        self.queue.append(t)
+        self.stats.requests += 1
+        self.stats.prompt_tokens += request.prompt_tokens
+        self.stats.max_queue = max(self.stats.max_queue, len(self.queue))
+        return t
+
+    def _dispatch(self, now: float) -> None:
+        """Start batches on every replica that is free by `now`."""
+        mb = self.backend.server.max_batch
+        while self.queue:
+            r = int(np.argmin(self.free_at))
+            start = max(self.free_at[r], min(t.request.submit_time for t in self.queue[:mb]))
+            if start > now:
+                break
+            batch = [t for t in self.queue if t.request.submit_time <= start][:mb]
+            ids = {id(t) for t in batch}
+            self.queue = [t for t in self.queue if id(t) not in ids]
+            texts, out_tok, dur = self.backend.run_batch([t.request for t in batch])
+            for t, text, o, d in zip(batch, texts, out_tok, dur):
+                t.text, t.output_tokens = text, int(o)
+                t.finish_time = start + d * self.time_scale
+                t.latency = (t.finish_time - t.request.submit_time) / self.time_scale
+                self.in_flight.append(t)
+            self.free_at[r] = start + dur.max() * self.time_scale
+            self.stats.batches += 1
+            self.stats.batch_sizes.append(len(batch))
+
+    def poll(self, now: float) -> list[Ticket]:
+        """Advance the server to simulated time `now`; return the answers that arrived."""
+        self._dispatch(now)
+        ready = [t for t in self.in_flight if t.finish_time <= now]
+        if ready:
+            self.in_flight = [t for t in self.in_flight if t.finish_time > now]
+            for t in ready:
+                t.done = True
+                self.stats.answered += 1
+                self.stats.output_tokens += t.output_tokens
+                self.stats.latencies.append(t.latency)
+        return ready
+
+    def drain(self, now: float) -> list[Ticket]:
+        """Synchronous mode: the simulation pauses until every queued request is answered.
+
+        Server time spent waiting is added to `stats.stall` and does not advance simulated time.
+        """
+        self._dispatch(np.inf)
+        ready, self.in_flight = self.in_flight, []
+        if ready:
+            self.stats.stall += max(0.0, max(t.finish_time for t in ready) - now) / self.time_scale
+        for t in ready:
+            t.done = True
+            t.finish_time = now
+            self.stats.answered += 1
+            self.stats.output_tokens += t.output_tokens
+            self.stats.latencies.append(t.latency)
+        self.free_at[:] = now
+        return ready
+
+    @property
+    def busy(self) -> int:
+        return len(self.queue) + len(self.in_flight)
+
+
+class PendingDecision:
+    """What a model controller hands back: the decision once the gateway has the answer."""
+
+    def __init__(self, ticket: Ticket, parse: Callable[[str], Decision]):
+        self.ticket = ticket
+        self.parse = parse
+
+    @property
+    def done(self) -> bool:
+        return self.ticket.done
+
+    def result(self) -> Decision:
+        return self.parse(self.ticket.text or "")
+
+
+def parse_json_decision(text: str) -> Decision:
+    """Parse a model answer: a JSON object with skill_calls / messages / memory (or one call)."""
+    s = text.strip()
+    if s.startswith("```"):
+        s = s.strip("`")
+        s = s[s.find("{"):]
+    i, j = s.find("{"), s.rfind("}")
+    if i < 0 or j < i:
+        raise ValueError("answer is not a JSON object")
+    try:
+        d = json.loads(s[i: j + 1])
+    except json.JSONDecodeError as e:
+        raise ValueError(f"answer is not valid JSON: {e.msg}") from None
+    if not isinstance(d, dict):
+        raise ValueError("answer is not a JSON object")
+    return Decision.from_dict(d)
+
+
+class ModelController:
+    """A controller backed by a model behind the gateway.
+
+    `render(agent_id, event, obs) -> prompt` turns the local observation into the prompt; the
+    answer is parsed as JSON. The same controller works with the mock backend and a real server.
+    """
+
+    kind = "llm"
+
+    def __init__(self, gateway: Gateway, render: Callable[[int, Event, Observation], str], max_tokens: int = 128,
+                 parse: Callable[[str], Decision] = parse_json_decision):
+        self.gateway = gateway
+        self.render = render
+        self.max_tokens = max_tokens
+        self.parse = parse
+
+    def on_event(self, agent_id: int, event: Event, obs: Observation) -> PendingDecision:
+        prompt = self.render(agent_id, event, obs)
+        ticket = self.gateway.submit(Request(agent_id, prompt, self.max_tokens, submit_time=event.time))
+        return PendingDecision(ticket, self.parse)
+
+
+def default_prompt(agent_id: int, event: Event, obs: Observation, system: str = "") -> str:
+    """A compact JSON prompt: system text, the waking event and the local observation."""
+    return json.dumps({"system": system, "event": event.to_dict(), "observation": obs.to_dict()}, separators=(",", ":"))
