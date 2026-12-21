@@ -118,9 +118,10 @@ def main() -> None:
     ap.add_argument("--p-invalid", type=float, default=0.02)
     ap.add_argument("--channel-drop", type=float, default=0.1)
     ap.add_argument("--backend", choices=["mock", "remote"], default="mock")
-    ap.add_argument("--url", default="http://127.0.0.1:8000/v1", help="OpenAI-compatible server (remote backend)")
+    ap.add_argument("--url", default="http://127.0.0.1:8000/v1",
+                    help="OpenAI-compatible server (remote backend); several replicas separated by commas")
     ap.add_argument("--model-name", default="Qwen/Qwen3-8B")
-    ap.add_argument("--max-concurrency", type=int, default=256)
+    ap.add_argument("--max-concurrency", type=int, default=256, help="requests in flight per server")
     ap.add_argument("--extra-body", default='{"chat_template_kwargs": {"enable_thinking": false}}')
     ap.add_argument("--no-pace", action="store_true", help="remote backend: do not pace the simulation to wall time")
     ap.add_argument("--device", default="cuda:0")
@@ -154,7 +155,7 @@ def main() -> None:
                               time_scale=args.time_scale)
             ctrl = ModelController(gateway, lambda i, e, o: default_prompt(i, e, o, SYSTEM), max_tokens=96)
         else:
-            gateway = RemoteGateway(args.url, args.model_name, system=real_system(goal_r), max_concurrency=args.max_concurrency,
+            gateway = RemoteGateway(args.url.split(","), args.model_name, system=real_system(goal_r), max_concurrency=args.max_concurrency,
                                     time_scale=args.time_scale, json_schema=DECISION_SCHEMA, extra_body=json.loads(args.extra_body))
             ctrl = ModelController(gateway, render_with_goal, max_tokens=320)
         channel = LocalChannel(args.n, ChannelConfig(range=3.0, delay=0.2, drop=args.channel_drop), seed=args.seed)
@@ -215,6 +216,8 @@ def main() -> None:
                "wall_s": round(time.perf_counter() - t0, 1)}
     if cog:
         summary.update({"gateway": cog.gateway.stats.summary(), "cognition": cog.stats, "channel": cog.channel.stats})
+        if hasattr(cog.gateway, "server_summary"):
+            summary["servers"] = cog.gateway.server_summary()
         cog.close()
         if hasattr(cog.gateway, "close"):
             cog.gateway.close()

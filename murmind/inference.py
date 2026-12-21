@@ -35,6 +35,7 @@ class Request:
     max_tokens: int
     submit_time: float  # simulated seconds
     prompt_tokens: int = 0
+    model: str | None = None  # which model answers; None means the gateway's default
 
     def __post_init__(self):
         self.prompt_tokens = self.prompt_tokens or count_tokens(self.prompt)
@@ -236,15 +237,16 @@ class ModelController:
     kind = "llm"
 
     def __init__(self, gateway: Gateway, render: Callable[[int, Event, Observation], str], max_tokens: int = 128,
-                 parse: Callable[[str], Decision] = parse_json_decision):
+                 parse: Callable[[str], Decision] = parse_json_decision, model: str | None = None):
         self.gateway = gateway
         self.render = render
         self.max_tokens = max_tokens
         self.parse = parse
+        self.model = model  # with a RemoteGateway that serves several models, the one this controller uses
 
     def on_event(self, agent_id: int, event: Event, obs: Observation) -> PendingDecision:
         prompt = self.render(agent_id, event, obs)
-        ticket = self.gateway.submit(Request(agent_id, prompt, self.max_tokens, submit_time=event.time))
+        ticket = self.gateway.submit(Request(agent_id, prompt, self.max_tokens, submit_time=event.time, model=self.model))
         return PendingDecision(ticket, self.parse)
 
 
@@ -253,57 +255,122 @@ def default_prompt(agent_id: int, event: Event, obs: Observation, system: str = 
     return json.dumps({"system": system, "event": event.to_dict(), "observation": obs.to_dict()}, separators=(",", ":"))
 
 
-class RemoteGateway:
-    """Gateway to a real model server with an OpenAI-compatible chat API (for example vLLM).
+@dataclass
+class ServerStats:
+    url: str
+    model: str
+    inflight: int = 0
+    requests: int = 0
+    errors: int = 0
+    down_until: float = 0.0  # after an error the server gets no new requests for a few seconds
+    latencies: list = field(default_factory=list)
 
-    Requests are sent concurrently; the server does the batching (vLLM batches continuously).
+    def summary(self) -> dict:
+        lat = np.array(self.latencies) if self.latencies else np.zeros(1)
+        return {"url": self.url, "model": self.model, "requests": self.requests, "errors": self.errors,
+                "latency_p50": round(float(np.percentile(lat, 50)), 3), "latency_p95": round(float(np.percentile(lat, 95)), 3)}
+
+
+class RemoteGateway:
+    """Gateway to real model servers with an OpenAI-compatible chat API (for example vLLM).
+
+    `servers` is one base URL, a list of URLs serving the same model (replicas), or a dict from
+    model name to its URLs, so that different agents can run different models. Each request goes
+    to the replica of its model with the fewest requests in flight; if that server fails, the
+    request is tried on the other replicas, and the failed server gets no new requests for
+    `cooldown` seconds. Requests are sent concurrently and the servers do the
+    batching (vLLM batches continuously).
+
     An answer that took L seconds of wall time lands at submit_time + L * time_scale in
     simulated time. Run the simulation paced to wall time (see `pace`) so that this mapping
     holds; if the simulation runs ahead, answers land late and `stats.late` counts it.
     """
 
-    def __init__(self, base_url: str, model: str, system: str = "", max_concurrency: int = 256,
-                 time_scale: float = 1.0, temperature: float = 0.0, json_schema: dict | None = None,
-                 extra_body: dict | None = None, request_timeout: float = 120.0):
+    def __init__(self, servers: str | list[str] | dict[str, list[str]], model: str | None = None, system: str = "",
+                 max_concurrency: int = 256, time_scale: float = 1.0, temperature: float = 0.0,
+                 json_schema: dict | None = None, extra_body: dict | None = None, request_timeout: float = 120.0,
+                 cooldown: float = 5.0):
         import threading
         from concurrent.futures import ThreadPoolExecutor
 
-        self.url = base_url.rstrip("/") + "/chat/completions"
-        self.model = model
+        if isinstance(servers, str):
+            servers = [servers]
+        if not isinstance(servers, dict):
+            if model is None:
+                raise ValueError("give the model name served at these URLs")
+            servers = {model: list(servers)}
+        self.model = model or next(iter(servers))  # default for requests that name no model
+        self.servers = {m: [ServerStats(u.rstrip("/"), m) for u in urls] for m, urls in servers.items()}
+        if self.model not in self.servers:
+            raise ValueError(f"no server for the default model {self.model}")
         self.system = system
         self.time_scale = time_scale
         self.temperature = temperature
         self.json_schema = json_schema
         self.extra_body = extra_body or {}
         self.request_timeout = request_timeout
-        self.pool = ThreadPoolExecutor(max_workers=max_concurrency)
+        self.cooldown = cooldown
+        n = sum(len(v) for v in self.servers.values())
+        self.pool = ThreadPoolExecutor(max_workers=max_concurrency * n)  # max_concurrency requests in flight per server
         self.lock = threading.Lock()
-        self.arrived: list[Ticket] = []  # answered by the server, not yet landed in the simulation
+        self.arrived: list[Ticket] = []  # answered by a server, not yet landed in the simulation
         self.waiting: list[Ticket] = []
         self.futures = []
         self.stats = GatewayStats()
 
-    def _call(self, t: Ticket) -> None:
+    def _pick(self, model: str, tried: set) -> ServerStats | None:
         import time
+
+        with self.lock:
+            free = [s for s in self.servers[model] if s.url not in tried]
+            if not free:
+                return None
+            now = time.monotonic()
+            up = [s for s in free if s.down_until <= now]
+            s = min(up or free, key=lambda s: s.inflight)
+            s.inflight += 1
+            s.requests += 1
+            return s
+
+    def _post(self, s: ServerStats, t: Ticket) -> dict:
         import urllib.request
 
-        body = {"model": self.model, "max_tokens": t.request.max_tokens, "temperature": self.temperature,
+        body = {"model": s.model, "max_tokens": t.request.max_tokens, "temperature": self.temperature,
                 "messages": ([{"role": "system", "content": self.system}] if self.system else [])
                 + [{"role": "user", "content": t.request.prompt}], **self.extra_body}
         if self.json_schema is not None:
             body["response_format"] = {"type": "json_schema", "json_schema": {"name": "decision", "schema": self.json_schema}}
-        try:
-            req = urllib.request.Request(self.url, data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
-            with urllib.request.urlopen(req, timeout=self.request_timeout) as r:
-                d = json.loads(r.read())
+        req = urllib.request.Request(s.url + "/chat/completions", data=json.dumps(body).encode(),
+                                     headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=self.request_timeout) as r:
+            return json.loads(r.read())
+
+    def _call(self, t: Ticket) -> None:
+        import time
+
+        model = t.request.model or self.model
+        tried: set = set()
+        t.text = ""
+        while (s := self._pick(model, tried)) is not None:
+            tried.add(s.url)
+            t0 = time.perf_counter()
+            try:
+                d = self._post(s, t)
+            except Exception:  # try another replica; with none left the answer becomes an invalid decision
+                with self.lock:
+                    s.inflight -= 1
+                    s.errors += 1
+                    s.down_until = time.monotonic() + self.cooldown
+                    self.stats.http_errors += 1
+                continue
+            with self.lock:
+                s.inflight -= 1
+                s.latencies.append(time.perf_counter() - t0)
             t.text = d["choices"][0]["message"]["content"] or ""
             u = d.get("usage", {})
             t.output_tokens = int(u.get("completion_tokens", count_tokens(t.text)))
             t.request.prompt_tokens = int(u.get("prompt_tokens", t.request.prompt_tokens))
-        except Exception:  # the answer becomes an invalid decision and is retried
-            t.text = ""
-            with self.lock:
-                self.stats.http_errors += 1
+            break
         t.latency = time.perf_counter() - t.wall_submit  # includes waiting for a free connection
         with self.lock:
             self.arrived.append(t)
@@ -311,6 +378,8 @@ class RemoteGateway:
     def submit(self, request: Request) -> Ticket:
         import time
 
+        if request.model is not None and request.model not in self.servers:
+            raise ValueError(f"no server for model {request.model}")
         t = Ticket(request)
         t.wall_submit = time.perf_counter()
         self.waiting.append(t)
@@ -361,6 +430,9 @@ class RemoteGateway:
     @property
     def busy(self) -> int:
         return len(self.waiting)
+
+    def server_summary(self) -> list[dict]:
+        return [s.summary() for v in self.servers.values() for s in v]
 
     def close(self) -> None:
         self.pool.shutdown(wait=False, cancel_futures=True)

@@ -24,6 +24,16 @@ python examples/informed_flock/informed_flock.py --backend remote --url http://1
     --n 10000 --models 1000 --informed 0.3 --seconds 300 --log decisions.jsonl
 ```
 
+On several GPUs, run one model server per GPU and keep the simulation on its own GPU. The gateway sends each request to the least busy server:
+
+```bash
+python -m murmind.serve --model Qwen/Qwen3-8B --gpus 1,2,3 --urls-file urls.txt -- --max-model-len 4096
+CUDA_VISIBLE_DEVICES=0 python examples/informed_flock/informed_flock.py --backend remote --url $(cat urls.txt) \
+    --n 10000 --models 1000 --informed 0.3 --seconds 300
+```
+
+To find out how many model agents your servers can carry before running the full simulation, use `python -m murmind.loadtest --url $(cat urls.txt) --model Qwen/Qwen3-8B --agents 1000 --interval 5`.
+
 Useful flags: `--heartbeat` and `--heartbeat-max` (adaptive wake-up interval), `--mode sync` (the simulation waits for every decision), `--model-name`, `--max-concurrency`, `--record run.mrec` (record for replay).
 
 ## What you get
@@ -37,7 +47,7 @@ Useful flags: `--heartbeat` and `--heartbeat-max` (adaptive wake-up interval), `
 | Decisions | 20 per second, latency p50 43 s, p95 68 s |
 | Invalid answers | 17 of 5,891 |
 
-One GPU is the bottleneck here. Keeping every model agent's wake-up interval at 10 s takes about 140 decisions per second, roughly seven such GPUs.
+One GPU is the bottleneck here. With the simulation on one GPU and three model servers on three more, the same run makes 69 decisions per second (latency p50 11 s), and 826 model agents know the goal after 300 s. Throughput grows linearly with the number of servers, about 23 decisions per second per A100.
 
 ![qwen3-8b](figures/qwen3_8b.png)
 
