@@ -25,12 +25,47 @@ import numpy as np
 from murmind import AgentSpec, Skill, World, WorldConfig
 from murmind.cognition import Cognition, CognitionConfig
 from murmind.comm import ChannelConfig, LocalChannel
-from murmind.inference import Gateway, MockBackend, ModelController, ServerModel, default_prompt
+from murmind.inference import (DECISION_SCHEMA, Gateway, MockBackend, ModelController, RemoteGateway, ServerModel,
+                                default_prompt)
 
 FLOCK = [1.0, 0.05, 0.05, 0.4, 0.5, 0.05, 2.0]  # align, cohere, separate, sep_dist, speed, noise, w_wall
 SYSTEM = ("You control one robot in a swarm. You see only your neighbors. Answer with JSON: "
           '{"skill_calls": [{"skill": ..., "args": {...}, "timeout": s}], "messages": [{"text": ...}], "memory": {...}}. '
           "Skills: stop, navigate_to(x, y, speed, tolerance), follow(target, distance, speed), flock(align, cohere, separate, speed).")
+
+
+def real_system(goal_r: float) -> str:
+    return f"""You control one ground robot in a swarm of thousands. You know only what is in your observation: your own state, up to 8 nearest neighbors (positions relative to you in meters), messages from nearby robots, and your memory. You are woken when something happens ("event"). Decide what your robot does next. Answer with one JSON object and nothing else.
+
+Skills (put them in "skill_calls"; each may have "timeout" in seconds):
+- flock: move together with your neighbors. Use {{"skill": "flock"}} with no args.
+- navigate_to: drive to absolute coordinates. args: x, y, speed (max 0.6 m/s), tolerance (m).
+- follow: follow a visible neighbor. args: target (e.g. "neighbor:0"), distance, speed.
+- stop: stand still.
+"messages": short texts sent to robots within 3 m, e.g. {{"text": "goal 12.5 -3.0"}}.
+"memory": facts to keep; they come back in your observation next time.
+
+Task: the swarm must reach a goal area. Nobody sees the whole swarm, and nobody is in charge. Follow exactly one case:
+Case A, your memory has "goal" [X, Y]: you know the goal, and "goal_info" tells you its distance and how many neighbors are behind you. If goal_info.distance_m is more than {goal_r:.0f}, you must lead: navigate_to X, Y (tolerance {goal_r:.0f}, timeout 10) with speed 0.5 if goal_info.neighbors_behind is at least 2, else 0.3. Only if distance_m is {goal_r:.0f} or less, flock. If memory "told" is not true, or the event is "heartbeat", send the message "goal X Y" with X and Y copied exactly from your memory, and set memory "told" to true.
+Case B, no "goal" in memory but an inbox message says "goal X Y": save memory {{"goal": [X, Y], "told": false}} with X and Y copied exactly from the message, then act as in case A.
+Case C, no "goal" in memory and no goal message: flock. Send no messages and write no goal. Never make up a goal or use your own position as one.
+If the observation has an "error", your last answer was rejected: fix it.
+Write the JSON on one line, without spaces or line breaks between items.
+
+Example: {{"skill_calls": [{{"skill": "navigate_to", "args": {{"x": 40.0, "y": 40.0, "speed": 0.5, "tolerance": {goal_r:.0f}}}, "timeout": 10}}], "messages": [{{"text": "goal 40.0 40.0"}}], "memory": {{"goal": [40.0, 40.0], "told": true}}}}"""
+
+
+def render_with_goal(agent_id, event, obs) -> str:
+    """Prompt for a real model. The robot works out, from its own position and memory, how far
+    the remembered goal is and how many neighbors are behind it, so the model need not do arithmetic."""
+    o = obs.to_dict()
+    g = obs.memory.get("goal")
+    if isinstance(g, (list, tuple)) and len(g) == 2:
+        to = np.array(g, float) - np.array(obs.position)
+        d = float(np.linalg.norm(to))
+        behind = sum(1 for n in obs.neighbors if float(np.dot(n.rel, to)) < 0)
+        o["goal_info"] = {"distance_m": round(d, 1), "neighbors_behind": behind}
+    return json.dumps({"event": event.to_dict(), "observation": o}, separators=(",", ":"))
 
 
 def mock_model(goal_radius: float, rng: np.random.Generator, p_invalid: float):
@@ -82,6 +117,12 @@ def main() -> None:
     ap.add_argument("--heartbeat-max", type=float, default=None, help="enable the adaptive heartbeat up to this gap [s]")
     ap.add_argument("--p-invalid", type=float, default=0.02)
     ap.add_argument("--channel-drop", type=float, default=0.1)
+    ap.add_argument("--backend", choices=["mock", "remote"], default="mock")
+    ap.add_argument("--url", default="http://127.0.0.1:8000/v1", help="OpenAI-compatible server (remote backend)")
+    ap.add_argument("--model-name", default="Qwen/Qwen3-8B")
+    ap.add_argument("--max-concurrency", type=int, default=256)
+    ap.add_argument("--extra-body", default='{"chat_template_kwargs": {"enable_thinking": false}}')
+    ap.add_argument("--no-pace", action="store_true", help="remote backend: do not pace the simulation to wall time")
     ap.add_argument("--device", default="cuda:0")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--report-every", type=float, default=10.0)
@@ -106,9 +147,14 @@ def main() -> None:
 
     cog = None
     if args.models:
-        gateway = Gateway(MockBackend(mock_model(goal_r, rng, args.p_invalid), ServerModel(replicas=args.replicas)),
-                          time_scale=args.time_scale)
-        ctrl = ModelController(gateway, lambda i, e, o: default_prompt(i, e, o, SYSTEM), max_tokens=96)
+        if args.backend == "mock":
+            gateway = Gateway(MockBackend(mock_model(goal_r, rng, args.p_invalid), ServerModel(replicas=args.replicas)),
+                              time_scale=args.time_scale)
+            ctrl = ModelController(gateway, lambda i, e, o: default_prompt(i, e, o, SYSTEM), max_tokens=96)
+        else:
+            gateway = RemoteGateway(args.url, args.model_name, system=real_system(goal_r), max_concurrency=args.max_concurrency,
+                                    time_scale=args.time_scale, json_schema=DECISION_SCHEMA, extra_body=json.loads(args.extra_body))
+            ctrl = ModelController(gateway, render_with_goal, max_tokens=320)
         channel = LocalChannel(args.n, ChannelConfig(range=3.0, delay=0.2, drop=args.channel_drop), seed=args.seed)
         cog = Cognition(world, [(model_ids, ctrl)], CognitionConfig(mode=args.mode, log_path=args.log, heartbeat=args.heartbeat,
                                                                      heartbeat_max=args.heartbeat_max),
@@ -122,9 +168,19 @@ def main() -> None:
     world.sync()
     t0 = time.perf_counter()
     rows = []
+    pace = args.backend == "remote" and not args.no_pace
+    chunk = max(1, int(0.05 * world.cfg.physics_hz))
     while world.time < args.seconds:
-        world.step(ticks)
-        world.sync()
+        if pace:  # simulated time follows wall time, so server latency maps onto simulated time
+            for _ in range(ticks // chunk):
+                world.step(chunk)
+                world.sync()
+                ahead = world.time / args.time_scale - (time.perf_counter() - t0)
+                if ahead > 0:
+                    time.sleep(ahead)
+        else:
+            world.step(ticks)
+            world.sync()
         wall = time.perf_counter() - t0
         p = world.pos.numpy()[:, :2]
         at_goal = float(np.mean(np.linalg.norm(p - goal, axis=1) < goal_r))
@@ -143,6 +199,8 @@ def main() -> None:
     if cog:
         summary.update({"gateway": cog.gateway.stats.summary(), "cognition": cog.stats, "channel": cog.channel.stats})
         cog.close()
+        if hasattr(cog.gateway, "close"):
+            cog.gateway.close()
     print(json.dumps(summary), flush=True)
     if args.out:
         with open(args.out, "w") as f:

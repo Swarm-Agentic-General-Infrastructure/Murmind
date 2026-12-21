@@ -99,6 +99,8 @@ class GatewayStats:
     latencies: list = field(default_factory=list)
     max_queue: int = 0
     stall: float = 0.0  # synchronous mode: server seconds the simulation waited
+    late: int = 0  # remote server: answers that arrived after the simulation had passed their landing time
+    http_errors: int = 0
 
     def summary(self) -> dict:
         lat = np.array(self.latencies) if self.latencies else np.zeros(1)
@@ -107,7 +109,8 @@ class GatewayStats:
                 "mean_batch": round(float(bs.mean()), 1), "max_batch": int(bs.max()),
                 "latency_p50": round(float(np.percentile(lat, 50)), 3), "latency_p95": round(float(np.percentile(lat, 95)), 3),
                 "latency_max": round(float(lat.max()), 3), "max_queue": self.max_queue,
-                "prompt_tokens": self.prompt_tokens, "output_tokens": self.output_tokens, "stall_s": round(self.stall, 2)}
+                "prompt_tokens": self.prompt_tokens, "output_tokens": self.output_tokens, "stall_s": round(self.stall, 2),
+                "late": self.late, "http_errors": self.http_errors}
 
 
 class Gateway:
@@ -248,3 +251,133 @@ class ModelController:
 def default_prompt(agent_id: int, event: Event, obs: Observation, system: str = "") -> str:
     """A compact JSON prompt: system text, the waking event and the local observation."""
     return json.dumps({"system": system, "event": event.to_dict(), "observation": obs.to_dict()}, separators=(",", ":"))
+
+
+class RemoteGateway:
+    """Gateway to a real model server with an OpenAI-compatible chat API (for example vLLM).
+
+    Requests are sent concurrently; the server does the batching (vLLM batches continuously).
+    An answer that took L seconds of wall time lands at submit_time + L * time_scale in
+    simulated time. Run the simulation paced to wall time (see `pace`) so that this mapping
+    holds; if the simulation runs ahead, answers land late and `stats.late` counts it.
+    """
+
+    def __init__(self, base_url: str, model: str, system: str = "", max_concurrency: int = 256,
+                 time_scale: float = 1.0, temperature: float = 0.0, json_schema: dict | None = None,
+                 extra_body: dict | None = None, request_timeout: float = 120.0):
+        import threading
+        from concurrent.futures import ThreadPoolExecutor
+
+        self.url = base_url.rstrip("/") + "/chat/completions"
+        self.model = model
+        self.system = system
+        self.time_scale = time_scale
+        self.temperature = temperature
+        self.json_schema = json_schema
+        self.extra_body = extra_body or {}
+        self.request_timeout = request_timeout
+        self.pool = ThreadPoolExecutor(max_workers=max_concurrency)
+        self.lock = threading.Lock()
+        self.arrived: list[Ticket] = []  # answered by the server, not yet landed in the simulation
+        self.waiting: list[Ticket] = []
+        self.futures = []
+        self.stats = GatewayStats()
+
+    def _call(self, t: Ticket) -> None:
+        import time
+        import urllib.request
+
+        body = {"model": self.model, "max_tokens": t.request.max_tokens, "temperature": self.temperature,
+                "messages": ([{"role": "system", "content": self.system}] if self.system else [])
+                + [{"role": "user", "content": t.request.prompt}], **self.extra_body}
+        if self.json_schema is not None:
+            body["response_format"] = {"type": "json_schema", "json_schema": {"name": "decision", "schema": self.json_schema}}
+        try:
+            req = urllib.request.Request(self.url, data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=self.request_timeout) as r:
+                d = json.loads(r.read())
+            t.text = d["choices"][0]["message"]["content"] or ""
+            u = d.get("usage", {})
+            t.output_tokens = int(u.get("completion_tokens", count_tokens(t.text)))
+            t.request.prompt_tokens = int(u.get("prompt_tokens", t.request.prompt_tokens))
+        except Exception:  # the answer becomes an invalid decision and is retried
+            t.text = ""
+            with self.lock:
+                self.stats.http_errors += 1
+        t.latency = time.perf_counter() - t.wall_submit  # includes waiting for a free connection
+        with self.lock:
+            self.arrived.append(t)
+
+    def submit(self, request: Request) -> Ticket:
+        import time
+
+        t = Ticket(request)
+        t.wall_submit = time.perf_counter()
+        self.waiting.append(t)
+        self.stats.requests += 1
+        self.stats.max_queue = max(self.stats.max_queue, len(self.waiting))
+        self.futures.append(self.pool.submit(self._call, t))
+        return t
+
+    def _land(self, t: Ticket, now: float) -> None:
+        t.done = True
+        self.waiting.remove(t)
+        self.stats.answered += 1
+        self.stats.prompt_tokens += t.request.prompt_tokens
+        self.stats.output_tokens += t.output_tokens
+        self.stats.latencies.append(t.latency)
+
+    def poll(self, now: float) -> list[Ticket]:
+        with self.lock:
+            new, self.arrived = self.arrived, []
+        for t in new:
+            t.finish_time = t.request.submit_time + t.latency * self.time_scale
+            if t.finish_time < now - 0.2:  # the simulation ran ahead of the server
+                self.stats.late += 1
+        ready = []
+        for t in list(self.waiting):
+            if np.isfinite(t.finish_time) and t.finish_time <= now:
+                self._land(t, now)
+                ready.append(t)
+        self.futures = [f for f in self.futures if not f.done()]
+        return ready
+
+    def drain(self, now: float) -> list[Ticket]:
+        import time
+        from concurrent.futures import wait
+
+        t0 = time.perf_counter()
+        wait(self.futures)
+        self.futures = []
+        self.stats.stall += time.perf_counter() - t0
+        with self.lock:
+            self.arrived = []
+        ready = list(self.waiting)
+        for t in ready:
+            t.finish_time = now
+            self._land(t, now)
+        return ready
+
+    @property
+    def busy(self) -> int:
+        return len(self.waiting)
+
+    def close(self) -> None:
+        self.pool.shutdown(wait=False, cancel_futures=True)
+
+
+DECISION_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "skill_calls": {"type": "array", "maxItems": 3, "items": {
+            "type": "object",
+            "properties": {"skill": {"type": "string", "enum": ["stop", "navigate_to", "follow", "flock"]},
+                           "args": {"type": "object"}, "timeout": {"type": "number"}},
+            "required": ["skill"]}},
+        "messages": {"type": "array", "maxItems": 2, "items": {
+            "type": "object", "properties": {"text": {"type": "string", "maxLength": 120}, "to": {"type": "string"}},
+            "required": ["text"]}},
+        "memory": {"type": "object"},
+    },
+    "required": ["skill_calls"],
+}
