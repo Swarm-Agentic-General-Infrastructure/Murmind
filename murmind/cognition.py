@@ -38,6 +38,11 @@ class CognitionConfig:
     mode: str = "async"  # "async": physics never waits; "sync": wait for every answer
     check_hz: float = 10.0  # how often events are detected
     heartbeat: float = 10.0  # longest gap between decisions [s]
+    # Adaptive heartbeat: when a heartbeat wake ends with "carry on" (same skill, same
+    # parameters), the agent's gap grows by heartbeat_growth, up to heartbeat_max. Any other
+    # event, or a changed decision, resets it to `heartbeat`. heartbeat_max=None keeps it fixed.
+    heartbeat_max: float | None = None
+    heartbeat_growth: float = 2.0
     cooldown: float = 1.0  # no new wake within this time after the last one [s]
     neighbor_change: int = 3  # wake when the neighbor count changed this much since the last wake
     max_retries: int = 2  # invalid answers sent back to the model before giving up
@@ -138,6 +143,8 @@ class Cognition:
         self.deadline = np.full(n, np.inf)
         self.count_at_wake = np.zeros(n, int)
         self.retries = np.zeros(n, int)
+        self.hb = np.full(n, cfg.heartbeat)  # current heartbeat gap per agent
+        self.current: dict[int, tuple[int, list]] = {}  # skill and parameters last assigned
         self.pending: dict[int, tuple[PendingDecision, Event, dict, str | None]] = {}
         self.plans: dict[int, list] = {}  # remaining skill calls after the current one
         self.memory: list[dict] = [{} for _ in range(n)]
@@ -217,7 +224,7 @@ class Cognition:
         self._raise(done, EventKind.SKILL_DONE)
         self._raise(ids[now >= self.deadline[ids]], EventKind.TIMEOUT)
         self._raise(ids[np.abs(self.s_count[ids] - self.count_at_wake[ids]) >= self.cfg.neighbor_change], EventKind.NEIGHBORS)
-        self._raise(ids[np.isfinite(self.last_wake[ids]) & (now - self.last_wake[ids] >= self.cfg.heartbeat)], EventKind.HEARTBEAT)
+        self._raise(ids[np.isfinite(self.last_wake[ids]) & (now - self.last_wake[ids] >= self.hb[ids])], EventKind.HEARTBEAT)
 
     # ---- waking --------------------------------------------------------------------------
     def _wake(self, now: float) -> None:
@@ -298,15 +305,20 @@ class Cognition:
     def _resolve(self, a: int, dec: Decision, ev: Event, refs: dict, prompt, ticket) -> None:
         answer = ticket.text if ticket is not None else None
         w = self.world
+        unchanged = True
         if dec.skill_calls:
             try:  # validate the whole plan against what the agent sees now
-                self._validate(a, dec.skill_calls[0], refs)
+                skill, params = self._validate(a, dec.skill_calls[0], refs)
             except SkillError as e:
                 self._invalid(a, str(e), ev, prompt, answer)
                 return
+            cur = self.current.get(a)
+            unchanged = cur is not None and cur[0] == int(skill) and np.allclose(cur[1], params, atol=1e-3) \
+                and len(dec.skill_calls) == 1
             self._apply_call(a, dec.skill_calls[0], refs)
             self.plans[a] = [(c, refs) for c in dec.skill_calls[1:]]
         self.retries[a] = 0
+        self._adapt_heartbeat(a, ev, unchanged)
         if dec.memory_update:
             self.memory[a].update(dec.memory_update)
         if self.channel is not None:
@@ -323,6 +335,15 @@ class Cognition:
                 self.channel.send(w.time, a, m.text, rcpt)
         self.stats["decisions"] += 1
         self._write_log(a, ev, prompt, answer, dec, None)
+
+    def _adapt_heartbeat(self, a: int, ev: Event, unchanged: bool) -> None:
+        c = self.cfg
+        if c.heartbeat_max is None:
+            return
+        if ev.kind == EventKind.HEARTBEAT and unchanged:
+            self.hb[a] = min(self.hb[a] * c.heartbeat_growth, c.heartbeat_max)
+        else:
+            self.hb[a] = c.heartbeat
 
     def _ctx(self, a: int, refs: dict) -> _Ctx:
         s = self._full_state()
@@ -346,6 +367,7 @@ class Cognition:
             self._raise(np.array([a]), EventKind.INVALID)
             return
         self._updates[a] = (int(skill), params)
+        self.current[a] = (int(skill), [float(x) for x in params])
         self.assign_tick[a] = self.world.tick
         self.reported[a] = False
         self.deadline[a] = self.world.time + call.timeout if call.timeout else np.inf

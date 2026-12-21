@@ -78,6 +78,8 @@ def main() -> None:
     ap.add_argument("--mode", choices=["async", "sync"], default="async")
     ap.add_argument("--replicas", type=int, default=1, help="model server replicas")
     ap.add_argument("--time-scale", type=float, default=1.0, help="simulated seconds per server second")
+    ap.add_argument("--heartbeat", type=float, default=10.0)
+    ap.add_argument("--heartbeat-max", type=float, default=None, help="enable the adaptive heartbeat up to this gap [s]")
     ap.add_argument("--p-invalid", type=float, default=0.02)
     ap.add_argument("--channel-drop", type=float, default=0.1)
     ap.add_argument("--device", default="cuda:0")
@@ -108,7 +110,8 @@ def main() -> None:
                           time_scale=args.time_scale)
         ctrl = ModelController(gateway, lambda i, e, o: default_prompt(i, e, o, SYSTEM), max_tokens=96)
         channel = LocalChannel(args.n, ChannelConfig(range=3.0, delay=0.2, drop=args.channel_drop), seed=args.seed)
-        cog = Cognition(world, [(model_ids, ctrl)], CognitionConfig(mode=args.mode, log_path=args.log),
+        cog = Cognition(world, [(model_ids, ctrl)], CognitionConfig(mode=args.mode, log_path=args.log, heartbeat=args.heartbeat,
+                                                                     heartbeat_max=args.heartbeat_max),
                         gateway=gateway, channel=channel, max_speed=0.6, skill_defaults={"flock": FLOCK})
         informed = model_ids[: int(round(args.informed * args.models))]
         for i in informed:
