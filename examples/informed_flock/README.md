@@ -6,7 +6,7 @@ Each model agent wakes on events (a message, a finished or failed skill, new nei
 
 ![informed flock](figures/informed_flock.gif)
 
-*2,000 agents with the mock model, 6 minutes sped up 36x, rendered in Isaac Sim. Each agent is drawn as a Unitree Go2 robot dog. An orange light marks a model agent that knows the goal (the green area).*
+*2,000 agents with the mock model, 6 minutes sped up 36x, rendered in Isaac Sim. Each agent is drawn as a Unitree Go2 robot dog. The run starts from a disc of agents with random headings, which first breaks into small groups. An orange light marks a model agent that knows the goal (the green area). These agents walk ahead and tell their neighbors, and the groups stream toward the goal.*
 
 ## Run
 
