@@ -14,7 +14,7 @@ import numpy as np
 import warp as wp
 
 from murmind import metrics, sensing, skills
-from murmind.environment import Environment
+from murmind.environment import Environment, repulsion_field
 from murmind.skills import N_PARAMS, Skill, SkillParams
 
 
@@ -212,6 +212,9 @@ class World:
             self.field_dir = wp.array(nf.direction.reshape(-1, 2), dtype=wp.vec2, device=d)
             self.field_dist = wp.array(np.minimum(nf.distance, 1e9).reshape(-1), dtype=float, device=d)
             self.field_meta = (float(nf.origin[0]), float(nf.origin[1]), float(nf.cell), nf.direction.shape[2], nf.direction.shape[1])
+        self.rep = wp.zeros(1, dtype=wp.vec2, device=d)
+        self.rep_meta = (0.0, 0.0, 1.0, 1)
+        self._build_repulsion()
         self.events: list[dict] = []  # environment changes, with their simulated time
 
         self.tick = 0
@@ -263,7 +266,7 @@ class World:
         self.last_sense_tick = self.tick
         self.sense_grid.build(self.pos, self.max_sense)
         wp.launch(sensing.find_neighbors, dim=self.n, inputs=[self.sense_grid.id, self.pos, self.n, self.sense_radius, self.k_nearest, c.neighbor_capacity, self.max_sense, self.nbr, self.nbr_dist, self.nbr_count], device=c.device)
-        wp.launch(skills.run_skills, dim=self.n, inputs=[self.pos, self.vel, self.heading, self.skill, self.params, self.nbr, self.nbr_dist, self.nbr_count, c.neighbor_capacity, c.half_size, c.seed * 1_000_003 + self.tick, self.field_dir, self.field_dist, *self.field_meta, self.v_des, self.status, self.turn_rate, 1.0 / c.skill_hz], device=c.device)
+        wp.launch(skills.run_skills, dim=self.n, inputs=[self.pos, self.vel, self.heading, self.skill, self.params, self.nbr, self.nbr_dist, self.nbr_count, c.neighbor_capacity, c.half_size, c.seed * 1_000_003 + self.tick, self.field_dir, self.field_dist, *self.field_meta, self.rep, *self.rep_meta, self.v_des, self.status, self.turn_rate, 1.0 / c.skill_hz], device=c.device)
 
     def _physics(self) -> None:
         c = self.cfg
@@ -286,7 +289,18 @@ class World:
         a = self.box_active.numpy()
         a[index] = int(active)
         self.box_active.assign(a)
+        self._build_repulsion()
         self.events.append({"time": self.time, "type": "box_active", "index": int(index), "active": bool(active)})
+
+    def _build_repulsion(self) -> None:
+        """Obstacle-avoidance grid used by FLOCK (its w_obstacle parameter); rebuilt when boxes switch."""
+        if not self.n_boxes or not self.env.active.any():
+            self.rep = wp.zeros(1, dtype=wp.vec2, device=self.cfg.device)
+            self.rep_meta = (0.0, 0.0, 1.0, 1)
+            return
+        f, origin, cell = repulsion_field(self.cfg.half_size, self.env.boxes, self.env.active)
+        self.rep = wp.array(f.reshape(-1, 2), dtype=wp.vec2, device=self.cfg.device)
+        self.rep_meta = (float(origin[0]), float(origin[1]), float(cell), f.shape[0])
 
     def attach(self, observer) -> None:
         """Register an observer (e.g. a Recorder) whose `on_tick(world)` runs after every tick."""

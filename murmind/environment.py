@@ -115,3 +115,51 @@ def nav_fields(half_size: float, boxes: np.ndarray, goals: list, cell: float = 0
         norm = np.hypot(di, dj)
         direction[better] = (dj / norm, di / norm)
     return NavFields(origin=origin, cell=cell, direction=direction, distance=dist)
+
+
+def repulsion_field(half_size: float, boxes: np.ndarray, active: np.ndarray | None = None, cell: float = 0.25,
+                    margin: float = 1.5) -> tuple[np.ndarray, tuple[float, float], float]:
+    """Grid of push-away vectors near obstacles, for local obstacle avoidance.
+
+    In each cell the vector points away from the nearest active box, with length 1 at the box
+    surface (and inside it) falling to 0 at `margin`. Each box only touches the cells around it,
+    so the cost grows with the number of boxes, not with the arena. The arena walls are not
+    included (skills handle them separately).
+    """
+    n = int(np.ceil(2 * half_size / cell))
+    origin = (-half_size, -half_size)
+    clear = np.full((n, n), np.inf, np.float32)
+    vec = np.zeros((n, n, 2), np.float32)
+    boxes = np.asarray(boxes, np.float32).reshape(-1, 4)
+    on = np.ones(len(boxes), bool) if active is None else np.asarray(active, bool)
+    for (x0, y0, x1, y1), a in zip(boxes, on):
+        if not a:
+            continue
+        j0, j1 = [int(np.clip(np.floor((v - origin[0]) / cell), 0, n)) for v in (x0 - margin, x1 + margin + cell)]
+        i0, i1 = [int(np.clip(np.floor((v - origin[1]) / cell), 0, n)) for v in (y0 - margin, y1 + margin + cell)]
+        if j1 <= j0 or i1 <= i0:
+            continue
+        x = origin[0] + (np.arange(j0, j1) + 0.5) * cell
+        y = origin[1] + (np.arange(i0, i1) + 0.5) * cell
+        X, Y = np.meshgrid(x, y)
+        dx = np.where(X < x0, X - x0, np.where(X > x1, X - x1, 0.0))
+        dy = np.where(Y < y0, Y - y0, np.where(Y > y1, Y - y1, 0.0))
+        d = np.hypot(dx, dy)
+        inside = d == 0
+        if inside.any():  # push out through the nearest face
+            faces = np.stack([X - x0, x1 - X, Y - y0, y1 - Y])
+            k = faces.argmin(0)
+            ux = np.select([k == 0, k == 1], [-1.0, 1.0], 0.0)
+            uy = np.select([k == 2, k == 3], [-1.0, 1.0], 0.0)
+        else:
+            ux = uy = np.zeros_like(d)
+        safe = np.maximum(d, 1e-6)
+        dirx = np.where(inside, ux, dx / safe)
+        diry = np.where(inside, uy, dy / safe)
+        win = clear[i0:i1, j0:j1]
+        closer = d < win
+        win[closer] = d[closer]
+        vec[i0:i1, j0:j1, 0][closer] = dirx[closer]
+        vec[i0:i1, j0:j1, 1][closer] = diry[closer]
+    strength = np.clip(1.0 - clear / margin, 0.0, 1.0)
+    return (vec * strength[..., None]).astype(np.float32), origin, cell

@@ -18,7 +18,7 @@ SkillParams = wp.types.vector(length=N_PARAMS, dtype=float)
 
 class Skill(IntEnum):
     STOP = 0
-    FLOCK = 1  # params: w_align, w_cohere, w_separate, sep_dist, speed, noise, w_wall, -
+    FLOCK = 1  # params: w_align, w_cohere, w_separate, sep_dist, speed, noise, w_wall, w_obstacle
     NAVIGATE = 2  # params: x, y, speed, tolerance
     FOLLOW = 3  # params: target agent id, distance, speed (target must be a current neighbor)
     FIELD = 4  # params: field id, speed, w_separate, sep_dist, lane_bias, tolerance, noise, jam_noise
@@ -81,6 +81,11 @@ def run_skills(
     field_cell: float,
     field_w: int,
     field_h: int,
+    rep: wp.array(dtype=wp.vec2),  # push-away vectors near obstacles (see environment.repulsion_field)
+    rep_x0: float,
+    rep_y0: float,
+    rep_cell: float,
+    rep_n: int,
     v_des: wp.array(dtype=wp.vec3),
     status: wp.array(dtype=int),
     turn_rate: wp.array(dtype=float),
@@ -111,6 +116,11 @@ def run_skills(
         if c > 0:
             cohere = centroid / float(c) - p
         dirv = q[0] * safe_normalize(align, h) + q[1] * cohere + q[2] * sep + q[6] * wall_push(p, half_size, 2.0)
+        if q[7] > 0.0 and rep_n > 1:
+            rx = wp.clamp(int((p[0] - rep_x0) / rep_cell), 0, rep_n - 1)
+            ry = wp.clamp(int((p[1] - rep_y0) / rep_cell), 0, rep_n - 1)
+            r2 = rep[ry * rep_n + rx]
+            dirv = dirv + q[7] * wp.vec3(r2[0], r2[1], 0.0)
         dirv = safe_normalize(dirv, h)
         rng = wp.rand_init(seed, i)
         ang = wp.atan2(dirv[1], dirv[0]) + q[5] * (wp.randf(rng) - 0.5) * 2.0 * wp.pi
