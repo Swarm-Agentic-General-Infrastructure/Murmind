@@ -14,17 +14,13 @@ Build, train and test your swarm in one place, from a handful of robots to tens 
 
 ## Demos
 
-![flocking](assets/flocking.gif)
+<p align="center">
+  <img src="assets/flocking.gif" width="32%" alt="flocking">
+  <img src="assets/informed_flock.gif" width="32%" alt="informed flock">
+  <img src="assets/warehouse.gif" width="32%" alt="warehouse">
+</p>
 
-*10,000 robots flocking, simulated at 11x real time on one GPU.*
-
-![informed flock](assets/informed_flock.gif)
-
-*Robots that know the goal (orange) lead the swarm there.*
-
-![warehouse](assets/warehouse.gif)
-
-*News of a blocked aisle passes from robot to robot.*
+*Left to right: 10,000 robots flocking at 11x real time on one GPU. Robots that know the goal (orange) lead the swarm there. News of a blocked aisle passes from robot to robot.*
 
 ## Open Source
 
