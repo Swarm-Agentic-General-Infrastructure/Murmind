@@ -12,6 +12,20 @@ No swarm exists in a vacuum. In Murmind, the environment is not a backdrop but t
 
 Build, train and test your swarm in one place, from a handful of robots to tens of thousands.
 
+## Demos
+
+![flocking](assets/flocking.gif)
+
+*10,000 robots flocking, simulated at 11x real time on one GPU.*
+
+![informed flock](assets/informed_flock.gif)
+
+*Robots that know the goal (orange) lead the swarm there.*
+
+![warehouse](assets/warehouse.gif)
+
+*News of a blocked aisle passes from robot to robot.*
+
 ## Open Source
 
 Murmind is open source. We want it to be a shared platform for research on swarm robotics, collective behavior and embodied intelligence, and we welcome researchers to use it, build on it and help shape it.
