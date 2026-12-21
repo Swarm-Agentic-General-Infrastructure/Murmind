@@ -6,7 +6,7 @@ Each model agent wakes on events (a message, a finished or failed skill, new nei
 
 ![informed flock](figures/informed_flock.gif)
 
-*2,000 agents with the mock model, 6 minutes sped up 36x, rendered in Isaac Sim. Each agent is drawn as a Unitree Go2 robot dog. The run starts from a disc of agents with random headings, which first breaks into small groups. An orange light marks a model agent that knows the goal (the green area). These agents walk ahead and tell their neighbors, and the groups stream toward the goal.*
+*2,000 agents with the mock model, rendered in Isaac Sim. Each agent is drawn as a Unitree Go2 robot dog. The clip opens close to one robot in real time, then the camera pulls back and playback speeds up to 40x, so the whole run of about 6 minutes fits in 16 seconds. An orange light marks a model agent that knows the goal (the green area). These agents walk at the front of their groups and tell their neighbors, and the swarm streams toward the goal.*
 
 ## Run
 
@@ -33,9 +33,9 @@ Useful flags: `--heartbeat` and `--heartbeat-max` (adaptive wake-up interval), `
 | Metric | Value |
 |---|---|
 | Median distance of the swarm to the goal | 350 m at start, 240 m after 300 s |
-| Model agents that know the goal | 300 at start, 546 after 300 s |
-| Decisions | 19 per second, latency p50 45 s, p95 70 s |
-| Invalid answers | 5 of 5,783 |
+| Model agents that know the goal | 300 at start, 538 after 300 s |
+| Decisions | 20 per second, latency p50 43 s, p95 68 s |
+| Invalid answers | 17 of 5,891 |
 
 One GPU is the bottleneck here. Keeping every model agent's wake-up interval at 10 s takes about 140 decisions per second, roughly seven such GPUs.
 

@@ -4,7 +4,7 @@
 
 ![flocking](figures/flocking.gif)
 
-*The first 32 seconds of the run at 2x speed, rendered in Isaac Sim from the recording. Each agent is drawn as a Unitree Go2 robot dog, and the disc under it is colored by its heading. The dogs start with random headings (mixed colors) and within seconds form groups that move the same way (one color per group).*
+*The first 40 seconds of the run at 2x speed, rendered in Isaac Sim from the recording. Each agent is drawn as a Unitree Go2 robot dog. The clip opens close to one robot, then the camera pulls back over the whole swarm. The disc under each dog marks its group: dogs within 1.6 m of each other that head the same way (within 45 degrees) share a color, and dogs in groups of fewer than five are gray. The dogs start with random headings, form small groups within seconds, and the groups merge as they meet.*
 
 ## Run
 

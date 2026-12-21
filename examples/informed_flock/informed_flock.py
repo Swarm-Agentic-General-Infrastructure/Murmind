@@ -46,13 +46,13 @@ Skills (put them in "skill_calls"; each may have "timeout" in seconds):
 "memory": facts to keep; they come back in your observation next time.
 
 Task: the swarm must reach a goal area. Nobody sees the whole swarm, and nobody is in charge. Follow exactly one case:
-Case A, your memory has "goal" [X, Y]: you know the goal, and "goal_info" tells you its distance and how many neighbors are behind you. If goal_info.distance_m is more than {goal_r:.0f}, you must lead: navigate_to X, Y (tolerance {goal_r:.0f}, timeout 10) with speed 0.5 if goal_info.neighbors_behind is at least 2, else 0.3. Only if distance_m is {goal_r:.0f} or less, flock. If memory "told" is not true, or the event is "heartbeat", send the message "goal X Y" with X and Y copied exactly from your memory, and set memory "told" to true.
+Case A, your memory has "goal" [X, Y]: you know the goal, and "goal_info" tells you its distance and how many neighbors are behind you. If goal_info.distance_m is more than {goal_r:.0f}, you must lead: navigate_to X, Y (tolerance {goal_r:.0f}, timeout 10) with speed 0.6 if goal_info.neighbors_behind is at least 1, else 0.45. Only if distance_m is {goal_r:.0f} or less, flock. If memory "told" is not true, or the event is "heartbeat", send the message "goal X Y" with X and Y copied exactly from your memory, and set memory "told" to true.
 Case B, no "goal" in memory but an inbox message says "goal X Y": save memory {{"goal": [X, Y], "told": false}} with X and Y copied exactly from the message, then act as in case A.
 Case C, no "goal" in memory and no goal message: flock. Send no messages and write no goal. Never make up a goal or use your own position as one.
 If the observation has an "error", your last answer was rejected: fix it.
 Write the JSON on one line, without spaces or line breaks between items.
 
-Example: {{"skill_calls": [{{"skill": "navigate_to", "args": {{"x": 40.0, "y": 40.0, "speed": 0.5, "tolerance": {goal_r:.0f}}}, "timeout": 10}}], "messages": [{{"text": "goal 40.0 40.0"}}], "memory": {{"goal": [40.0, 40.0], "told": true}}}}"""
+Example: {{"skill_calls": [{{"skill": "navigate_to", "args": {{"x": 40.0, "y": 40.0, "speed": 0.6, "tolerance": {goal_r:.0f}}}, "timeout": 10}}], "messages": [{{"text": "goal 40.0 40.0"}}], "memory": {{"goal": [40.0, 40.0], "told": true}}}}"""
 
 
 def render_with_goal(agent_id, event, obs) -> str:
@@ -92,10 +92,10 @@ def mock_model(goal_radius: float, rng: np.random.Generator, p_invalid: float):
         msg = [{"text": f"goal {goal[0]:.1f} {goal[1]:.1f}"}] if not mem.get("told") or q["event"]["kind"] == "heartbeat" else []
         if d < goal_radius:
             return json.dumps({"skill_calls": [{"skill": "flock"}], "messages": msg, "memory": {"goal": goal, "told": True}})
-        # lead a few meters ahead; slow down when the group thins out behind
+        # lead well ahead at full speed; ease off only when nobody is following
         behind = sum(1 for n in o["neighbors"] if np.dot(n["rel"], to) < 0)
-        speed = 0.5 if behind >= 2 else 0.3
-        wp = p + to / d * min(d, 4.0)
+        speed = 0.6 if behind >= 1 else 0.45
+        wp = p + to / d * min(d, 8.0)
         return json.dumps({"skill_calls": [{"skill": "navigate_to", "args": {"x": round(wp[0], 2), "y": round(wp[1], 2), "speed": speed,
                                                                               "tolerance": 0.8}, "timeout": 12}],
                            "messages": msg, "memory": {"goal": goal, "told": True}})
