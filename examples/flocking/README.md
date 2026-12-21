@@ -4,7 +4,7 @@
 
 ![flocking](figures/flocking.gif)
 
-*The first 8 seconds of the run, in real time, rendered in Isaac Sim from the recording. Each agent is drawn as a Unitree Go2 robot dog.*
+*The first 32 seconds of the run at 2x speed, rendered in Isaac Sim from the recording. Each agent is drawn as a Unitree Go2 robot dog, and the disc under it is colored by its heading. The dogs start with random headings (mixed colors) and within seconds form groups that move the same way (one color per group).*
 
 ## Run
 
