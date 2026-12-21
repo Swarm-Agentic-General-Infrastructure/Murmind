@@ -8,7 +8,7 @@ At --block-at seconds the main cross aisle is blocked. Robots do not get told: a
 about the blockage only by seeing it, or from a neighbor that already knows, and only then
 switches to its updated map. The news spreads through the swarm hop by hop.
 
-    python examples/warehouse.py --n 1500 --seconds 120 --record warehouse.mrec
+    python examples/warehouse/warehouse.py --n 1500 --seconds 120 --record warehouse.mrec
 """
 
 from __future__ import annotations

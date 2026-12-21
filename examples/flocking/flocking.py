@@ -5,7 +5,7 @@ skill (align, cohere, separate). Collective order (polarization) emerges without
 coordinator. With --hetero the swarm mixes three agent types with different sizes, speeds and
 neighbor counts.
 
-    python examples/flocking.py --n 10000 --seconds 120
+    python examples/flocking/flocking.py --n 10000 --seconds 120
 """
 
 from __future__ import annotations

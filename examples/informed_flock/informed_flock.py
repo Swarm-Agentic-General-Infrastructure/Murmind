@@ -10,8 +10,8 @@ The model here is a mock (a few lines of Python write the JSON answer), so the r
 loop and the scheduler at scale: events, batching, latency, validation, messages, and whether
 physics keeps its speed while hundreds of agents wait for answers.
 
-    python examples/informed_flock.py --n 2000 --models 200 --informed 0.3 --seconds 300
-    python examples/informed_flock.py --n 2000 --models 0            # rules only, for speed
+    python examples/informed_flock/informed_flock.py --n 2000 --models 200 --informed 0.3 --seconds 300
+    python examples/informed_flock/informed_flock.py --n 2000 --models 0            # rules only, for speed
 """
 
 from __future__ import annotations

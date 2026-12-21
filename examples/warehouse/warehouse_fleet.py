@@ -12,7 +12,7 @@ other, and news of a blocked aisle spreads only from a robot that has seen it to
 Only the dogs' inspection sensors recognize the blockage (from 6 m); every other robot learns
 about it from a neighbor.
 
-    python examples/warehouse_fleet.py --seconds 300 --record fleet.mrec
+    python examples/warehouse/warehouse_fleet.py --seconds 300 --record fleet.mrec
 """
 
 from __future__ import annotations
