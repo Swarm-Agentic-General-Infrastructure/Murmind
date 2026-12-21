@@ -4,6 +4,10 @@ A flock in which some agents are controlled by a language model. Only part of th
 
 Each model agent wakes on events (a message, a finished or failed skill, new neighbors, a heartbeat), gets a local observation and returns skill calls and messages as JSON. Agents never see global ids, only their neighbors.
 
+![informed flock](figures/informed_flock.gif)
+
+*2,000 agents with the mock model, 6 minutes sped up 36x, rendered in Isaac Sim. Each agent is drawn as a Unitree Go2 robot dog. An orange light marks a model agent that knows the goal (the green area).*
+
 ## Run
 
 With the built-in mock model (no GPU server needed):
@@ -20,7 +24,7 @@ python examples/informed_flock/informed_flock.py --backend remote --url http://1
     --n 10000 --models 1000 --informed 0.3 --seconds 300 --log decisions.jsonl
 ```
 
-Useful flags: `--heartbeat` and `--heartbeat-max` (adaptive wake-up interval), `--mode sync` (the simulation waits for every decision), `--model-name`, `--max-concurrency`.
+Useful flags: `--heartbeat` and `--heartbeat-max` (adaptive wake-up interval), `--mode sync` (the simulation waits for every decision), `--model-name`, `--max-concurrency`, `--record run.mrec` (record for replay).
 
 ## What you get
 
@@ -36,3 +40,5 @@ Useful flags: `--heartbeat` and `--heartbeat-max` (adaptive wake-up interval), `
 One GPU is the bottleneck here. Keeping every model agent's wake-up interval at 10 s takes about 140 decisions per second, roughly seven such GPUs.
 
 ![qwen3-8b](figures/qwen3_8b.png)
+
+Robot model in the render: Unitree Go2 (BSD-3-Clause), from MuJoCo Menagerie.

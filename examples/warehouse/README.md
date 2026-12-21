@@ -2,6 +2,10 @@
 
 AMRs move items from pick faces to docks in an 80 m x 80 m warehouse. Each robot follows its own map and sees only neighbors within 3 m. At 60 s fallen racks block the middle cross aisle. A robot learns about the blockage by seeing it or from a neighbor that already knows, and then replans.
 
+![item handoff](figures/item_handoff.gif) ![news spreads](figures/news_spreads.gif)
+
+*Mixed-fleet run rendered in Isaac Sim. Left, an arm-AMR picks an item from the rack and hands it to an AMR. Right, a robot dog spots the blockage and the news passes from robot to robot (orange lights mark robots that know).*
+
 Two scripts:
 
 - `warehouse.py`: AMRs only.
@@ -37,3 +41,5 @@ Add `--record run.mrec` to either one to record it for replay.
 | Time from blockage until every robot knows | about 75 s |
 
 ![fleet](figures/fleet.png)
+
+Robot models in the renders: Unitree Go2, Unitree G1 (BSD-3-Clause) and Stanford TidyBot (MIT), from MuJoCo Menagerie.

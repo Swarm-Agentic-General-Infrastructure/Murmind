@@ -22,7 +22,7 @@ import time
 
 import numpy as np
 
-from murmind import AgentSpec, Skill, World, WorldConfig
+from murmind import AgentSpec, Recorder, Skill, World, WorldConfig
 from murmind.cognition import Cognition, CognitionConfig
 from murmind.comm import ChannelConfig, LocalChannel
 from murmind.inference import (DECISION_SCHEMA, Gateway, MockBackend, ModelController, RemoteGateway, ServerModel,
@@ -128,6 +128,8 @@ def main() -> None:
     ap.add_argument("--report-every", type=float, default=10.0)
     ap.add_argument("--out", default=None)
     ap.add_argument("--log", default=None, help="decision log (JSON lines)")
+    ap.add_argument("--record", default=None, help="record the run to this .mrec file")
+    ap.add_argument("--record-fps", type=float, default=10.0)
     args = ap.parse_args()
 
     rng = np.random.default_rng(args.seed)
@@ -162,6 +164,21 @@ def main() -> None:
         informed = model_ids[: int(round(args.informed * args.models))]
         for i in informed:
             cog.memory[i]["goal"] = [float(goal[0]), float(goal[1])]
+
+    rec = None
+    if args.record:  # role per agent: 0 rules, 1 model agent, 2 model agent that knows the goal
+        role = np.zeros(args.n, np.int8)
+        role[model_ids] = 1
+
+        def roles():
+            r = role.copy()
+            if cog:
+                r[[i for i in model_ids if "goal" in cog.memory[i]]] = 2
+            return r
+
+        rec = Recorder(world, args.record, fps=args.record_fps, extra={"role": (roles, np.int8)},
+                       info={"example": "informed_flock", "goal": goal.tolist(), "goal_radius": goal_r,
+                             **{k: v for k, v in vars(args).items() if k != "extra_body"}})
 
     ticks = int(args.report_every * world.cfg.physics_hz)
     world.step(1)
@@ -202,6 +219,8 @@ def main() -> None:
         if hasattr(cog.gateway, "close"):
             cog.gateway.close()
     print(json.dumps(summary), flush=True)
+    if rec:
+        rec.close()
     if args.out:
         with open(args.out, "w") as f:
             for r in rows:
