@@ -12,6 +12,11 @@ offered, which preset a rule swarm runs). A playbook proposal works the same way
 runs without it (not registered, so nothing offers it) and the other arm with it registered and in
 `skills`, with the same prompt otherwise. The user's metric is compared with mean and 95%
 confidence interval over the seeds, and an admission rule (replaceable) decides.
+
+An admission rule may also ask how much the candidate arm used the proposal: a rule with `uses_calls = True`
+(UsedAtLeast, BetterThanBaseline with min_calls) makes each arm record, per seed, how often model controllers
+called the proposal (its name or tool name) or read it on request (a playbook), from murmind.cognition.CALLS.
+Those counts are kept in Arm.calls and in the result's dict; without such a rule nothing is recorded.
 """
 
 from __future__ import annotations
@@ -34,6 +39,7 @@ class Arm:
     name: str
     skills: list
     values: list = field(default_factory=list)
+    calls: list = field(default_factory=list)  # per seed: model calls (and reads) of the proposal, when recorded
 
     @property
     def mean(self) -> float:
@@ -47,7 +53,8 @@ class Arm:
 
     def to_dict(self) -> dict:
         return {"name": self.name, "skills": self.skills, "values": [round(float(x), 4) for x in self.values],
-                "mean": round(self.mean, 4), "ci95": None if np.isnan(self.ci) else round(self.ci, 4)}
+                "mean": round(self.mean, 4), "ci95": None if np.isnan(self.ci) else round(self.ci, 4),
+                **({"calls": [int(c) for c in self.calls]} if self.calls else {})}
 
 
 @dataclass
@@ -79,16 +86,45 @@ class BetterThanBaseline:
     do not overlap or the improvement is at least `margin` (when given)."""
 
     margin: float | None = None
+    min_calls: int | None = None  # also: the candidate arm called the proposal at least this often (UsedAtLeast)
+
+    @property
+    def uses_calls(self) -> bool:
+        return self.min_calls is not None
 
     def __call__(self, r: ABResult) -> bool:
         b, c, s = r.baseline, r.candidate, 1 if r.higher else -1
+        if self.min_calls is not None and not UsedAtLeast(self.min_calls)(r):
+            return False
         if not r.diff > 0:
             return False
         apart = not (np.isnan(b.ci) or np.isnan(c.ci)) and s * (c.mean - b.mean) > c.ci + b.ci
         return bool(apart or (self.margin is not None and r.diff >= self.margin))
 
     def __str__(self) -> str:
-        return f"better than baseline, CIs apart{'' if self.margin is None else f' or by >= {self.margin:g}'}"
+        used = "" if self.min_calls is None else f", {UsedAtLeast(self.min_calls)}"
+        return f"better than baseline, CIs apart{'' if self.margin is None else f' or by >= {self.margin:g}'}{used}"
+
+
+@dataclass
+class UsedAtLeast:
+    """Admission condition on usage: the candidate arm called (or, for a playbook, read on request) the proposal at
+    least `k` times in total over its seeds, or in every seed with `per_seed`. With `then`, that rule must hold too
+    (e.g. UsedAtLeast(5, then=BetterThanBaseline()))."""
+
+    k: int
+    per_seed: bool = False
+    then: Callable[[ABResult], bool] | None = None
+    uses_calls = True
+
+    def __call__(self, r: ABResult) -> bool:
+        calls = r.candidate.calls
+        used = bool(calls) and (min(calls) >= self.k if self.per_seed else sum(calls) >= self.k)
+        return bool(used and (self.then is None or self.then(r)))
+
+    def __str__(self) -> str:
+        s = f"called >= {self.k} times{' in every seed' if self.per_seed else ''}"
+        return s if self.then is None else f"{s} and {self.then}"
 
 
 # ---- registration for one arm ----------------------------------------------------------------------
@@ -133,12 +169,28 @@ def _value(metric, row: dict) -> float:
     return float(metric(row) if callable(metric) else row["result"][metric])
 
 
+def _calls(names) -> int:
+    from murmind.cognition import CALLS
+
+    return sum(CALLS[n] + CALLS[f"read:{n}"] for n in dict.fromkeys(names))
+
+
+def _names(proposal: str) -> list:
+    """The names a model may call a registered proposal by (its name and its tool name)."""
+    s = skillkit.REGISTRY.get(proposal)
+    return [proposal] + ([s.tool] if s is not None and s.tool and s.tool != proposal else [])
+
+
 def run_arm(make_episode: EpisodeFactory, scene: dict, skills: list, seeds: list, metric, device: str = "cuda:0",
-            sample_every: float = 1.0, name: str = "arm", verbose: bool = False) -> Arm:
+            sample_every: float = 1.0, name: str = "arm", verbose: bool = False, count: str | None = None) -> Arm:
+    """Run the arm on every seed. `count`: a skill or playbook name whose model calls are recorded per seed."""
     arm = Arm(name, list(skills))
     for s in seeds:
+        before = _calls(_names(count)) if count is not None else 0
         r = run(_ArmTask(make_episode, scene, skills, name), seed=s, device=device, sample_every=sample_every)
         arm.values.append(_value(metric, r))
+        if count is not None:
+            arm.calls.append(_calls(_names(count)) - before)
         if verbose:
             print({"arm": name, "scene": scene, "seed": s, "value": round(arm.values[-1], 4), "wall_s": r["wall_s"]}, flush=True)
     return arm
@@ -153,9 +205,10 @@ def ab_test(proposal: SkillProposal, make_episode: EpisodeFactory, scene: dict, 
     if baseline is None:
         with hidden([proposal.name]):
             baseline = run_arm(make_episode, scene, list(baseline_skills), seeds, metric, device, sample_every, "baseline", verbose)
+    count = proposal.name if getattr(rule, "uses_calls", False) else None
     with registered(proposal):
         cand = run_arm(make_episode, scene, list(baseline_skills) + [proposal.name], seeds, metric, device, sample_every,
-                       proposal.name, verbose)
+                       proposal.name, verbose, count=count)
     r = ABResult(proposal.name, dict(scene), metric if isinstance(metric, str) else getattr(metric, "__name__", "metric"),
                  higher, list(seeds), baseline, cand, rule=str(rule))
     r.admitted = bool(rule(r))

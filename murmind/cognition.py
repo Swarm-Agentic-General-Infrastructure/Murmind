@@ -44,6 +44,7 @@ or a controller's `playbook_mode` attribute.
 from __future__ import annotations
 
 import json
+from collections import Counter
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -54,6 +55,11 @@ from murmind.comm import LocalChannel
 from murmind.inference import Gateway, PendingDecision
 from murmind.records import DecisionLog, describe
 from murmind.skillkit import SkillError, Status
+
+# Accepted model calls in this process, by the name the model used (a composite counts once, not its steps) and
+# playbooks read on request as "read:<name>". Diagnostics only (not simulation state, not checkpointed); the A/B
+# tests of murmind.skilllearn.evaluation read the difference before and after an episode.
+CALLS: Counter = Counter()
 
 NO_EVENT = 99
 
@@ -566,10 +572,12 @@ class Cognition:
             unchanged = cur is not None and cur[0] == int(skill) and np.allclose(cur[1], params, atol=1e-3) \
                 and len(calls) == 1
             self.units.pop(a, None)
+            CALLS.update(c.skill for c in dec.skill_calls)
             self._apply_call(a, calls[0], refs)
             self.plans[a] = [(c, refs) for c in calls[1:]]
         self.retries[a] = 0
         if read:  # woken again with the text in the observation
+            CALLS.update(f"read:{n}" for n in dict.fromkeys(read))
             held = self.read.setdefault(a, {})
             for n in read:
                 held[n] = w.time + self.cfg.playbook_keep

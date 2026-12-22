@@ -232,6 +232,8 @@ class Group:
 
 @dataclass
 class Skills:
+    learned: list = _doc(doc="murmind.learned.learned_skill arguments: {name, policy (a policy file), params, description, "
+                             "scale, termination, executor}; registered first, so presets may use them", factory=list)
     presets: list = _doc(doc="skillkit.preset arguments: {name, base, values, description, expose}", factory=list)
     composites: list = _doc(doc="skillkit.composite arguments: {name, steps, params, description}; a step may name a composite listed before it", factory=list)
     library: list = _doc(doc="skill library files (JSON lines, skillkit.save_library)", factory=list)
@@ -368,7 +370,7 @@ class Spec:
                                              "a list is the areas")
     extensions: list = _doc(doc="world extensions (kind extension), installed in order; each gets run if it takes it",
                             factory=list)
-    skills: Skills = _doc(doc="presets, composites and libraries to register", factory=Skills)
+    skills: Skills = _doc(doc="learned skills, presets, composites and libraries to register", factory=Skills)
     sensors: list = _doc(doc="sensors; components with extra keys agents (names) or types (type ids)", factory=list)
     backends: dict[str, Component] = _doc(doc="named model backends shared by controllers", factory=dict)
     cognition: Cognition | None = _doc(None, "event-driven controllers (created when some agents have a controller)")
@@ -945,6 +947,17 @@ def _validate(sc: Scenario) -> None:
     for name, f in s.fields.items():
         _check_options(_lookup("field", f.type, f"fields.{name}.type", ("{}_resources",)), f.options, f"fields.{name}",
                        ("half_size",))
+    for i, ls in enumerate(s.skills.learned):
+        from murmind import learned
+
+        _check_options(learned.learned_skill, ls, f"skills.learned.{i}")
+        for k in ("name", "policy"):
+            if k not in ls:
+                raise ScenarioError(f"skills.learned.{i}: missing required key {k!r}")
+        try:
+            learned.learned_skill(**{**ls, "policy": str(sc.path(ls["policy"]))})
+        except (skillkit.SkillError, OSError, KeyError) as e:
+            raise ScenarioError(f"skills.learned.{i}: {e}") from None
     for i, p in enumerate(s.skills.presets):
         _check_options(skillkit.preset, p, f"skills.presets.{i}")
         skillkit.preset(**p)
@@ -1616,6 +1629,13 @@ class Run:
             fn = registry.get("extension", c.type)
             ext = fn(**_with_injected(fn, _resolve_options(sc, c.options, self.rng, self), run=self))
             self.extensions.append(world.use(ext) or ext)
+        for ls in s.skills.learned:  # learned skills with the batch executor: one BatchExecutor each
+            if ls.get("executor") == "batch":
+                from murmind.learned import BatchExecutor
+
+                ex = BatchExecutor(world, ls["name"])
+                world.attach(ex)
+                self.extensions.append(ex)
 
     def _fields(self, sc: Scenario) -> None:
         from murmind.ecology import ResourceField

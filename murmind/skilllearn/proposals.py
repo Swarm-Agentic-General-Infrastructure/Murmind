@@ -6,14 +6,20 @@ A proposal is a candidate skill in one of these forms (design 11.10), from safes
                the registered skills and messaging (no motion primitive; the body of an Agent Skills SKILL.md)
     preset     a registered skill with a named set of parameter values      {"base", "values", "expose"}
     composite  a sequence of registered skills, composites included (declarative)  {"steps", "params"}
-    learned    a trained policy loaded as a skill executor                  (declared; not implemented yet)
-    code       a model-written Warp function                                (declared; not implemented yet)
+    learned    a trained policy run as a skill executor (murmind.learned)   {"policy", "params", "scale",
+                                                                             "termination", "executor"}
+
+Skills written as Warp functions are registered from Python (murmind.skillkit.skill) and are not a
+proposal kind.
 
 `validate` checks a proposal against the skill registry without registering it: format and
 parameter ranges, that composites only reference registered skills (a step may be a composite, as
 long as the proposal does not reach itself through it), locality (the skills it runs, through every
 level, declare only local inputs, and no step names a fixed agent), and that it is not a duplicate
-or near-duplicate of a skill that is already there. Playbooks are checked for name and length
+or near-duplicate of a skill that is already there. Learned skills are checked for their
+policy (a decodable murmind-mlp policy with finite weights whose layer sizes fit its observation),
+that every observation feature is in the local vocabulary of murmind.learned, their parameters,
+scale and termination conditions, and against the policies of registered learned skills. Playbooks are checked for name and length
 limits, that every skill they use is registered and offered to models, by a locality heuristic on
 their text (patterns for global ids, absolute coordinates and global quantities; warnings by
 default), and against the text of existing playbooks.
@@ -32,8 +38,7 @@ import numpy as np
 from murmind import skillkit
 from murmind.skillkit import Composite, Param, SkillError, SkillSpec
 
-KINDS = ("preset", "composite", "learned", "code", "playbook")
-IMPLEMENTED = ("preset", "composite", "playbook")
+KINDS = ("preset", "composite", "learned", "playbook")
 
 
 @dataclass
@@ -67,9 +72,11 @@ class SkillProposal:
             return skillkit.composite(self.name, [dict(s) for s in d["steps"]], params, self.description, tool, meta=meta)
         if self.kind == "playbook":
             return skillkit.playbook(self.name, self.description, d.get("instructions", ""), d.get("uses"), meta=meta)
-        if self.kind in KINDS:
-            raise NotImplementedError(f"{self.kind} skills are a declared future form (design 11.10); "
-                                      "presets, composites and playbooks are implemented")
+        if self.kind == "learned":
+            from murmind import learned
+
+            return learned.from_dict({"name": self.name, "description": self.description, "tool": tool,
+                                      "meta": meta, **d})
         raise SkillError(f"unknown proposal kind {self.kind!r}; kinds: {', '.join(KINDS)}")
 
 
@@ -170,8 +177,6 @@ def validate(p: SkillProposal, near: float = 0.05, bounds: dict | None = None, l
     errors, warnings = [], []
     if p.kind not in KINDS:
         return Check(False, [f"unknown kind {p.kind!r}; kinds: {', '.join(KINDS)}"])
-    if p.kind not in IMPLEMENTED:
-        return Check(False, [f"{p.kind} skills are not implemented yet (design 11.10)"])
     if p.kind == "playbook":
         nearest = _check_playbook(p, playbook or PlaybookRules(), replace, existing or [], errors, warnings)
         return Check(not errors, errors, warnings, nearest)
@@ -185,6 +190,8 @@ def validate(p: SkillProposal, near: float = 0.05, bounds: dict | None = None, l
     nearest = None
     if p.kind == "preset":
         nearest = _check_preset(p, d, ctx, near, local_inputs, errors, warnings)
+    elif p.kind == "learned":
+        nearest = _check_learned(p, d, errors)
     else:
         nearest = _check_composite(p, d, ctx, local_inputs, errors, warnings)
     return Check(not errors, errors, warnings, nearest)
@@ -207,6 +214,9 @@ def _check_preset(p, d, ctx, near, local_inputs, errors, warnings):
         errors.append("the base of a preset must be a skill, not a composite")
         return None
     _check_inputs(base, local_inputs, errors)
+    if not base.params:
+        errors.append(f"skill '{base.name}' has no parameters, so a preset of it would only rename it")
+        return None
     values = d.get("values") or {}
     if not isinstance(values, dict):
         errors.append("values must be an object")
@@ -243,6 +253,30 @@ def _check_preset(p, d, ctx, near, local_inputs, errors, warnings):
     if nearest[1] < near:
         errors.append(f"near-duplicate of '{nearest[0]}' (largest parameter difference {nearest[1]:.3f} of range)")
     return nearest
+
+
+def _check_learned(p, d, errors):
+    from murmind import learned
+
+    extra = set(d) - {"policy", "params", "scale", "termination", "executor"}
+    if extra:
+        errors.append(f"unknown keys in learned definition: {', '.join(sorted(extra))}")
+    try:
+        pol = learned.Policy.from_dict(d.get("policy") or {})
+        params = {k: v if isinstance(v, Param) else Param(**v) for k, v in (d.get("params") or {}).items()}
+    except (SkillError, KeyError, TypeError, ValueError) as e:
+        errors.append(f"the policy or parameters cannot be read: {e}")
+        return None
+    errors += learned.check_definition(pol, params, d.get("scale", 1.0), d.get("termination") or [],
+                                       d.get("executor", "warp"))
+    if errors:
+        return None
+    me = pol.digest()
+    for s in skillkit.REGISTRY.values():
+        if isinstance(s, SkillSpec) and s.learned is not None and s.name != p.name and s.learned.policy.digest() == me:
+            errors.append(f"duplicate of learned skill '{s.name}' (same policy)")
+            return (s.name, 0.0)
+    return None
 
 
 def _check_composite(p, d, ctx, local_inputs, errors, warnings):

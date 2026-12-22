@@ -26,6 +26,14 @@ Observations, one entry per agent, concatenated in the order given:
     "self:vel_body"              own velocity in the body frame (forward, left)
     "self:speed", "self:status", "self:skill", "self:nbr_count"
     "self:heading", "self:pos", "self:vel"   own heading and self-localization (world frame)
+    "neighbors:<k>", "objects:<k>:<range>", "field:<name>", "field_grad:<name>"
+                                 local features computed in Warp (murmind.learned.Features): the k nearest
+                                 neighbors or objects in the body frame, a field's value or gradient where
+                                 the agent is
+    "skill:<learned skill>"      exactly the observation of that learned skill's policy (the same Warp code
+                                 its kernel runs); its "param:" features take `obs_params` (name -> value or
+                                 per-agent values), default the declared defaults
+    Features([...], params)      the same for a policy not registered yet (e.g. policy.features(params))
     callable(world, ids) -> (n_agents, k)    anything else (its locality is the caller's responsibility)
 
 Actions:
@@ -33,6 +41,18 @@ Actions:
     "skill_params:<skill>"             the parameters of a skill (all, in declaration order), clipped to
     "skill_params:<skill>:<p1>,<p2>"   their declared bounds (speeds to max_speed); the others keep the values
                                        set by `build`
+    "skill_choice:<s1>,<s2>,..."       one integer per agent: which skill to run, among registered skills,
+    Choices([...])                     presets, composites and learned skills (Choices also takes (name, args)).
+                                       Arguments are the given ones or the declared defaults (neighbor and object
+                                       handles cannot be chosen this way). A composite runs its steps one after
+                                       another: at each decision the agent moves to the next step when the current
+                                       one is DONE or its timeout with on_timeout "next" is up (the timeouts of
+                                       nested composite steps are not applied). Choosing the same index again keeps
+                                       the running skill or plan; another index starts it from its first step.
+
+Spaces: `observation_space` and `action_space` (per agent) are gymnasium spaces when gymnasium is installed
+(Box, or Discrete for skill choices); otherwise plain dicts {"type": "box", "shape", "low", "high", "dtype"} or
+{"type": "discrete", "n"}. ParallelSwarmEnv offers them per agent as in PettingZoo (`observation_space(agent)`).
 
 With PyTorch installed, `backend="torch"` returns CUDA tensors that share memory with the world
 where possible (wp.to_torch, no host copies) and takes tensors as actions; otherwise numpy.
@@ -47,7 +67,7 @@ import numpy as np
 import warp as wp
 
 from murmind import skillkit
-from murmind.skillkit import RUNNING, Param, Params, SkillContext
+from murmind.skillkit import RUNNING, Composite, Param, Params, SkillContext, SkillError
 
 _INF = float("inf")
 _VELOCITY = None
@@ -65,6 +85,71 @@ def velocity_skill():
 
         _VELOCITY = rl_velocity
     return _VELOCITY
+
+
+def _box(low, high, shape):
+    low = np.broadcast_to(np.asarray(low, np.float32), shape)
+    high = np.broadcast_to(np.asarray(high, np.float32), shape)
+    try:
+        from gymnasium import spaces
+
+        return spaces.Box(low, high, shape, np.float32)
+    except ImportError:
+        return {"type": "box", "shape": list(shape), "low": low.tolist(), "high": high.tolist(), "dtype": "float32"}
+
+
+def _discrete(n: int):
+    try:
+        from gymnasium import spaces
+
+        return spaces.Discrete(n)
+    except ImportError:
+        return {"type": "discrete", "n": int(n)}
+
+
+class Choices:
+    """The skills an agent chooses among (action "skill_choice"): names, or (name, args) with fixed arguments."""
+
+    def __init__(self, choices: list):
+        self.choices = [(c, {}) if isinstance(c, str) else (c[0], dict(c[1] or {})) for c in choices]
+        if not self.choices:
+            raise ValueError("Choices needs at least one skill")
+
+    @property
+    def names(self) -> list[str]:
+        return [c[0] for c in self.choices]
+
+
+class _Call:
+    def __init__(self, skill, args, timeout=None, on_timeout="wake"):
+        self.skill, self.args, self.timeout, self.on_timeout = skill, args, timeout, on_timeout
+
+
+class _Bounds:
+    def __init__(self, half_size, max_speed):
+        self.half_size, self.max_speed = half_size, max_speed
+
+
+def _row(name: str, args: dict, ctx) -> tuple[int, list[float]]:
+    """Skill id and kernel parameters of a call with these arguments (defaults for the rest)."""
+    spec = skillkit.get(name)
+    unknown = set(args) - {k for k, p in spec.params.items() if p.model}
+    if unknown:
+        raise SkillError(f"'{name}' takes no argument {', '.join(sorted(unknown))}")
+    out = []
+    for k, p in spec.params.items():
+        if p.kind in ("neighbor", "object"):
+            raise SkillError(f"'{name}': parameter '{k}' is a {p.kind} handle, which a fixed choice cannot give")
+        v = args[k] if (p.model and k in args) else p.default
+        if v is None:
+            raise SkillError(f"'{name}' needs the argument '{k}'")
+        v = float(skillkit._resolve(v, ctx))
+        if p.kind == "speed":
+            v = min(v, ctx.max_speed)
+        elif p.kind == "int":
+            v = float(round(v))
+        out.append(v)
+    return spec.runs.id, out
 
 
 class _Numpy:
@@ -150,12 +235,15 @@ class SwarmEnv:
         self.xp = _Torch(w.cfg.device) if backend == "torch" else _Numpy(w.cfg.device)
         self.ids = self.xp.index(self.ids_np)
         self.obs_spec = list(obs or ["self:vel_body"])
+        self.obs_params: dict = {}  # values of "param:" features of "skill:<learned>" observations
+        self._local: dict = {}  # Warp-computed features, key -> murmind.learned.Features
         self.reward_fn, self.done_fn, self.reset_fn = reward, done, reset_fn
         self.horizon, self.max_speed = horizon, max_speed
         k = w.ticks_per_skill
         hz = decision_hz or w.cfg.skill_hz
         self.ticks = max(k, int(round(w.cfg.physics_hz / hz / k)) * k)  # whole skill periods (CUDA graphs)
         self.warmup = k if warmup is None else warmup
+        self.choices = None
         self._action(action)
         self._start = w.snapshot()  # every reset restores this
         self.t = 0
@@ -163,8 +251,11 @@ class SwarmEnv:
         self.obs_dim = None
 
     # ---- actions --------------------------------------------------------------------------
-    def _action(self, action: str) -> None:
+    def _action(self, action) -> None:
         w = self.world
+        if isinstance(action, Choices) or (isinstance(action, str) and action.startswith("skill_choice:")):
+            self._choices(action if isinstance(action, Choices) else Choices(action.split(":", 1)[1].split(",")))
+            return
         if action == "velocity":
             spec = velocity_skill()
             w.set_skill(self.ids_np, spec, {"forward": 0.0, "left": 0.0})
@@ -192,8 +283,58 @@ class SwarmEnv:
         self.act_dim = len(self.cols)
         self.action = action
 
+    def _choices(self, ch: Choices) -> None:
+        """Each choice expanded to its steps: [(skill id, parameters, timeout, on_timeout)]."""
+        ctx = _Bounds(self.world.cfg.half_size, self.max_speed)
+        self.plans = []
+        for name, args in ch.choices:
+            spec = skillkit.get(name)
+            calls = skillkit.expand_calls([_Call(name, args)], _Call) if isinstance(spec, Composite) else [_Call(name, args)]
+            self.plans.append([(*_row(c.skill, c.args, ctx), c.timeout, c.on_timeout) for c in calls])
+        self.choices = ch
+        n = self.n_agents
+        self.choice = np.full(n, -1, int)  # per agent: the running choice, its step and when that step started
+        self.stage = np.zeros(n, int)
+        self.since = np.zeros(n)
+        self.cols, self.lo, self.hi = [0], np.zeros(1, np.float32), np.full(1, len(self.plans) - 1, np.float32)
+        self._clip_norm = False
+        self.act_dim = 1
+        self.action = "skill_choice:" + ",".join(ch.names)
+
+    def _apply_choices(self, actions) -> None:
+        w = self.world
+        a = actions.detach().cpu().numpy() if hasattr(actions, "detach") else np.asarray(actions)
+        a = a.reshape(self.n_agents).astype(int)
+        if a.min() < 0 or a.max() >= len(self.plans):
+            raise ValueError(f"skill choices are 0..{len(self.plans) - 1}")
+        status = w.status.numpy()[self.ids_np]
+        go = []
+        for k in range(self.n_agents):
+            if a[k] != self.choice[k]:
+                self.choice[k], self.stage[k], self.since[k] = a[k], 0, w.time
+                go.append(k)
+                continue
+            plan, st = self.plans[a[k]], self.stage[k]
+            if st + 1 >= len(plan):
+                continue
+            t = plan[st][2]
+            if status[k] == int(skillkit.Status.DONE) or (t is not None and plan[st][3] == "next" and w.time - self.since[k] >= t):
+                self.stage[k], self.since[k] = st + 1, w.time
+                go.append(k)
+        if go:
+            go = np.asarray(go)
+            steps = [self.plans[self.choice[k]][self.stage[k]] for k in go]
+            width = max(1, max(len(s[1]) for s in steps))
+            rows = np.zeros((len(go), width), np.float32)
+            for r, s in enumerate(steps):
+                rows[r, : len(s[1])] = s[1]
+            w.set_skills(self.ids_np[go], np.array([s[0] for s in steps], np.int32), rows)
+
     def _apply(self, actions) -> None:
         w, xp = self.world, self.xp
+        if self.choices is not None:
+            self._apply_choices(actions)
+            return
         a = xp.clip(xp.float(actions).reshape(self.n_agents, self.act_dim), self.lo, self.hi)
         if self._clip_norm:  # speed limit of the body
             s = self.max_speed / (((a * a).sum(1, keepdims=True) if xp.name == "numpy" else (a * a).sum(1, keepdim=True)) ** 0.5 + 1e-9)
@@ -210,6 +351,8 @@ class SwarmEnv:
     # ---- observations ---------------------------------------------------------------------
     def _read(self, key):
         w, xp, ids = self.world, self.xp, self.ids
+        if hasattr(key, "bind") and hasattr(key, "read"):  # a murmind.learned.Features
+            return xp.float(self._features(key)).reshape(self.n_agents, -1)
         if callable(key):
             return xp.float(key(w, self.ids_np)).reshape(self.n_agents, -1)
         kind, _, name = key.partition(":")
@@ -220,6 +363,8 @@ class SwarmEnv:
             return xp.float(xp.array(arr)[ids]).reshape(self.n_agents, -1)
         if kind == "attr":
             return xp.float(xp.array(w.attr[name])[ids]).reshape(self.n_agents, -1)
+        if kind in ("neighbors", "objects", "field", "field_grad", "skill"):
+            return xp.float(self._features(key)).reshape(self.n_agents, -1)
         if kind == "self":
             if name in ("vel_body", "speed"):
                 v, h = xp.array(w.vel)[ids], xp.array(w.heading)[ids]
@@ -233,6 +378,41 @@ class SwarmEnv:
                 x = xp.array(arr)[ids]
                 return xp.float(x[:, :2] if name in ("heading", "pos", "vel") else x).reshape(self.n_agents, -1)
         raise ValueError(f"unknown observation {key!r}")
+
+    def _features(self, key: str) -> np.ndarray:
+        from murmind import learned
+
+        f = key if not isinstance(key, str) else self._local.get(key)
+        if f is None:
+            kind, _, name = key.partition(":")
+            if kind == "skill":
+                spec = skillkit.get(name)
+                if getattr(spec, "learned", None) is None:
+                    raise ValueError(f"{key!r}: '{name}' is not a learned skill")
+                f = spec.learned.policy.features(spec.params)
+            else:
+                f = learned.Features([key])
+            self._local[key] = f = f.bind(self.world)
+        f.bind(self.world)
+        pv = None
+        if f.params:
+            pv = np.stack([np.broadcast_to(np.asarray(self.obs_params.get(k, skillkit._default(p)), np.float32),
+                                           (self.n_agents,)) for k, p in f.params.items()], 1)
+        return f.read(self.world, self.ids_np, pv)
+
+    # ---- spaces ---------------------------------------------------------------------------------
+    @property
+    def observation_space(self):
+        """Per agent: a Box of obs_dim (gymnasium when installed, else a plain dict)."""
+        dim = self.obs_dim if self.obs_dim is not None else int(self.observe().shape[1])
+        return _box(-np.inf, np.inf, (dim,))
+
+    @property
+    def action_space(self):
+        """Per agent: Discrete(number of choices) for skill choices, else a Box within the action bounds."""
+        if self.choices is not None:
+            return _discrete(len(self.plans))
+        return _box(self.lo, self.hi, (self.act_dim,))
 
     def observe(self):
         """The observations of the learning agents, (n_agents, obs_dim)."""
@@ -249,6 +429,8 @@ class SwarmEnv:
         w.restore(self._start if from_ is None else from_, seed=seed)
         if self.reset_fn is not None:
             self.reset_fn(w, np.random.default_rng(seed))
+        if self.choices is not None:
+            self.choice[:], self.stage[:], self.since[:] = -1, 0, 0.0
         if self.warmup:
             w.step(self.warmup)  # first sensing pass, so observations are filled
         self.t = 0
@@ -303,6 +485,20 @@ class ParallelSwarmEnv:
         self.possible_agents = [f"agent_{i}" for i in env.ids_np]
         self.agents = list(self.possible_agents)
 
+    def observation_space(self, agent=None):
+        return self.env.observation_space
+
+    def action_space(self, agent=None):
+        return self.env.action_space
+
+    @property
+    def observation_spaces(self) -> dict:
+        return {a: self.env.observation_space for a in self.possible_agents}
+
+    @property
+    def action_spaces(self) -> dict:
+        return {a: self.env.action_space for a in self.possible_agents}
+
     def _split(self, x):
         x = x.cpu().numpy() if hasattr(x, "cpu") else np.asarray(x)
         return {a: x[k] for k, a in enumerate(self.possible_agents) if a in self.agents}
@@ -313,7 +509,12 @@ class ParallelSwarmEnv:
         return obs, {a: {} for a in obs}
 
     def step(self, actions: dict):
-        a = np.stack([np.asarray(actions.get(k, np.zeros(self.env.act_dim)), np.float32) for k in self.possible_agents])
+        e = self.env
+        if e.choices is not None:  # an agent without an action keeps its choice
+            a = np.array([int(np.asarray(actions[k]).reshape(-1)[0]) if k in actions else max(int(e.choice[j]), 0)
+                          for j, k in enumerate(self.possible_agents)])
+        else:
+            a = np.stack([np.asarray(actions.get(k, np.zeros(e.act_dim)), np.float32) for k in self.possible_agents])
         obs, rew, done, info = self.env.step(a)
         o, r, d = self._split(obs), self._split(rew), self._split(done)
         trunc = {k: bool(info["truncated"]) for k in o}

@@ -8,9 +8,9 @@ user's choice, and the summarizers here are defaults and examples.
                  local metric deltas, local situations, agent histories, scene descriptor)
     summarizers  summarize(evidence) -> [SkillProposal]: PresetMiner, SequenceMiner, LLMSummarizer
                  (also mode="playbooks")
-    proposals    SkillProposal (preset | composite | playbook; learned and code declared), validate()
+    proposals    SkillProposal (preset | composite | learned | playbook), validate()
     evaluation   ab_test / evaluate: baseline skill set vs with the proposal, several seeds, mean +- CI,
-                 admission rule (BetterThanBaseline, replaceable)
+                 admission rule (BetterThanBaseline, UsedAtLeast; replaceable)
     library      SkillLibrary: versions, provenance, scenes, evaluations, usage, retirement, save / load
     retrieval    SceneRetriever: the skills and playbooks offered to a model agent for its scene (Cognition(offer=...))
     libraries    SkillLibraries: one library per agent, inherited at births and varied by operators (Summarize,
@@ -57,8 +57,8 @@ adds it to its own library, possibly after its own trial. Skills then travel onl
 neighbors, and separated groups can develop different skill repertoires.
 """
 
-from murmind.skilllearn.evaluation import (ABResult, Arm, BetterThanBaseline, ab_test, evaluate, from_task, hidden,
-                                           registered, run_arm)
+from murmind.skilllearn.evaluation import (ABResult, Arm, BetterThanBaseline, UsedAtLeast, ab_test, evaluate, from_task,
+                                           hidden, registered, run_arm)
 from murmind.skilllearn.evidence import (Evidence, GenomeSet, Step, Trace, Usage, collect, default_situation,
                                          default_success, from_genomes, from_log, from_population, from_rows)
 from murmind.skilllearn.libraries import (Chain, Forget, SkillLibraries, Summarize, Tournament, Truncation, leaf_skills,
@@ -74,7 +74,7 @@ from murmind.skilllearn.summarizers import (PLAYBOOK_TEMPLATE, PROPOSAL_SCHEMA, 
 __all__ = ["ABResult", "Arm", "BetterThanBaseline", "Chain", "Check", "Entry", "Evidence", "Forget", "GenomeSet", "KINDS",
            "LLMSummarizer", "LOCALITY_PATTERNS", "PLAYBOOK_TEMPLATE", "PROPOSAL_SCHEMA", "PlaybookRules", "PresetMiner",
            "SceneRetriever", "SequenceMiner", "SkillLibraries", "SkillLibrary", "SkillProposal", "Step", "Summarize", "TEMPLATE",
-           "Tournament", "Trace", "Truncation", "Usage", "ab_test", "chain", "collect", "default_retirement", "default_score",
+           "Tournament", "Trace", "Truncation", "Usage", "UsedAtLeast", "ab_test", "chain", "collect", "default_retirement", "default_score",
            "default_situation", "default_success", "evaluate", "from_genomes", "from_log", "from_population", "from_rows",
            "from_task", "hidden", "leaf_skills", "locality_flags", "parse_proposals", "playbook_schema", "preset_namer", "provenance",
            "read_entry", "read_skill_md", "registered", "run_arm", "scene_similarity", "short_namer", "text_similarity",

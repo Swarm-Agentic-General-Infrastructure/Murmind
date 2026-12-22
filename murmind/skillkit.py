@@ -37,6 +37,11 @@ language for model controllers on when and how to use the skills and messaging, 
 an Agent Skills SKILL.md. A playbook adds no motion primitive and is not a tool; it reaches the
 model through its observation (murmind.cognition, offer=), in full or by name and description
 with the full text on request.
+
+Learned skills (murmind.learned) are skills whose function is generated from a trained policy: the
+policy's local observation features, its weights as an input, and declared termination conditions.
+They are called, validated and offered like any skill, and saved in libraries and checkpoints with
+their weights.
 """
 
 from __future__ import annotations
@@ -148,6 +153,7 @@ class SkillSpec:
     base: SkillSpec | None = None  # for presets: the skill that runs
     preset: dict = field(default_factory=dict)  # for presets: fixed parameter values
     meta: dict = field(default_factory=dict)  # provenance, scene, evaluation, usage (skill library)
+    learned: Any = None  # for learned skills: the policy that runs it (murmind.learned.Learned)
     _kernel: Any = None
     _params_type: Any = None
     _input_types: list = field(default_factory=list)
@@ -159,7 +165,7 @@ class SkillSpec:
 
     @property
     def kind(self) -> str:
-        return "preset" if self.base is not None else "code"
+        return "preset" if self.base is not None else ("learned" if self.learned is not None else "code")
 
     @property
     def runs(self) -> SkillSpec:
@@ -219,9 +225,10 @@ def _ident(s: str) -> bool:
 
 
 def skill(name: str, params: dict | None = None, inputs: list[str] | None = None, description: str = "",
-          tool: str | None | bool = True, id: int | None = None, meta: dict | None = None):
+          tool: str | None | bool = True, id: int | None = None, meta: dict | None = None, learned: Any = None):
     """Register a skill function (see the module docstring). Returns the SkillSpec; the Warp function is
-    `spec.func`. `tool=True` offers it to models under `name`, a string under that name, False not at all."""
+    `spec.func`. `tool=True` offers it to models under `name`, a string under that name, False not at all.
+    `learned`: set by murmind.learned.learned_skill for skills a trained policy runs."""
 
     def wrap(fn) -> SkillSpec:
         ps = {k: _param(v) for k, v in (params or {}).items()}
@@ -251,7 +258,7 @@ def skill(name: str, params: dict | None = None, inputs: list[str] | None = None
         ann.pop("return", None)
         fn.__annotations__ = ann
         spec = SkillSpec(name, -1, ps, ins, description, name if tool is True else (tool or None), wp.func(fn),
-                         meta=dict(meta or {}))
+                         meta=dict(meta or {}), learned=learned)
         spec._params_type, spec._input_types = ptype, types
         _add(spec, id)
         return spec
@@ -393,20 +400,26 @@ def playbooks(names=None) -> list[Playbook]:
 
 
 def unregister(name: str, force: bool = False) -> None:
-    """Remove a preset, composite or playbook (code skills stay, since agents may run them). A skill that registered
+    """Remove a preset, composite, learned skill or playbook (code skills stay, since agents may run them; remove a learned
+    skill only when no agent runs it). A skill that registered
     composites use is not removed (SkillError naming them) unless `force`, which leaves those composites unable to
     run until a skill of that name is registered again."""
     if name in PLAYBOOKS:
         del PLAYBOOKS[name]
         return
     s = REGISTRY.get(name)
-    if isinstance(s, SkillSpec) and s.base is None:
+    if isinstance(s, SkillSpec) and s.base is None and s.learned is None:
         raise SkillError(f"'{name}' is a code skill and cannot be removed")
     if s is not None and not force:
         dep = dependents(name)
         if dep:
             raise SkillError(f"'{name}' is used by the composite skills {', '.join(dep)}; remove them first")
     REGISTRY.pop(name, None)
+    if isinstance(s, SkillSpec) and s.learned is not None:
+        _BY_ID.pop(s.id, None)
+        from murmind import learned
+
+        learned.LEARNED.pop(name, None)
     registry.registry.unregister("skill", name)
 
 
@@ -760,6 +773,9 @@ def to_dict(name: str) -> dict:
     if isinstance(s, Composite):
         return {"kind": "composite", "name": s.name, "description": s.description, "tool": s.tool, "meta": s.meta,
                 "params": {k: _p_dict(p) for k, p in s.params.items()}, "steps": [st.__dict__ for st in s.steps]}
+    if s.learned is not None:
+        return {"kind": "learned", "name": s.name, "description": s.description, "tool": s.tool, "meta": s.meta,
+                "params": {k: _p_dict(p) for k, p in s.params.items()}, **s.learned.to_dict()}
     if s.base is None:
         raise SkillError(f"'{name}' is a code skill; share it as Python code")
     return {"kind": "preset", "name": s.name, "base": s.base.name, "values": s.preset, "description": s.description,
@@ -774,6 +790,10 @@ def from_dict(d: dict):
         return composite(**d)
     if kind == "playbook":
         return playbook(**d)
+    if kind == "learned":
+        from murmind import learned
+
+        return learned.from_dict({"kind": kind, **d})
     return preset(**d)
 
 
@@ -811,11 +831,11 @@ def dependency_order(rows: list, key: Callable = lambda d: d) -> list:
 
 
 def save_library(path: str, names=None) -> None:
-    """Write presets, composites and playbooks (with their meta: provenance, scene, evaluation) as JSON lines.
-    A composite is written after the skills it uses."""
+    """Write presets, composites, learned skills (their policy inline) and playbooks (with their meta: provenance,
+    scene, evaluation) as JSON lines. A composite is written after the skills it uses."""
     with open(path, "w") as f:
         rows = [to_dict(k) for k, s in REGISTRY.items()
-                if (names is None or k in names) and (isinstance(s, Composite) or s.base is not None)]
+                if (names is None or k in names) and (isinstance(s, Composite) or s.base is not None or s.learned is not None)]
         for d in dependency_order(rows):
             f.write(json.dumps(d) + "\n")
         for k in PLAYBOOKS:
@@ -824,12 +844,12 @@ def save_library(path: str, names=None) -> None:
 
 
 def load_library(path: str) -> list:
-    """Register the presets, composites and playbooks of a library file (other line kinds, e.g. a skill library's
+    """Register the presets, composites, learned skills and playbooks of a library file (other line kinds, e.g. a skill library's
     rejected or retired entries, are skipped). Composites are registered after the skills of the file they use,
     whatever the order of the lines."""
     with open(path) as f:
         rows = [json.loads(line) for line in f if line.strip()]
-    return [from_dict(d) for d in dependency_order([d for d in rows if d.get("kind") in ("preset", "composite", "playbook")])]
+    return [from_dict(d) for d in dependency_order([d for d in rows if d.get("kind") in ("preset", "composite", "learned", "playbook")])]
 
 
 from murmind import skills as _builtins  # noqa: E402,F401  (the built-in skills take their ids first)

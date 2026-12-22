@@ -19,3 +19,15 @@ Mean reward per agent and decision (neighbors / 7), over 16 candidates per itera
 | Reward | 0.45 | 0.59 | 0.69 | 0.73 | 0.71 | 0.71 |
 
 On 5 starts not seen in training, the default FLOCK parameters reach 0.44 and the learned policy 0.72. The policy has learned to move at full speed (0.98 m/s instead of 0.5) and to align less once it is in a group. Training takes 490 episodes of 30 simulated seconds, about 7 minutes on a shared GPU.
+
+## A trained policy as a skill
+
+`learned_skill.py` trains a small policy and registers it as the learned skill `gather` (`murmind.learned`). The policy is a multilayer perceptron from an agent's local observation, its 3 nearest neighbors in its body frame and how many neighbors it sees, to a velocity in its body frame. It is trained with evolution strategies in a `SwarmEnv` that observes the policy's own features, the Warp code the skill's kernel runs. The skill declares two parameters, `speed` and `count`, and reports DONE once the agent sees `count` neighbors. It is saved as a policy file and in a skill library, and then 100 agents with mock model controllers call it like any other skill.
+
+```bash
+python examples/rl/learned_skill.py --device cpu
+```
+
+On CPU (about one minute), 100 agents in a 40 m arena: the mean reward (neighbors / 7) on 3 starts not seen in training goes from 0.29 with the initial policy to 0.42 with the trained one. In the model-controlled run the share of agents with at least 4 neighbors goes from 0.15 to 0.61 in 40 simulated seconds.
+
+`SwarmEnv` also takes `action="skill_choice:<skill>,<skill>,..."` (or `Choices([...])`), where each agent picks one of several skills, presets, composites or learned skills per decision, and reports `observation_space` and `action_space` (gymnasium spaces when gymnasium is installed).

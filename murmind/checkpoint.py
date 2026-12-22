@@ -26,8 +26,9 @@ What is saved
   each sensor's noise seed; the object storage (capacity, grid cell; objects added or removed
   during the run, storage grown); the state of time-varying fields (`update.state_dict`, e.g. the
   Ornstein-Uhlenbeck modes and random generator of `random_resources`); the presets, composite
-  skills and playbooks registered at run time, in registration order (code skills must be
-  registered by the rebuilding code; their names and ids are checked).
+  skills, learned skills (with their policies and ids) and playbooks registered at run time, in
+  registration order (code skills must be registered by the rebuilding code; their names and ids
+  are checked).
 - Any extension or observer with `state_dict()` / `load_state_dict(d)` (Regions: the collected
   delivery log; Lifecycle: its random generator, birth counts; Cognition: event and wake
   bookkeeping, memory, plans, the skills offered at each agent's latest wake, playbooks read, the
@@ -42,7 +43,7 @@ What is saved
   state_dict / load_state_dict (e.g. a host-side controller, the random generator a mock model
   draws from, or a SkillLibraries / SkillLibrary that no extension reaches).
 
-Restoring makes the registered presets, composites and playbooks those of the checkpoint, in its
+Restoring makes the registered presets, composites, learned skills and playbooks those of the checkpoint, in its
 order: ones it lacks are registered, ones registered after it are removed (the registry is
 global to the process, so this also holds when a process forks one checkpoint several times).
 
@@ -270,6 +271,8 @@ def state(world, extra: dict | None = None, in_flight: str = "error") -> tuple[d
     for name, s in skillkit.REGISTRY.items():
         if isinstance(s, skillkit.Composite) or s.base is not None:
             skills.append({"name": name, "kind": s.kind, "def": enc(skillkit.to_dict(name), f"host/skill/{name}")})
+        elif s.learned is not None:
+            skills.append({"name": name, "kind": "learned", "id": s.id, "def": enc(skillkit.to_dict(name), f"host/skill/{name}")})
         else:
             skills.append({"name": name, "kind": "code", "id": s.id})
     for name in skillkit.PLAYBOOKS:
@@ -453,7 +456,7 @@ def _restore_skills(meta: dict, arrays: dict) -> None:
                 skillkit.unregister(name)
         for name in reversed(list(skillkit.REGISTRY)):
             s = skillkit.REGISTRY[name]
-            if name not in names and (isinstance(s, skillkit.Composite) or s.base is not None):
+            if name not in names and (isinstance(s, skillkit.Composite) or s.base is not None or s.learned is not None):
                 skillkit.unregister(name, force=True)
     defs = [(s, _decode(s["def"], arrays)) for s in saved if s["kind"] != "code"]
     for s, d in skillkit.dependency_order(defs, key=lambda x: x[1]):
@@ -461,6 +464,14 @@ def _restore_skills(meta: dict, arrays: dict) -> None:
         if (name not in skillkit.REGISTRY and name not in skillkit.PLAYBOOKS) or skillkit.to_dict(name) != d:
             if name in skillkit.PLAYBOOKS:
                 skillkit.unregister(name)
+            if s["kind"] == "learned":
+                from murmind import learned
+
+                cur = skillkit.REGISTRY.get(name)
+                if cur is not None and cur.id != s["id"]:
+                    skillkit.unregister(name, force=True)
+                learned.from_dict(d, id=s["id"])
+                continue
             skillkit.from_dict(d)
     # registration order is the order models are offered skills in
     order = [s["name"] for s in saved if s["kind"] != "playbook"]
