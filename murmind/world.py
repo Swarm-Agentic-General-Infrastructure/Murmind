@@ -28,6 +28,7 @@ from murmind.ecology import EcologyConfig
 from murmind.environment import Environment, repulsion_field
 from murmind.fields import Field, FieldGrid, FieldUpdater
 from murmind.grid import Grid, GridView, grid_bucket, grid_coord, grid_end
+from murmind.sensors.contact import touch
 from murmind.skills import N_PARAMS, Skill, SkillParams
 
 
@@ -91,6 +92,9 @@ def contact_forces(
     n_boxes: int,
     alive: wp.array(dtype=int),
     force: wp.array(dtype=wp.vec3),
+    heading: wp.array(dtype=wp.vec3),
+    touch_acc: wp.array(dtype=float),  # contact force per body sector, collected for a contact sensor
+    n_sectors: int,  # 0: no contact sensor, nothing collected
 ):
     i = wp.tid()
     if alive[i] == 0:
@@ -120,6 +124,8 @@ def contact_forces(
                         fn = k_contact * pen - c_contact * wp.dot(v - vel[j], n)
                         if fn > 0.0:
                             f = f + n * fn
+                            if n_sectors > 0:
+                                touch(touch_acc, i, n_sectors, heading[i], n, fn)
     for b in range(n_boxes):
         if box_active[b] != 0:
             bx = boxes[b]
@@ -134,6 +140,8 @@ def contact_forces(
                     fn = k_contact * pen - c_contact * wp.dot(v, n)
                     if fn > 0.0:
                         f = f + n * fn
+                        if n_sectors > 0:
+                            touch(touch_acc, i, n_sectors, heading[i], n, fn)
             else:
                 # Center inside the box (an obstacle switched on under the agent): ease it out
                 # through the nearest face instead of a stiff contact impulse.
@@ -150,13 +158,23 @@ def contact_forces(
                 elif em == e2:
                     n = wp.vec3(0.0, -1.0, 0.0)
                 f = f + n * (mass[i] * 20.0)
+                if n_sectors > 0:
+                    touch(touch_acc, i, n_sectors, heading[i], n, mass[i] * 20.0)
     for a in range(2):
         lo = p[a] - ri + half_size
         hi = half_size - (p[a] + ri)
         if lo < 0.0:
             f[a] = f[a] - k_contact * lo - c_contact * wp.min(v[a], 0.0)
+            if n_sectors > 0:
+                e = wp.vec3(0.0, 0.0, 0.0)
+                e[a] = 1.0
+                touch(touch_acc, i, n_sectors, heading[i], e, wp.max(-k_contact * lo - c_contact * wp.min(v[a], 0.0), 0.0))
         if hi < 0.0:
             f[a] = f[a] + k_contact * hi - c_contact * wp.max(v[a], 0.0)
+            if n_sectors > 0:
+                e = wp.vec3(0.0, 0.0, 0.0)
+                e[a] = -1.0
+                touch(touch_acc, i, n_sectors, heading[i], e, wp.max(-k_contact * hi + c_contact * wp.max(v[a], 0.0), 0.0))
     m = mass[i]
     f = f + m * k_drive * (v_des[i] - v) - m * ground_damping * v
     force[i] = f
@@ -295,6 +313,9 @@ class World:
         self._graph_on = cfg.cuda_graph and wp.get_device(d).is_cuda
         self._graph = None
         self._graph_key = None
+        self.sensors: dict = {}  # name -> murmind.sensors.Sensor
+        self._contact_acc = wp.zeros(1, dtype=float, device=d)  # set by a contact sensor
+        self._contact_sectors = 0
         if cfg.ecology is not None or env.resources is not None:
             self.use(ecology.Ecology(cfg.ecology, env.resources))
 
@@ -437,8 +458,9 @@ class World:
         # In a graph the tick comes from a device counter that the graph advances itself.
         seed, tick = (_wrap_i32(seed), self._tick_dev) if captured else (_wrap_i32(seed + self.tick), self._tick_zero)
         ops = [(self.sense_grid, self.pos),
-               (sensing.find_neighbors, self.n, [self.sense_grid.view, self.pos, self.n, self.sense_radius, self.k_nearest, c.neighbor_capacity, self.max_sense, self.nbr, self.nbr_dist, self.nbr_count, self.alive]),
-               (skills.run_skills, self.n, [self.pos, self.vel, self.heading, self.skill, self.params, self.nbr, self.nbr_dist, self.nbr_count, c.neighbor_capacity, c.half_size, seed, tick, self.field_dir, self.field_dist, *self.field_meta, self.rep, *self.rep_meta, self.res, *self.res_meta, self.res_scale, self.alive, self.v_des, self.status, self.turn_rate, 1.0 / c.skill_hz, self.heading_next]),
+               (sensing.find_neighbors, self.n, [self.sense_grid.view, self.pos, self.n, self.sense_radius, self.k_nearest, c.neighbor_capacity, self.max_sense, self.nbr, self.nbr_dist, self.nbr_count, self.alive])]
+        ops += [op for s in self.sensors.values() for op in s.stage_ops(self, "sense")]
+        ops += [(skills.run_skills, self.n, [self.pos, self.vel, self.heading, self.skill, self.params, self.nbr, self.nbr_dist, self.nbr_count, c.neighbor_capacity, c.half_size, seed, tick, self.field_dir, self.field_dist, *self.field_meta, self.rep, *self.rep_meta, self.res, *self.res_meta, self.res_scale, self.alive, self.v_des, self.status, self.turn_rate, 1.0 / c.skill_hz, self.heading_next]),
                (copy_vec3, self.n, [self.heading_next, self.heading])]
         for ext in self._extensions:
             if hasattr(ext, "sense_ops"):
@@ -448,9 +470,10 @@ class World:
     def _physics_ops(self) -> list:
         c = self.cfg
         return [(self.phys_grid, self.pos),
-                (contact_forces, self.n, [self.phys_grid.view, self.pos, self.vel, self.radius, self.mass, self.v_des, self.max_radius, c.k_contact, c.c_contact, c.k_drive, c.ground_damping, c.half_size, self.boxes, self.box_active, self.n_boxes, self.alive, self.force]),
+                (contact_forces, self.n, [self.phys_grid.view, self.pos, self.vel, self.radius, self.mass, self.v_des, self.max_radius, c.k_contact, c.c_contact, c.k_drive, c.ground_damping, c.half_size, self.boxes, self.box_active, self.n_boxes, self.alive, self.force, self.heading, self._contact_acc, self._contact_sectors]),
                 (integrate, self.n, [self.pos, self.vel, self.force, self.mass, self.dt])] + \
-            [op for ext in self._extensions if hasattr(ext, "physics_ops") for op in ext.physics_ops(self)]
+            [op for ext in self._extensions if hasattr(ext, "physics_ops") for op in ext.physics_ops(self)] + \
+            [op for s in self.sensors.values() for op in s.stage_ops(self, "physics")]
 
     def _run(self, ops: list) -> None:
         for op in ops:
@@ -552,6 +575,28 @@ class World:
         """Change how much each resource cell can hold (the environment changes during the run)."""
         self.fields["resource_capacity"].set(capacity)
 
+    def add_sensor(self, sensor, agents=None, types=None, **kwargs):
+        """Mount a sensor (murmind.sensors) on `agents` (ids or bool mask), on agents of `types`, or on all.
+
+        `sensor` is a Sensor or a registered name with constructor kwargs. Its outputs are then
+        `world.sensors[sensor.name].outputs[...]`, updated inside step() before the skills run.
+        """
+        if isinstance(sensor, str):
+            import murmind.sensors  # noqa: F401  (registers the built-in sensors)
+
+            sensor = registry.get("sensor", sensor)(**kwargs)
+        assert sensor.name not in self.sensors, f"a sensor named {sensor.name!r} is already attached"
+        mask = np.zeros(self.n, bool)
+        if agents is None and types is None:
+            mask[:] = True
+        if agents is not None:
+            mask[np.asarray(agents)] = True
+        if types is not None:
+            mask |= np.isin(self.type_id, np.asarray(types))
+        sensor.attach(self, mask)
+        self.sensors[sensor.name] = sensor
+        return sensor
+
     def attach(self, observer) -> None:
         """Register an observer (e.g. a Recorder) whose `on_tick(world)` runs after every tick.
 
@@ -624,6 +669,8 @@ class World:
         a = self.alive.numpy()
         a[ids] = 1
         self.alive.assign(a)
+        for s in self.sensors.values():
+            s.reset(ids)
 
     def agent_state(self) -> dict[str, np.ndarray]:
         """Per-agent state for analysis or for selection outside the simulation (observer side)."""
