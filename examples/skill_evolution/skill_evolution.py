@@ -22,6 +22,8 @@ a run depends on its seed and the model's answers, not on the server's speed.
     python examples/skill_evolution/skill_evolution.py --generations 20 --device cpu --out runs/evo
     python examples/skill_evolution/skill_evolution.py --urls http://h1:8000/v1 http://h2:8000/v1 \
         --model Qwen/Qwen3-8B --latency fixed:2 --generations 300 --out runs/evo_qwen
+    python examples/skill_evolution/skill_evolution.py --urls ... --distribution random power_law clustered \
+        --replicates 3 --out runs/islands         # nine populations side by side, one process each
 
 Outputs in --out: generations.jsonl (one line per generation), skills.jsonl (every learned skill: what it
 was built from, when, by which operator: the skill tree), summary.json, and with --keep-logs the decision
@@ -50,12 +52,16 @@ from murmind.skilllearn import (Chain, Forget, SkillLibraries, Summarize, Tourna
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--generations", type=int, default=20)
-    ap.add_argument("--distribution", default="random", help="random, power_law, clustered")
+    ap.add_argument("--distribution", nargs="+", default=["random"],
+                    help="random, power_law, clustered; several: one population each, run side by side")
+    ap.add_argument("--replicates", type=int, default=1, help="populations per distribution (seeds seed, seed+1, ...)")
     ap.add_argument("--n", type=int, default=100, help="robots")
     ap.add_argument("--seeds", type=int, default=400, help="seeds (objects) in the arena")
     ap.add_argument("--half-size", type=float, default=25.0, help="half side of the square arena [m]")
     ap.add_argument("--seconds", type=float, default=120.0, help="simulated seconds per generation")
     ap.add_argument("--seed", type=int, default=0, help="run seed; generation g uses seed*100000 + g")
+    ap.add_argument("--layouts", type=int, default=0,
+                    help="seed layouts to cycle through (generation g uses layout g mod L); 0: a fresh layout every generation")
     ap.add_argument("--urls", nargs="*", default=[], help="OpenAI-compatible servers (vLLM); none: the mock model")
     ap.add_argument("--model", default="Qwen/Qwen3-8B")
     ap.add_argument("--latency", default="fixed:2",
@@ -72,6 +78,10 @@ def main() -> None:
     ap.add_argument("--out", default="runs/skill_evolution")
     ap.add_argument("--keep-logs", action="store_true", help="write each generation's decision log")
     a = ap.parse_args()
+    pops = [(d, a.seed + r) for d in a.distribution for r in range(a.replicates)]
+    if len(pops) > 1:
+        return populations(a, pops)
+    a.distribution = a.distribution[0]
 
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -103,7 +113,8 @@ def main() -> None:
         log = DecisionLog(None, observations=False, meta={**meta, "generation": g})
         foragers.CONFIG.update(backend=backend, libraries=libs, log=log, heartbeat=a.heartbeat, encounter=a.encounter,
                                pace=lat is None)
-        r = bench.run("foraging", p, seed=a.seed * 100000 + g, device=a.device, sample_every=10.0)
+        r = bench.run("foraging", p, seed=a.seed * 100000 + (g % a.layouts if a.layouts else g), device=a.device,
+                      sample_every=10.0)
         ctrl = foragers.LAST.pop()
         scores = ctrl.s.regions.deliveries().astype(float)
         stats = ctrl.close()
@@ -135,6 +146,31 @@ def main() -> None:
     (out / "summary.json").write_text(json.dumps(summary, indent=1, default=float))
     backend.close()
     print(json.dumps({k: summary[k] for k in ("generations", "decisions", "decisions_per_generation", "wall_s", "pool")}))
+
+
+def populations(a, pops: list) -> None:
+    """Several populations (distribution, seed) as separate processes against the same servers, all at once."""
+    import subprocess
+
+    argv = sys.argv[1:]
+    drop = {"--distribution", "--replicates", "--seed", "--out"}
+    keep, k = [], 0
+    while k < len(argv):  # the arguments without those set per population
+        if argv[k] in drop:
+            k += 1
+            while k < len(argv) and not argv[k].startswith("--"):
+                k += 1
+            continue
+        keep.append(argv[k])
+        k += 1
+    procs = []
+    for d, seed in pops:
+        out = Path(a.out) / f"{d}_seed{seed}"
+        out.mkdir(parents=True, exist_ok=True)
+        cmd = [sys.executable, __file__, *keep, "--distribution", d, "--seed", str(seed), "--out", str(out)]
+        procs.append((out, subprocess.Popen(cmd, stdout=open(out / "stdout.txt", "w"), stderr=subprocess.STDOUT)))
+    for out, pr in procs:
+        print(json.dumps({"population": out.name, "returncode": pr.wait()}), flush=True)
 
 
 def nest_radius(n: int) -> float:

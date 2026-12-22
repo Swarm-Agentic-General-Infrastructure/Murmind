@@ -2,7 +2,7 @@
 
 Every robot of a central-place foraging swarm is controlled by a foundation model and carries its own skill library. A robot is offered the base foraging skills and the learned skills of its library. Libraries are inherited from parent to offspring and varied on the way, and selection on the robots selects the libraries. A generation is one episode, so the library improves over hundreds of generations inside one run, with no separate A/B evaluation of each candidate skill.
 
-The task is `murmind.bench.foraging`: the nest at the center, no pheromones, every robot forages, seeds placed by one of Hecker and Moses' distributions (`random`, `power_law`, `clustered`), fresh positions every generation.
+The task is `murmind.bench.foraging`: the nest at the center, no pheromones, every robot forages, seeds placed by one of Hecker and Moses' distributions (`random`, `power_law`, `clustered`), fresh positions every generation (`--layouts L` cycles through L layouts instead; `--layouts 1` keeps one, which takes the layout out of the curve over generations).
 
 ## One generation
 
@@ -35,7 +35,11 @@ python examples/skill_evolution/skill_evolution.py --urls $(cat urls.txt) --mode
     --distribution clustered --generations 300 --seconds 300 --out runs/evo_clustered
 ```
 
-Populations in other environments or with other seeds are independent runs; several of them can share the same servers.
+Several populations run side by side, one process each, against the same servers: `--distribution random power_law clustered --replicates 3` runs nine, in `<out>/<distribution>_seed<k>/`.
+
+## Speed
+
+A population's simulation advances by at most the declared latency per round trip to the servers, so with servers that answer in about the declared latency one generation takes about `--seconds` of wall time, and with servers twice as fast, half of it. The requests in flight are about the decision rate times the declared latency (about 2.5 decisions per robot and minute with the mock model, so about 9 for 100 robots and 2 s). Populations side by side add their requests and fill the servers.
 
 ## Outputs
 
