@@ -15,8 +15,8 @@ murmind.registry (kinds "backend", "formatter", "parser"), so that configuration
     cog.assign(ids, ctrl)                    # these agents now use it (also while running)
     cog.assign(ids, model="Qwen/Qwen3-32B")  # the same controller, another model of the backend
 
-Constrained decoding schemas and tool definitions are built from the skill schemas
-(`skill_schemas`), so a newly registered skill shows up in them without further work.
+Constrained decoding schemas and tool definitions are built from the skills offered to models
+(murmind.skillkit), so a newly registered skill, preset or composite shows up in them without further work.
 """
 
 from __future__ import annotations
@@ -28,7 +28,7 @@ from typing import Callable, Protocol
 
 from murmind import registry
 from murmind.agents import Decision, Event, Observation
-from murmind.inference import ModelController, Request, Ticket, default_prompt, parse_json_decision
+from murmind.inference import ModelController, Request, Ticket, decision_schema, default_prompt, parse_json_decision
 
 __all__ = ["ModelBackend", "ObservationFormatter", "DecisionParser", "ModelInput", "JsonFormatter", "TextFormatter",
            "ChatFormatter", "JsonParser", "ToolCallParser", "skill_schemas", "decision_schema", "skill_tools",
