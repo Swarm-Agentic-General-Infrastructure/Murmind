@@ -200,6 +200,18 @@ class JsonParser:
                  **bounds):
         self._fixed = None if schema is True else (schema or None)
         self._live = _Offered(skills, lambda: decision_schema(skills, strict_args, **bounds)) if schema is True else None
+        self._args = (schema, strict_args, bounds)
+        self._restricted: dict = {}
+
+    def restrict(self, names: list[str]) -> JsonParser:
+        """The same parser with the schema over only these skills (a live schema only; a fixed one is kept)."""
+        if self._live is None:
+            return self
+        key = tuple(names)
+        if key not in self._restricted:
+            schema, strict_args, bounds = self._args
+            self._restricted[key] = JsonParser(schema, list(names), strict_args, **bounds)
+        return self._restricted[key]
 
     @property
     def schema(self) -> dict | None:
@@ -224,6 +236,17 @@ class ToolCallParser:
     def __init__(self, skills: list[str] | None = None, tools: list[dict] | None = None, **bounds):
         self._fixed = tools
         self._live = _Offered(skills, lambda: skill_tools(skills, **bounds)) if tools is None else None
+        self._bounds = bounds
+        self._restricted: dict = {}
+
+    def restrict(self, names: list[str]) -> ToolCallParser:
+        """The same parser with tool definitions for only these skills (live tools only)."""
+        if self._live is None:
+            return self
+        key = tuple(names)
+        if key not in self._restricted:
+            self._restricted[key] = ToolCallParser(list(names), **self._bounds)
+        return self._restricted[key]
 
     @property
     def tools(self) -> list[dict]:

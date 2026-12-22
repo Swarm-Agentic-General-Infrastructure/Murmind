@@ -1,0 +1,308 @@
+"""Summarizers: evidence in, skill proposals out.
+
+A summarizer is any callable `summarize(evidence) -> list[SkillProposal]`. How to summarize
+(which model, which prompt, when) is the user's choice; the ones here are defaults and examples:
+
+    PresetMiner    clusters parameter sets that worked (evolved traits, or the parameters of
+                   successful calls) into named presets of the skill that ran them
+    SequenceMiner  turns frequent successful sequences of skill calls into composite skills
+    LLMSummarizer  formats the evidence into a prompt, asks a model through any ModelBackend
+                   (or a plain function), and parses proposals from its JSON answer
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass
+from typing import Callable
+
+import numpy as np
+
+from murmind import skillkit
+from murmind.skilllearn.evidence import Evidence
+from murmind.skilllearn.proposals import SkillProposal, provenance
+
+
+# ---- presets from parameter sets ------------------------------------------------------------------
+def kmeans(z: np.ndarray, k: int, seed: int = 0, iters: int = 50) -> tuple[np.ndarray, np.ndarray]:
+    """Plain k-means (k-means++ start), deterministic for a seed. Returns (labels, centers)."""
+    rng = np.random.default_rng(seed)
+    c = [z[rng.integers(len(z))]]
+    for _ in range(1, k):
+        d = np.min([((z - x) ** 2).sum(1) for x in c], 0)
+        c.append(z[rng.choice(len(z), p=d / d.sum())] if d.sum() > 0 else z[rng.integers(len(z))])
+    c = np.array(c)
+    lab = np.zeros(len(z), int)
+    for _ in range(iters):
+        lab = np.argmin(((z[:, None] - c[None]) ** 2).sum(2), 1)
+        new = np.array([z[lab == j].mean(0) if (lab == j).any() else c[j] for j in range(k)])
+        if np.allclose(new, c):
+            break
+        c = new
+    return lab, c
+
+
+def describe_values(spec, values: dict, names: dict | None = None) -> str:
+    """Words for a parameter set relative to each parameter's range (low / medium / high)."""
+    parts = []
+    for k, v in values.items():
+        q = spec.params[k]
+        lo, hi = q.low, q.high
+        if not (isinstance(lo, (int, float)) and isinstance(hi, (int, float)) and np.isfinite(lo) and np.isfinite(hi) and hi > lo):
+            parts.append(f"{(names or {}).get(k, k)} {v:.2f}")
+            continue
+        f = (v - lo) / (hi - lo)
+        word = "low" if f < 0.2 else "high" if f > 0.6 else "medium"
+        parts.append(f"{word} {(names or {}).get(k, k)} ({v:.2f})")
+    return ", ".join(parts)
+
+
+@dataclass
+class PresetMiner:
+    """Presets from parameter sets that worked: the traits of evolved populations, and the kernel parameters
+    of calls that succeeded. Each population (or skill) is clustered (k-means on parameters scaled to their
+    ranges, k up to `k`, clusters smaller than `min_share` dropped); a cluster becomes the preset of its medoid.
+
+    namer(spec, values, scene, cluster_info) -> (name, description) names the presets; the default uses the
+    base skill, the scene and the values. `bounds`: the trait ranges to scale by (default the skill's
+    parameter ranges, where finite, else the data's)."""
+
+    k: int = 1
+    min_share: float = 0.2
+    min_calls: int = 5
+    seed: int = 0
+    namer: Callable | None = None
+    fixed: tuple = ()  # parameters left at the base skill's defaults
+    digits: int = 3
+    bounds: tuple | None = None
+    name: str = "preset_miner"
+
+    def __call__(self, ev: Evidence) -> list[SkillProposal]:
+        out = []
+        for g in ev.genomes:
+            out += self._cluster(g.skill, np.asarray(g.params, float), g.scene or ev.scene, [g.source],
+                                 {"population": len(g.params), **g.info})
+        for u in ev.usage.values():
+            if u.composite or u.runs is None:
+                continue
+            ok = [np.asarray(p, float) for p, s in zip(u.params, u.success) if s and p]
+            if len(ok) >= self.min_calls:
+                out += self._cluster(u.runs, np.array(ok), ev.scene, ev.sources, {"successful_calls": len(ok)})
+        return out
+
+    def _cluster(self, skill: str, p: np.ndarray, scene: dict, sources: list, info: dict) -> list[SkillProposal]:
+        spec = skillkit.get(skill).runs
+        keys = list(spec.params)[: p.shape[1]]
+        if self.bounds is not None:
+            lo, hi = np.asarray(self.bounds[0], float)[: len(keys)], np.asarray(self.bounds[1], float)[: len(keys)]
+        else:
+            lo = np.array([q.low if isinstance(q.low, (int, float)) and np.isfinite(q.low) else p[:, j].min()
+                           for j, q in enumerate(spec.params[k] for k in keys)], float)
+            hi = np.array([q.high if isinstance(q.high, (int, float)) and np.isfinite(q.high) else p[:, j].max()
+                           for j, q in enumerate(spec.params[k] for k in keys)], float)
+        z = (p[:, : len(keys)] - lo) / np.maximum(hi - lo, 1e-9)
+        k = max(1, min(self.k, len(p)))
+        lab, centers = kmeans(z, k, self.seed)
+        out = []
+        for j in np.argsort(-np.bincount(lab, minlength=k)):
+            m = lab == j
+            share = float(m.mean())
+            if share < self.min_share:
+                continue
+            idx = np.nonzero(m)[0]
+            med = idx[np.argmin(((z[idx] - centers[j]) ** 2).sum(1))]
+            values = {key: round(float(p[med, c]), self.digits) for c, key in enumerate(keys) if key not in self.fixed}
+            spread = {key: round(float(p[idx, c].std()), self.digits) for c, key in enumerate(keys)}
+            cinfo = {**info, "cluster": int(j), "share": round(share, 3), "spread": spread}
+            if self.namer is not None:
+                name, desc = self.namer(spec, values, scene, cinfo)
+            else:
+                tag = "_".join(f"{a}{b}" for a, b in sorted(scene.items()) if isinstance(b, (int, float, str)))
+                name = f"{spec.name}_{tag}_{j}".replace(".", "p").replace("-", "m") if tag else f"{spec.name}_{j}"
+                desc = f"{spec.description} Preset: {describe_values(spec, values)}."
+            out.append(SkillProposal("preset", name, desc, {"base": spec.name, "values": values},
+                                     provenance(self.name, sources, evidence=cinfo), dict(scene)))
+        return out
+
+
+# ---- composites from successful sequences -----------------------------------------------------------
+@dataclass
+class SequenceMiner:
+    """Composites from frequent successful sequences of skill calls in agents' histories.
+
+    Repeats of the same skill in a row count once (a model that keeps calling it is carrying on). A
+    sequence of `length` distinct skills is kept when it occurs at least `min_support` times and succeeded
+    (no execution failed, at least one succeeded) in at least `min_success` of the occurrences. Arguments that are the same in every
+    occurrence become fixed values; the others become parameters of the composite. Every step but the last
+    moves on after a timeout taken from the durations seen (`timeout_quantile` x `timeout_factor`)."""
+
+    lengths: tuple = (2, 3)
+    min_support: int = 5
+    min_success: float = 0.6
+    top: int = 3
+    rtol: float = 0.05
+    timeout_quantile: float = 0.75
+    timeout_factor: float = 1.5
+    namer: Callable | None = None
+    name: str = "sequence_miner"
+
+    def __call__(self, ev: Evidence) -> list[SkillProposal]:
+        occ: dict[tuple, list] = {}
+        for tr in ev.traces:
+            runs = []
+            for s in tr.steps:
+                if s.composite:  # already a composite: not mined again
+                    continue
+                if runs and runs[-1][-1].skill == s.skill:
+                    runs[-1].append(s)
+                else:
+                    runs.append([s])
+            for n in self.lengths:
+                for i in range(len(runs) - n + 1):
+                    occ.setdefault(tuple(r[0].skill for r in runs[i: i + n]), []).append(runs[i: i + n])
+        scored = []
+        for seq, os in occ.items():
+            if len(os) < self.min_support:
+                continue
+            good = [o for o in os if not any(s.success is False for r in o for s in r) and any(s.success for r in o for s in r)]
+            rate = len(good) / len(os)
+            if rate >= self.min_success and len(good) >= self.min_support:
+                scored.append((len(good) * rate, seq, good, rate, len(os)))
+        scored.sort(key=lambda x: -x[0])
+        out = []
+        for _, seq, good, rate, support in scored[: self.top]:
+            out.append(self._composite(seq, good, rate, support, ev))
+        return out
+
+    def _composite(self, seq, good, rate, support, ev) -> SkillProposal:
+        steps, params = [], {}
+        for n, skill in enumerate(seq):
+            sub = skillkit.get(skill)
+            first = [r[n][0] for r in good]  # the first call of each run of this skill
+            args = {}
+            for k in sorted({a for s in first for a in s.args}):
+                vals = [s.args.get(k) for s in first]
+                q = sub.params.get(k)
+                if q is None:
+                    continue
+                num = [v for v in vals if isinstance(v, (int, float))]
+                if q.kind != "neighbor" and len(num) == len(vals) and np.ptp(num) <= self.rtol * max(1e-9, abs(np.mean(num))):
+                    args[k] = round(float(np.median(num)), 3)
+                else:
+                    pk = k if k not in params else f"{k}_{n}"
+                    params[pk] = {kk: v for kk, v in {"low": q.low, "high": q.high, "kind": q.kind, "doc": q.doc}.items()
+                                  if v not in ("", None) and not (isinstance(v, float) and not np.isfinite(v))}
+                    if isinstance(q.default, (int, float, str)):
+                        params[pk]["default"] = q.default  # otherwise required, as in the skill itself
+                    args[k] = f"${pk}"
+            step = {"skill": sub.tool or sub.name, "args": args}
+            if n < len(seq) - 1:
+                dur = [sum(s.duration for s in r[n]) for r in good]
+                step["timeout"] = round(float(np.quantile(dur, self.timeout_quantile)) * self.timeout_factor, 1) or 1.0
+                step["on_timeout"] = "next"
+            steps.append(step)
+        info = {"support": support, "successful": len(good), "success_rate": round(rate, 3)}
+        if self.namer is not None:
+            name, desc = self.namer(seq, steps, params, info)
+        else:
+            name = "_then_".join(seq)
+            desc = "Run " + ", then ".join(seq) + f" (seen {len(good)} times, {rate:.0%} successful)."
+        return SkillProposal("composite", name, desc, {"steps": steps, "params": params},
+                             provenance(self.name, ev.sources, evidence=info), dict(ev.scene))
+
+
+# ---- a model as the summarizer -----------------------------------------------------------------------
+PROPOSAL_SCHEMA = {
+    "type": "object",
+    "properties": {"skills": {"type": "array", "items": {
+        "type": "object",
+        "properties": {"kind": {"enum": ["preset", "composite"]}, "name": {"type": "string", "pattern": "^[a-z][a-z0-9_]*$"},
+                       "description": {"type": "string"}, "tags": {"type": "array", "items": {"type": "string"}},
+                       "definition": {"type": "object"}},
+        "required": ["kind", "name", "description", "definition"]}}},
+    "required": ["skills"],
+}
+
+TEMPLATE = """You maintain the skill library of a robot swarm. Each robot sees only its neighbors and its own sensors.
+From the experience below, propose up to {max_skills} new skills that would help in this scene.
+A skill is either
+- a preset: {{"kind": "preset", "name": ..., "description": ..., "definition": {{"base": <skill>, "values": {{<param>: <number>}}}}}}
+- a composite: {{"kind": "composite", "name": ..., "description": ..., "definition": {{"steps": [{{"skill": <skill>, "args": {{...}}, "timeout": <s>, "on_timeout": "next"}}], "params": {{<name>: {{"low": .., "high": .., "default": ..}}}}}}}}
+  (an argument may be "$<param>"; neighbors must be parameters)
+Use only these registered skills:
+{skills}
+Experience (JSON):
+{evidence}
+Answer with one JSON object {{"skills": [...]}} and nothing else."""
+
+
+def _skill_catalog() -> str:
+    lines = []
+    for s in skillkit.REGISTRY.values():
+        if isinstance(s, skillkit.Composite):
+            continue
+        ps = ", ".join(f"{k} [{p.low}, {p.high}]" for k, p in s.params.items())
+        lines.append(f"- {s.name}{' (tool ' + s.tool + ')' if s.tool and s.tool != s.name else ''}: {s.description} params: {ps or 'none'}")
+    return "\n".join(lines)
+
+
+class LLMSummarizer:
+    """Asks a model for proposals. `backend`: a ModelBackend (submit / drain, e.g. a mock Gateway, a RemoteGateway)
+    or a function prompt -> text. `template` (str.format with evidence, skills, max_skills) or a function
+    evidence -> prompt is the prompt, the user's choice. The answer is parsed as {"skills": [...]} and the
+    request carries PROPOSAL_SCHEMA for constrained decoding."""
+
+    def __init__(self, backend, template: str | Callable[[Evidence], str] = TEMPLATE, max_skills: int = 3,
+                 examples: int = 3, max_tokens: int = 1024, model: str | None = None, version: str | None = None,
+                 schema: dict | None = PROPOSAL_SCHEMA, name: str = "llm_summarizer"):
+        self.backend, self.template, self.max_skills, self.examples = backend, template, max_skills, examples
+        self.max_tokens, self.model, self.version, self.schema, self.name = max_tokens, model, version, schema, name
+        self.last_prompt: str | None = None
+        self.last_answer: str | None = None
+
+    def prompt(self, ev: Evidence) -> str:
+        if callable(self.template):
+            return self.template(ev)
+        return self.template.format(evidence=json.dumps(ev.summary(self.examples), default=float), skills=_skill_catalog(),
+                                    max_skills=self.max_skills)
+
+    def ask(self, prompt: str) -> str:
+        if not hasattr(self.backend, "submit"):
+            return self.backend(prompt)
+        from murmind.inference import Request
+
+        r = Request(-1, prompt, self.max_tokens, submit_time=0.0, model=self.model, schema=self.schema)
+        t = self.backend.submit(r)
+        self.backend.drain(0.0)
+        return t.text or ""
+
+    def __call__(self, ev: Evidence) -> list[SkillProposal]:
+        self.last_prompt = p = self.prompt(ev)
+        self.last_answer = text = self.ask(p)
+        model = self.model or getattr(self.backend, "model", None)
+        out = []
+        for d in parse_proposals(text)[: self.max_skills]:
+            d.setdefault("scene", dict(ev.scene))
+            d["provenance"] = provenance(self.name, ev.sources, model, self.version)
+            out.append(SkillProposal.from_dict(d))
+        return out
+
+
+def parse_proposals(text: str) -> list[dict]:
+    """{"skills": [...]} (or a list, or one skill) from a model answer; ValueError if there is none."""
+    s = text.strip()
+    i = min([k for k in (s.find("{"), s.find("[")) if k >= 0], default=-1)
+    if i < 0:
+        raise ValueError("answer has no JSON")
+    try:
+        d = json.JSONDecoder().raw_decode(s[i:])[0]
+    except json.JSONDecodeError as e:
+        raise ValueError(f"answer is not valid JSON: {e.msg}") from None
+    items = d.get("skills", [d] if "kind" in d else []) if isinstance(d, dict) else d
+    return [x for x in items if isinstance(x, dict) and {"kind", "name", "definition"} <= set(x)]
+
+
+def chain(*summarizers) -> Callable[[Evidence], list[SkillProposal]]:
+    """Run several summarizers on the same evidence and pool their proposals."""
+    return lambda ev: [p for s in summarizers for p in s(ev)]
+

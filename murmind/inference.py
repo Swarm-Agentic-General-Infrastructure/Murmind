@@ -304,8 +304,11 @@ class ModelController:
                 text = "\n".join(str(m.get("content", "")) for m in messages or [])
             request = Request(agent_id, text, self.max_tokens, submit_time=event.time, model=self.model,
                               messages=messages, images=getattr(inp, "images", None))
-        request.schema = getattr(self.parse, "schema", None)
-        request.tools = getattr(self.parse, "tools", None)
+        parse = self.parse
+        if getattr(obs, "skills", None) is not None and hasattr(parse, "restrict"):
+            parse = parse.restrict(obs.skills)  # only the skills offered for this decision
+        request.schema = getattr(parse, "schema", None)
+        request.tools = getattr(parse, "tools", None)
         ticket = self.gateway.submit(request)
         ticket.source = self.info
         return PendingDecision(ticket, self.parse)

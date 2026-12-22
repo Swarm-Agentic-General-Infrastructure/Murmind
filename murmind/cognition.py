@@ -102,7 +102,7 @@ class Cognition:
     def __init__(self, world, controllers: list[tuple[np.ndarray, object]], cfg: CognitionConfig | None = None,
                  gateway: Gateway | None = None, channel: LocalChannel | None = None,
                  max_speed: np.ndarray | float = 1.0, skill_defaults: dict | None = None, log: DecisionLog | None = None,
-                 sensors: dict[str, Callable[[int], list]] | None = None):
+                 sensors: dict[str, Callable[[int], list]] | None = None, offer: Callable | None = None):
         self.world = world
         self.cfg = cfg = cfg or CognitionConfig()
         self.gateway = gateway
@@ -117,6 +117,10 @@ class Cognition:
         self.defaults = skill_defaults or {}
         # sensor readings for observations: name -> fn(agent) -> list of dicts, e.g. {"camera": cam.describe}
         self.sensors = sensors or {}
+        # skills offered per decision: offer(agent, obs, event) -> tool names (e.g. murmind.skilllearn.SceneRetriever);
+        # None offers every registered tool
+        self.offer = offer
+        self.offered: dict[int, tuple] = {}  # agent -> (tool names offered, the skills their plans may run)
 
         self.ev_kind = np.full(n, NO_EVENT, int)
         self.ev_info: dict[int, dict] = {}
@@ -315,6 +319,9 @@ class Cognition:
             self.ev_kind[a] = NO_EVENT
             obs, refs = self._observe(a, s, now)
             self.refs[a] = refs
+            if self.offer is not None:
+                obs.skills = list(self.offer(a, obs, ev))
+                self.offered[a] = (obs.skills, skillkit.with_steps(obs.skills))
             self.last_wake[a] = now
             self.count_at_wake[a] = self.s_count[a]
             if kind == EventKind.TIMEOUT:
@@ -382,6 +389,10 @@ class Cognition:
         unchanged = True
         if dec.skill_calls:
             try:  # validate the whole plan against what the agent sees now
+                if a in self.offered:
+                    off = [c.skill for c in dec.skill_calls if c.skill not in self.offered[a][0]]
+                    if off:
+                        raise SkillError(f"'{off[0]}' is not offered now; available: {', '.join(self.offered[a][0])}")
                 calls = skillkit.expand_calls(dec.skill_calls, _Step)  # composite skills become their steps
                 skill, params = self._validate(a, calls[0], refs)
             except SkillError as e:
@@ -430,7 +441,8 @@ class Cognition:
         if call.timeout is not None and not (isinstance(call.timeout, (int, float)) and call.timeout > 0) \
                 and any(s.tool == call.skill for s in skillkit.tools()):
             raise SkillError("timeout must be a positive number of seconds")
-        return skillkit.validate_call(call.skill, call.args, self._ctx(a, refs))
+        return skillkit.validate_call(call.skill, call.args, self._ctx(a, refs),
+                                      self.offered[a][1] if a in self.offered else None)
 
     def _apply_call(self, a: int, call, refs: dict) -> None:
         try:

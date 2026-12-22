@@ -68,6 +68,7 @@ class Observation:
     memory: dict
     last_error: str | None = None
     sensors: dict | None = None  # sensor readings by sensor name, agent ids already mapped to local handles
+    skills: list | None = None  # tool names offered for this decision (when Cognition has a retriever); None: all
 
     def to_dict(self) -> dict:
         r = lambda v: [round(float(x), 2) for x in v]
@@ -81,6 +82,7 @@ class Observation:
             "memory": self.memory,
             **({"error": self.last_error} if self.last_error else {}),
             **({"sensors": self.sensors} if self.sensors else {}),
+            **({"skills": self.skills} if self.skills is not None else {}),
         }
 
 

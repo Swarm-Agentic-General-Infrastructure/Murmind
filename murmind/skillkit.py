@@ -522,6 +522,19 @@ def validate_call(name: str, args: dict | None, ctx, names=None) -> tuple[int, l
     return spec.runs.id, out
 
 
+def with_steps(names: list[str]) -> list[str]:
+    """Tool names plus the steps of the composite skills among them (what a plan made of them may run)."""
+    out = list(names)
+    for n in names:
+        s = REGISTRY.get(n) or next((x for x in REGISTRY.values() if x.tool == n), None)
+        if isinstance(s, Composite):
+            for st in s.steps:
+                sub = get(st.skill)
+                if (sub.tool or sub.name) not in out:
+                    out.append(sub.tool or sub.name)
+    return out
+
+
 def expand_calls(calls: list, make_call: Callable) -> list:
     """Replace composite calls by their steps: make_call(skill, args, timeout, on_timeout) builds one call."""
     out = []
@@ -621,8 +634,11 @@ def save_library(path: str, names=None) -> None:
 
 
 def load_library(path: str) -> list:
+    """Register the presets and composites of a library file (other line kinds, e.g. a skill library's
+    rejected or retired entries, are skipped)."""
     with open(path) as f:
-        return [from_dict(json.loads(line)) for line in f if line.strip()]
+        rows = [json.loads(line) for line in f if line.strip()]
+    return [from_dict(d) for d in rows if d.get("kind") in ("preset", "composite")]
 
 
 from murmind import skills as _builtins  # noqa: E402,F401  (the built-in skills take their ids first)

@@ -16,6 +16,7 @@ Line types (rows without "type" are decisions; their first keys are the original
               delta (local metrics at the end minus at the start)
     model     type "model": controller, kind, model, version, backend, system (first use of each)
     switch    type "switch": t, agents, controller, pending (drop / land), dropped (agents)
+    meta      type "meta": what the run was (e.g. "scene", the environment parameters); first line, if given
 
 Local metrics are the agent's own position and neighbor count by default; `metrics(cog, agent)
 -> dict` adds more. They label outcomes only and never enter the model input.
@@ -55,9 +56,12 @@ class DecisionLog:
     observations=False leaves out the local observation (smaller logs; the prompt is kept).
     """
 
-    def __init__(self, path: str, metrics: Callable | None = None, observations: bool = True, outcomes: bool = True):
+    def __init__(self, path: str, metrics: Callable | None = None, observations: bool = True, outcomes: bool = True,
+                 meta: dict | None = None):
         self.path = path
         self.f = open(path, "a")
+        if meta is not None:  # run description, e.g. {"scene": {...}} (the scene descriptor for skill summarization)
+            self.write({"type": "meta", **meta})
         self.metrics = metrics
         self.observations = observations
         self.outcomes = outcomes
