@@ -10,7 +10,7 @@ agents). They are added and removed during a run:
 
 Physics (2.5D, penalty contacts with the world's k_contact and c_contact, every physics tick):
 contacts agent-object, object-object, object-wall and object-obstacle box, found through a hash
-grid over the objects and the world's agent grid. A box collides through its corners (corner of
+grid over the living objects and the world's agent grid. A box collides through its corners (corner of
 one body inside the other) and through its closest point to a disc. The ground acts on an
 object by Coulomb friction (static below `v_static`, force `friction * mass * gravity`, and a
 torque from the same force at the radius of gyration) plus viscous `damping`. An agent pushes
@@ -20,7 +20,9 @@ friction exceeds that needs several agents.
 Grasping: an agent holds at most one object, by a stiff damped spring (`k_grip`, `c_grip`) from
 its center to the point of the object where it grasped (kept in the object's frame), so several
 holders carry one object together and its rotation follows their forces. A grip lets go when it
-is stretched beyond `break_dist`, or when the object is removed or the agent dies. Every force
+is stretched beyond `break_dist`, or when the object is removed or the agent dies. Where a grip would be too stiff
+for the time step (a light object, a grasp point far from its center, several holders) its spring and damping are
+scaled down together, by the effective mass at the grasp point, so that stepping it stays stable. Every force
 between an agent and an object is computed twice, once by each side, from the same state with
 the same function, so the results are reproducible (no atomics) and the forces equal and opposite.
 
@@ -215,23 +217,33 @@ def pair_force(pa: wp.vec3, va: wp.vec3, wa: float, anga: float, shapea: int, sa
     return out
 
 
+GRIP_BOUND = wp.constant(2.0)  # largest h * (k dt^2 + 2 c dt) / m_eff of a grip (explicit stepping is stable below 4)
+
+
 @wp.func
-def grip_force(pa: wp.vec3, va: wp.vec3, po: wp.vec3, vo: wp.vec3, ang: float, w: float, anchor: wp.vec3,
-               k: float, damp: float):
-    """Spring force on a holding agent toward its grasp point (anchor in the object's frame); returns (force, lever)."""
+def grip_force(pa: wp.vec3, va: wp.vec3, ma: float, po: wp.vec3, vo: wp.vec3, ang: float, w: float, anchor: wp.vec3,
+               mo: float, io: float, fixed: int, holders: int, k: float, damp: float, dt: float):
+    """Spring force on a holding agent toward its grasp point (anchor in the object's frame); returns (force, lever).
+    The gains are lowered where the step would make the spring unstable: for a light object held far from its
+    center, whose effective mass at the grasp point (agent, object and its rotation) is small."""
     r = rotate(ang, anchor)
+    inv_m = 1.0 / ma
+    if fixed == 0:
+        inv_m = inv_m + 1.0 / mo + wp.dot(r, r) / io
+    g = wp.max(1.0, float(wp.max(holders, 1)) * (k * dt + 2.0 * damp) * dt * inv_m / GRIP_BOUND)
     d = po + r - pa
-    f = k * d + damp * (point_velocity(vo, w, r) - va)
+    f = (k / g) * d + (damp / g) * (point_velocity(vo, w, r) - va)
     return wp.vec3(f[0], f[1], 0.0), r
 
 
 # ---- kernels ----------------------------------------------------------------------------------
 @wp.kernel
 def agent_object_forces(agrid: GridView, pos: wp.array(dtype=wp.vec3), vel: wp.array(dtype=wp.vec3),
-                        radius: wp.array(dtype=float), alive: wp.array(dtype=int), force: wp.array(dtype=wp.vec3),
-                        ob: ObjectsView, k_contact: float, c_contact: float, k_grip: float, c_grip: float,
-                        break_dist: float, heading: wp.array(dtype=wp.vec3), touch_acc: wp.array(dtype=float),
-                        n_sectors: int):
+                        radius: wp.array(dtype=float), amass: wp.array(dtype=float), alive: wp.array(dtype=int),
+                        force: wp.array(dtype=wp.vec3), ob: ObjectsView, omass: wp.array(dtype=float),
+                        inertia: wp.array(dtype=float), fixed: wp.array(dtype=int), k_contact: float, c_contact: float,
+                        k_grip: float, c_grip: float, break_dist: float, dt: float, heading: wp.array(dtype=wp.vec3),
+                        touch_acc: wp.array(dtype=float), n_sectors: int):
     """Adds to each agent's force its contacts with objects and the pull of its grip."""
     i = wp.tid()
     if alive[i] == 0:
@@ -267,7 +279,8 @@ def agent_object_forces(agrid: GridView, pos: wp.array(dtype=wp.vec3), vel: wp.a
         if ob.alive[o] == 0:
             ob.held[i] = -1
         else:
-            fg, r = grip_force(p, v, ob.pos[o], ob.vel[o], ob.angle[o], ob.omega[o], ob.grip[i], k_grip, c_grip)
+            fg, r = grip_force(p, v, amass[i], ob.pos[o], ob.vel[o], ob.angle[o], ob.omega[o], ob.grip[i], omass[o],
+                               inertia[o], fixed[o], ob.held_count[o], k_grip, c_grip, dt)
             if wp.length(ob.pos[o] + r - p) > break_dist:
                 ob.held[i] = -1
             else:
@@ -280,9 +293,10 @@ LANES = wp.constant(8)  # threads per object for the agents around it
 
 @wp.kernel
 def object_agent_part(ob: ObjectsView, agrid: GridView, apos: wp.array(dtype=wp.vec3), avel: wp.array(dtype=wp.vec3),
-                      aradius: wp.array(dtype=float), aalive: wp.array(dtype=int), max_aradius: float, k_contact: float,
-                      c_contact: float, k_grip: float, c_grip: float, break_dist: float,
-                      part: wp.array(dtype=wp.vec3), part_holders: wp.array(dtype=int)):
+                      aradius: wp.array(dtype=float), amass: wp.array(dtype=float), aalive: wp.array(dtype=int),
+                      max_aradius: float, omass: wp.array(dtype=float), inertia: wp.array(dtype=float),
+                      fixed: wp.array(dtype=int), k_contact: float, c_contact: float, k_grip: float, c_grip: float,
+                      break_dist: float, dt: float, part: wp.array(dtype=wp.vec3), part_holders: wp.array(dtype=int)):
     """Force and torque on an object from the agents around it (contacts and grips), split over LANES threads per
     object, each over every LANES-th grid cell; object_forces adds the parts up in a fixed order."""
     tid = wp.tid()
@@ -291,6 +305,10 @@ def object_agent_part(ob: ObjectsView, agrid: GridView, apos: wp.array(dtype=wp.
     out = wp.vec3(0.0, 0.0, 0.0)
     holders = int(0)
     if ob.alive[o] != 0:
+        mo = omass[o]
+        io = inertia[o]
+        fx = fixed[o]
+        hc = ob.held_count[o]
         p = ob.pos[o]
         v = ob.vel[o]
         w = ob.omega[o]
@@ -314,7 +332,8 @@ def object_agent_part(ob: ObjectsView, agrid: GridView, apos: wp.array(dtype=wp.
                     out = out + pair_force(p, v, w, ang, shp, sz, apos[j], avel[j], 0.0, 0.0, 0, wp.vec2(ra, ra),
                                            k_contact, c_contact)
                     if ob.held[j] == o:
-                        fg, r = grip_force(apos[j], avel[j], p, v, ang, w, ob.grip[j], k_grip, c_grip)
+                        fg, r = grip_force(apos[j], avel[j], amass[j], p, v, ang, w, ob.grip[j], mo, io, fx, hc, k_grip,
+                                           c_grip, dt)
                         out = out + wp.vec3(-fg[0], -fg[1], cross2(r, -fg))
                         holders += 1
     part[tid] = out
@@ -483,7 +502,7 @@ class Objects:
         if self._grid_cell is None or mb > self.max_bound:
             self.max_bound = mb
             self._grid_cell = 2.0 * mb
-            self.grid = Grid(self.n, self._grid_cell, self.world.cfg.half_size, self.device)
+            self.grid = Grid(self.n, self._grid_cell, self.world.cfg.half_size, self.device, alive=self.alive)
             self._view = None
         self.grid.build(self.pos)
 
@@ -561,11 +580,13 @@ class Objects:
         rebuilt after the step, so it holds the current positions for the next tick and for the sensors."""
         c, oc = w.cfg, self.cfg
         ob = self.view
-        return [(agent_object_forces, w.n, [w.phys_grid.view, w.pos, w.vel, w.radius, w.alive, w.force, ob, c.k_contact,
-                                            c.c_contact, oc.k_grip, oc.c_grip, oc.break_dist, w.heading,
-                                            w._contact_acc, w._contact_sectors]),
-                (object_agent_part, self.n * LANES, [ob, w.phys_grid.view, w.pos, w.vel, w.radius, w.alive, w.max_radius,
-                                                     c.k_contact, c.c_contact, oc.k_grip, oc.c_grip, oc.break_dist,
+        return [(agent_object_forces, w.n, [w.phys_grid.view, w.pos, w.vel, w.radius, w.mass, w.alive, w.force, ob,
+                                            self.mass, self.inertia, self.fixed, c.k_contact, c.c_contact, oc.k_grip,
+                                            oc.c_grip, oc.break_dist, w.dt, w.heading, w._contact_acc,
+                                            w._contact_sectors]),
+                (object_agent_part, self.n * LANES, [ob, w.phys_grid.view, w.pos, w.vel, w.radius, w.mass, w.alive,
+                                                     w.max_radius, self.mass, self.inertia, self.fixed, c.k_contact,
+                                                     c.c_contact, oc.k_grip, oc.c_grip, oc.break_dist, w.dt,
                                                      self._part, self._part_holders]),
                 (object_forces, self.n, [ob, self._part, self._part_holders, c.k_contact, c.c_contact, c.half_size,
                                          w.boxes, w.box_active, w.n_boxes, self.force]),

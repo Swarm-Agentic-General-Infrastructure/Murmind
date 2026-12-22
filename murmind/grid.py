@@ -66,26 +66,42 @@ def _bucket_points(pos: wp.array(dtype=wp.vec3), inv: float, dim: int, keys: wp.
 
 
 @wp.kernel
-def _bucket_ranges(keys: wp.array(dtype=int), n: int, starts: wp.array(dtype=int), ends: wp.array(dtype=int)):
+def _bucket_live_points(pos: wp.array(dtype=wp.vec3), alive: wp.array(dtype=int), inv: float, dim: int,
+                        keys: wp.array(dtype=int), ids: wp.array(dtype=int)):
+    i = wp.tid()
+    p = pos[i]
+    k = dim * dim  # past the last bucket: sorted to the end and left out of the ranges
+    if alive[i] != 0:
+        k = grid_bucket(grid_coord(p[0] * inv), grid_coord(p[1] * inv), dim)
+    keys[i] = k
+    ids[i] = i
+
+
+@wp.kernel
+def _bucket_ranges(keys: wp.array(dtype=int), n: int, skip: int, starts: wp.array(dtype=int), ends: wp.array(dtype=int)):
     i = wp.tid()
     c = keys[i]
     if i == 0:
-        starts[c] = 0
+        if c != skip:
+            starts[c] = 0
     else:
         prev = keys[i - 1]
         if c != prev:
-            starts[c] = i
+            if c != skip:
+                starts[c] = i
             ends[prev] = i
-    if i == n - 1:
+    if i == n - 1 and c != skip:
         ends[c] = n
 
 
 class Grid:
-    """Hash grid over `n` points with square cells of side `cell`, for an arena of half side `half_size`."""
+    """Hash grid over `n` points with square cells of side `cell`, for an arena of half side `half_size`. With `alive`
+    (an int array over the points) only the points with alive != 0 are put in the grid."""
 
-    def __init__(self, n: int, cell: float, half_size: float, device):
+    def __init__(self, n: int, cell: float, half_size: float, device, alive: wp.array | None = None):
         self.n = n
         self.device = device
+        self.alive = alive
         side = int(np.ceil(2.0 * half_size / cell)) + 2  # the whole arena without wrapping, if affordable
         dim = max(8, min(side, int(np.ceil(np.sqrt(4.0 * n)))))  # at most about 4 buckets per point
         self.keys = wp.zeros(2 * n, dtype=int, device=device)  # twice the size: scratch for the sort
@@ -93,7 +109,7 @@ class Grid:
         self.ranges = wp.zeros(2 * dim * dim, dtype=int, device=device)  # starts then ends, cleared together
         self.starts = self.ranges[: dim * dim]
         self.ends = self.ranges[dim * dim :]
-        self.end_bit = max(1, int(dim * dim - 1).bit_length())
+        self.end_bit = max(1, int(dim * dim - (alive is None)).bit_length())
         self.view = GridView()
         self.view.ids = self.ids
         self.view.starts = self.starts
@@ -103,7 +119,12 @@ class Grid:
 
     def build(self, pos: wp.array) -> None:
         v = self.view
-        wp.launch(_bucket_points, dim=self.n, inputs=[pos, v.inv, v.dim, self.keys, self.ids], device=self.device)
+        if self.alive is None:
+            wp.launch(_bucket_points, dim=self.n, inputs=[pos, v.inv, v.dim, self.keys, self.ids], device=self.device)
+        else:
+            wp.launch(_bucket_live_points, dim=self.n, inputs=[pos, self.alive, v.inv, v.dim, self.keys, self.ids],
+                      device=self.device)
         wp.utils.radix_sort_pairs(self.keys, self.ids, self.n, 0, self.end_bit)
         self.ranges.zero_()
-        wp.launch(_bucket_ranges, dim=self.n, inputs=[self.keys, self.n, self.starts, self.ends], device=self.device)
+        wp.launch(_bucket_ranges, dim=self.n, inputs=[self.keys, self.n, -1 if self.alive is None else v.dim * v.dim,
+                                                       self.starts, self.ends], device=self.device)

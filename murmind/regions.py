@@ -10,8 +10,7 @@
 Every skill period, after the skills, the GPU marks which regions each agent is in (a bit mask
 per agent, so at most 32 regions) and raises sticky flags when an agent enters or leaves one.
 A region with `deliver` takes the objects (murmind.objects) whose center is inside it: "count"
-counts each object once, "remove" also removes it, as when a robot drops a seed in the nest
-(a removed object is parked outside the arena, spread over the object grid's buckets).
+counts each object once, "remove" also removes it, as when a robot drops a seed in the nest.
 With `released=True` only objects that no agent holds are taken, so an object counts once its
 carriers let go of it. Objects can be restricted to some types. Each delivery is counted per
 region and written to a log on the device, and is credited to the agents that held the object
@@ -88,8 +87,7 @@ def region_mask(t: RegionTable, p: wp.vec3):
 def _deliver(t: RegionTable, period: wp.array(dtype=int), alive: wp.array(dtype=int), pos: wp.array(dtype=wp.vec3),
              type_id: wp.array(dtype=int), held_count: wp.array(dtype=int), born: wp.array(dtype=float),
              done_at: wp.array(dtype=int), done_born: wp.array(dtype=float), counts: wp.array(dtype=int),
-             log_n: wp.array(dtype=int), log_i: wp.array2d(dtype=int), log_f: wp.array2d(dtype=float), log_cap: int,
-             park: float, park_cell: float, park_dim: int):
+             log_n: wp.array(dtype=int), log_i: wp.array2d(dtype=int), log_f: wp.array2d(dtype=float), log_cap: int):
     o = wp.tid()
     if alive[o] == 0:
         return
@@ -119,9 +117,6 @@ def _deliver(t: RegionTable, period: wp.array(dtype=int), alive: wp.array(dtype=
                     log_f[k, 1] = p[1]
                 if d == 2:
                     alive[o] = 0
-                    # park the removed object outside the arena, one grid bucket per slot, so that the
-                    # object grid does not collect removed objects in a few buckets
-                    pos[o] = wp.vec3(park + float(o % park_dim) * park_cell, park + float(o // park_dim) * park_cell, 0.0)
                 return
 
 
@@ -245,8 +240,7 @@ class Regions:
             self._object_arrays(objects)
             ops.append((_deliver, objects.n, [self.table, self.period, objects.alive, objects.pos, objects.type_id,
                                               objects.held_count, objects.born, self.done_at, self.done_born,
-                                              self.counts, self.log_n, self.log_i, self.log_f, self.log_capacity,
-                                              4.0 * world.cfg.half_size, 1.0 / objects.grid.view.inv, objects.grid.view.dim]))
+                                              self.counts, self.log_n, self.log_i, self.log_f, self.log_capacity]))
             held, oalive, done = objects.held, objects.alive, self.done_at
             has = 1
         else:
