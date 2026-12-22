@@ -1,0 +1,344 @@
+"""Skill libraries that evolve in one continuing world: local reproduction, overlapping generations.
+
+The same model-controlled foragers as skill_evolution.py (foragers.py: every robot is controlled by a
+foundation model and carries its own skill library), in one world that never resets:
+
+    food       seeds lie in dense piles (Hecker and Moses' clustered distribution); a seed taken
+               home grows back at a random spot of its own pile, so every pile keeps its size
+    death      every robot lives --lifespan simulated seconds (the first robots: a random part of it)
+    birth      a robot with --credit own deliveries not yet spent may have one offspring in a free
+               slot beside it (murmind.evolution.Lifecycle with the reproduction rule `ready`); the
+               offspring spends the credit. More parents than free slots: a random subset of them
+    heredity   the offspring inherits its parent's library and the parent's recent evidence, and the
+               operators vary the copy (SkillLibraries.attach): Forget, Summarize, Chain
+
+Selection is local and continuous: a robot reproduces from its own deliveries only, generations
+overlap, and nothing compares robots. Every --window simulated seconds each robot's own decisions and
+outcomes join its lineage's evidence and one line goes to generations.jsonl. With --control the
+libraries are never varied (Forget only): the same world, the same rules, base skills only.
+
+    python examples/skill_evolution/continuous.py --n 60 --seeds 400 --half-size 15 --clusters 4 \
+        --lifespan 120 --hours 0.1 --device cpu --out runs/cont_mock
+    python examples/skill_evolution/continuous.py --urls $(cat urls.txt) --model Qwen/Qwen3-8B --out runs/evo
+    python examples/skill_evolution/continuous.py --urls $(cat urls.txt) --model Qwen/Qwen3-8B --control --out runs/ctl
+
+Outputs in --out: generations.jsonl (one line per window: deliveries, population, births, deaths,
+lineage generations, decisions, library frequencies, skills that spread, appeared or died out),
+skills.jsonl (the skill tree), births.jsonl (child, parent, time, generation), run.json,
+summary.json, decisions_w<k>.jsonl.gz every --keep-logs windows, checkpoint.mckpt every
+--checkpoint-every wall seconds (--resume continues from it) and with --record-at a replay.
+"""
+
+from __future__ import annotations
+
+import argparse
+import gzip
+import json
+import os
+import sys
+import time
+from collections import Counter
+from pathlib import Path
+
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import foragers  # noqa: E402  (registers the controller "evolving")
+
+from murmind.bench.foraging import Foraging, build_scene  # noqa: E402
+from murmind.evolution import Genome, Lifecycle  # noqa: E402
+from murmind.inference import FunctionBackend, RemoteGateway, latency_model  # noqa: E402
+from murmind.records import DecisionLog  # noqa: E402
+from murmind.skilllearn import Chain, Forget, SkillLibraries, Summarize  # noqa: E402
+
+
+class Gateway(RemoteGateway):
+    """RemoteGateway that also counts its failed requests by reason (records only)."""
+
+    def __init__(self, *a, **k):
+        super().__init__(*a, **k)
+        self.reasons: Counter = Counter()
+
+    def _post(self, s, r):
+        try:
+            return super()._post(s, r)
+        except Exception as e:
+            msg = f"{type(e).__name__}: {e}"[:120]
+            with self.lock:
+                self.reasons[msg] += 1
+            raise
+
+
+class Demography:
+    """Ages, deaths, credit from own deliveries and the regrowing piles (host side, checkpointed as `extra`)."""
+
+    def __init__(self, scene, ctrl, a, pile_xy: np.ndarray, sizes: list[int], seed: int):
+        self.s, self.ctrl, self.a = scene, ctrl, a
+        w = scene.world
+        n = w.n
+        self.rng = np.random.default_rng(seed * 7919 + 5)
+        owner = np.repeat(np.arange(len(sizes)), sizes)
+        self.centers = np.array([pile_xy[owner == j].mean(0) for j in range(len(sizes))])
+        self.sigma = np.array([0.3 * np.sqrt(k / np.pi) / 2.0 for k in sizes])
+        self.pile = {int(o): int(j) for o, j in zip(scene.seed_ids, owner)}  # object -> its pile
+        self.credit = np.zeros(n)
+        self.last = np.zeros(n)
+        self.born = np.zeros(n)
+        self.death = self.rng.uniform(0.25, 1.25, n) * a.lifespan  # the first robots: staggered
+        self.seen = 0  # deliveries in the regions log handled
+        self.births = self.deaths = 0
+        self.window = 0
+        self.t_window = 0.0
+        self.delivered_window = 0
+        self.stats_before = {"decisions": 0, "invalid": 0, "wakes": 0, "births": 0, "deaths": 0, "http": 0}
+
+    # checkpoint
+    KEYS = ("credit", "last", "born", "death", "seen", "births", "deaths", "window", "t_window", "delivered_window",
+            "stats_before", "pile")
+
+    def state_dict(self) -> dict:
+        d = {k: getattr(self, k) for k in self.KEYS}
+        d["pile"] = {str(k): v for k, v in self.pile.items()}
+        d["rng"] = self.rng.bit_generator.state
+        d["ctrl"] = {"site": {str(k): list(v) for k, v in self.ctrl.memory["site"].items()}, "saw": self.ctrl.saw,
+                     "held_before": self.ctrl.held_before}
+        return d
+
+    def load_state_dict(self, d: dict) -> None:
+        for k in self.KEYS:
+            setattr(self, k, d[k])
+        self.pile = {int(k): int(v) for k, v in d["pile"].items()}
+        for k in ("credit", "last", "born", "death"):
+            setattr(self, k, np.asarray(getattr(self, k), float))
+        self.rng.bit_generator.state = d["rng"]
+        c = d["ctrl"]
+        self.ctrl.memory["site"].clear()
+        self.ctrl.memory["site"].update({int(k): tuple(v) for k, v in c["site"].items()})
+        self.ctrl.saw = np.asarray(c["saw"], bool)
+        self.ctrl.held_before = np.asarray(c["held_before"], bool)
+
+    # the reproduction rule (Lifecycle.ready): the robot's own unspent credit
+    def ready(self, world) -> np.ndarray:
+        return self.credit >= self.a.credit
+
+    def on_birth(self, children, parents) -> None:
+        w = self.s.world
+        self.credit[parents] -= self.a.credit
+        self.credit[children] = 0.0
+        self.last[children] = self.s.regions.deliveries()[children]
+        self.born[children] = w.time
+        self.death[children] = w.time + self.a.lifespan
+        for c in np.asarray(children).tolist():
+            self.ctrl.memory["site"].pop(c, None)
+        self.births += len(children)
+
+    def step(self) -> None:
+        """Every decision tick: credit new deliveries, regrow delivered seeds in their piles, retire the old."""
+        s, w = self.s, self.s.world
+        d = s.regions.deliveries().astype(float)
+        self.credit += d - self.last
+        self.last = d
+        log = s.regions.log()
+        new = log[self.seen:]
+        self.seen = len(log)
+        if new:
+            self.delivered_window += len(new)
+            piles = [self.pile.pop(int(e["object"]), int(self.rng.integers(len(self.centers)))) for e in new]
+            half, keep = w.cfg.half_size - 0.6, s.nest_radius + 1.0
+            pos = []
+            for j in piles:
+                while True:
+                    q = self.centers[j] + self.sigma[j] * self.rng.standard_normal(2)
+                    if np.all(np.abs(q) < half) and np.hypot(*q) > keep:
+                        break
+                pos.append(q)
+            p = s.params
+            ids = w.objects.add(np.array(pos, np.float32), radius=p["seed_radius"], mass=p["seed_mass"],
+                                friction=p["seed_friction"], damping=1.0, type_id=0)
+            self.pile.update({int(o): j for o, j in zip(ids, piles)})
+        alive = w.alive.numpy().astype(bool)
+        old = np.flatnonzero(alive & (self.death <= w.time))
+        if len(old):
+            w.objects.release(old)
+            w.kill(old)
+            self.credit[old] = 0.0
+            self.deaths += len(old)
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--n", type=int, default=1000, help="robot slots (the population is at most this)")
+    ap.add_argument("--seeds", type=int, default=4000)
+    ap.add_argument("--clusters", type=int, default=40, help="piles of the clustered distribution")
+    ap.add_argument("--half-size", type=float, default=45.0)
+    ap.add_argument("--lifespan", type=float, default=300.0, help="simulated seconds a robot lives")
+    ap.add_argument("--credit", type=float, default=1.0, help="own deliveries one offspring costs")
+    ap.add_argument("--window", type=float, default=60.0, help="simulated seconds between evidence updates and records")
+    ap.add_argument("--hours", type=float, default=10.0, help="simulated hours to run")
+    ap.add_argument("--wall-limit", type=float, default=0.0, help="stop after this many wall seconds (0: no limit)")
+    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--urls", nargs="*", default=[])
+    ap.add_argument("--model", default="Qwen/Qwen3-8B")
+    ap.add_argument("--latency", default="fixed:2")
+    ap.add_argument("--max-concurrency", type=int, default=128, help="requests in flight per server")
+    ap.add_argument("--heartbeat", type=float, default=60.0)
+    ap.add_argument("--max-skills", type=int, default=8)
+    ap.add_argument("--p-summarize", type=float, default=0.5)
+    ap.add_argument("--p-chain", type=float, default=0.5)
+    ap.add_argument("--forget-after", type=int, default=4, help="windows a learned skill may go uncalled")
+    ap.add_argument("--memory", type=int, default=4, help="windows of a lineage's evidence the operators see")
+    ap.add_argument("--control", action="store_true", help="no variation (Forget only): libraries stay empty")
+    ap.add_argument("--device", default="cuda:0")
+    ap.add_argument("--out", default="runs/skill_evolution_continuous")
+    ap.add_argument("--keep-logs", type=int, default=0, help="write the decision log of every k-th window")
+    ap.add_argument("--checkpoint-every", type=float, default=1800.0, help="wall seconds between checkpoints (0: none)")
+    ap.add_argument("--resume", action="store_true")
+    ap.add_argument("--record-at", type=float, default=0.0, help="simulated second to start a replay recording")
+    ap.add_argument("--record-seconds", type=float, default=120.0)
+    a = ap.parse_args()
+
+    out = Path(a.out)
+    out.mkdir(parents=True, exist_ok=True)
+    lat = latency_model(a.latency, seed=a.seed)
+    p = dict(Foraging.defaults)
+    p.update(controller="evolving", n=a.n, seeds=a.seeds, half_size=a.half_size, distribution="clustered",
+             clusters=a.clusters, decide_every=0.25)
+    if a.urls:
+        backend = Gateway(a.urls, a.model, max_concurrency=a.max_concurrency, latency=lat,
+                          extra_body={"chat_template_kwargs": {"enable_thinking": False}})
+    else:
+        from skill_evolution import nest_radius
+
+        backend = FunctionBackend(foragers.mock_model(nest_radius(a.n), a.half_size), max_concurrency=8, model="mock",
+                                  latency=lat)
+    ops = [Forget(after=a.forget_after)] + ([] if a.control else [Summarize(p=a.p_summarize), Chain(p=a.p_chain)])
+    libs = SkillLibraries(a.n, foragers.BASE, max_skills=a.max_skills, memory=a.memory, seed=a.seed, operators=ops)
+    log = DecisionLog(None, observations=False, meta={"scene": {"task": "foraging", "distribution": "clustered"}})
+    foragers.CONFIG.update(backend=backend, libraries=libs, log=log, heartbeat=a.heartbeat, encounter=0, pace=False)
+    scene = build_scene(p, a.seed, a.device)
+    w = scene.world
+    ctrl = foragers.EvolvingForagers(scene, p, a.seed)
+    sizes = [a.seeds // a.clusters + (1 if j < a.seeds % a.clusters else 0) for j in range(a.clusters)]
+    xy = w.objects.pos.numpy()[scene.seed_ids, :2]
+    demo = Demography(scene, ctrl, a, xy, sizes, a.seed)
+    k = 0
+    births_path = out / "births.jsonl"
+    while a.resume and births_path.exists():
+        k += 1
+        births_path = out / f"births_{k}.jsonl"
+    life = Lifecycle(w, Genome([], [], [], []), skill="stop", ready=demo.ready, birth_radius=0.6, rate_hz=2.0,
+                     seed=a.seed, log_path=str(births_path))
+    libs.attach(life, vary=True)
+    life.on_birth.append(demo.on_birth)
+    extra = {"demography": demo}
+    ckpt = out / "checkpoint.mckpt"
+    meta = {"design": "continuous", "control": a.control, "timing": backend.timing,
+            "selection": {"rule": "local reproduction", "ready": f"own unspent deliveries >= {a.credit}",
+                          "lifespan_s": a.lifespan, "parents": "a random subset of the ready robots when slots are fewer"},
+            "operators": [type(o).__name__ for o in ops], "p_summarize": 0.0 if a.control else a.p_summarize,
+            "p_chain": 0.0 if a.control else a.p_chain}
+    if a.resume and ckpt.exists():
+        w.restore(str(ckpt), extra=extra)
+        done = demo.window
+        rows = [r for r in (json.loads(x) for x in open(out / "generations.jsonl")) if r["window"] < done]
+        with open(out / "generations.jsonl", "w") as f:
+            f.writelines(json.dumps(r) + "\n" for r in rows)
+        print(json.dumps({"resumed": str(ckpt), "window": done, "t": w.time}), flush=True)
+    else:
+        (out / "run.json").write_text(json.dumps({"args": vars(a), **meta}, indent=1))
+    mode = "a" if a.resume else "w"
+    libs._log = open(out / "generations.jsonl", mode)
+    libs._tree = open(out / "skills.jsonl", mode)
+
+    tps = w.ticks_per_skill
+    every = max(1, int(round(p["decide_every"] * w.cfg.physics_hz / tps))) * tps
+    end_t = a.hours * 3600.0
+    t_wall0 = t_ckpt = time.perf_counter()
+    t_win_wall = t_wall0
+    rec = None
+    while w.time < end_t - 1e-6:
+        if w.tick % every == 0:
+            ctrl()
+            demo.step()
+        w.step(every - w.tick % every)
+        if a.record_at and rec is None and w.time >= a.record_at and w.time < a.record_at + a.record_seconds:
+            from murmind.recording import Recorder
+
+            sizes_fn = lambda: np.array([len(x) for x in libs.libs], np.int32)  # noqa: E731
+            rec = Recorder(w, out / f"replay_t{int(w.time)}.mrec", fps=10,
+                           extra={"held": (lambda: w.objects.held.numpy().astype(np.int32), np.int32),
+                                  "library": (sizes_fn, np.int32)},
+                           info={"example": "skill_evolution/continuous", "control": a.control})
+        if rec is not None and w.time >= a.record_at + a.record_seconds:
+            rec.close()
+            rec = False
+        if w.time - demo.t_window >= a.window - 1e-6:
+            window_end(a, w, scene, ctrl, libs, life, log, demo, backend, out, time.perf_counter() - t_win_wall)
+            t_win_wall = time.perf_counter()
+            if a.checkpoint_every and time.perf_counter() - t_ckpt >= a.checkpoint_every and not rec:
+                w.save(str(ckpt) + ".tmp", extra=extra)
+                os.replace(str(ckpt) + ".tmp", ckpt)
+                t_ckpt = time.perf_counter()
+            if a.wall_limit and time.perf_counter() - t_wall0 > a.wall_limit:
+                break
+    if rec:
+        rec.close()
+    life.close()
+    libs.close()
+    summary = {"windows": demo.window, "sim_s": w.time, "wall_s": round(time.perf_counter() - t_wall0, 1),
+               "births": demo.births, "deaths": demo.deaths, "pool": len(libs.pool),
+               "final_library": dict(libs.frequencies(w.alive.numpy().astype(bool)).most_common()),
+               "gateway": backend.stats.summary(), "timing": backend.timing,
+               "http_error_reasons": dict(getattr(backend, "reasons", {}))}
+    (out / "summary.json").write_text(json.dumps(summary, indent=1, default=float))
+    backend.close()
+
+
+def window_end(a, w, scene, ctrl, libs, life, log, demo, backend, out, wall) -> None:
+    """Evidence, the record line, the decision log of this window."""
+    alive = w.alive.numpy().astype(bool)
+    rows = list(log.rows)
+    del log.rows[:]
+    if a.keep_logs and demo.window % a.keep_logs == 0:
+        with gzip.open(out / f"decisions_w{demo.window:05d}.jsonl.gz", "wt") as f:
+            for r in rows:
+                f.write(json.dumps(r) + "\n")
+    born = demo.born
+    keep = []
+    for r in rows:
+        ag = r.get("agent")
+        t = r.get("t0", r.get("t"))
+        if ag is None or t is None or t >= born[int(ag)] - 1e-6:
+            keep.append(r)
+    libs.generation = demo.window
+    libs.observe(keep, alive=alive)
+    st = ctrl.cog.stats
+    gs = backend.stats
+    now = {"decisions": st["decisions"], "invalid": st["invalid"], "wakes": st["wakes"], "births": demo.births,
+           "deaths": demo.deaths, "http": gs.http_errors}
+    dlt = {k: now[k] - demo.stats_before.get(k, 0) for k in now}
+    demo.stats_before = now
+    gen = life.generation[alive] if alive.any() else np.zeros(1)
+    n_alive = int(alive.sum())
+    span = w.time - demo.t_window
+    lat = sorted(gs.latencies[-max(dlt["decisions"], 1):])
+    row = libs.record(alive=alive, window=demo.window, t=round(w.time, 2), population=n_alive,
+                      delivered=demo.delivered_window, per_robot_per_min=round(60.0 * demo.delivered_window / span / max(n_alive, 1), 5),
+                      births=dlt["births"], deaths=dlt["deaths"],
+                      lineage={"mean": round(float(gen.mean()), 3), "max": int(gen.max()), "min": int(gen.min())},
+                      decisions=dlt["decisions"], invalid=dlt["invalid"], wakes=dlt["wakes"], http_errors=dlt["http"],
+                      credit_mean=round(float(demo.credit[alive].mean()), 3) if n_alive else 0.0,
+                      latency_p50=round(lat[len(lat) // 2], 3) if lat else None,
+                      latency_p95=round(lat[int(0.95 * (len(lat) - 1))], 3) if lat else None,
+                      wall_s=round(wall, 2))
+    print(json.dumps({"window": demo.window, "t": round(w.time), "alive": n_alive, "delivered": demo.delivered_window,
+                      "gen": row["lineage"]["mean"], "decisions": dlt["decisions"], "invalid": dlt["invalid"],
+                      "http": dlt["http"], "lib": row["library"]["mean_size"], "distinct": row["library"]["distinct"],
+                      "top": list(row["library"]["frequency"].items())[:3], "wall_s": round(wall, 1)}), flush=True)
+    demo.window += 1
+    demo.t_window = w.time
+    demo.delivered_window = 0
+
+
+if __name__ == "__main__":
+    main()
