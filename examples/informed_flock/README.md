@@ -36,6 +36,8 @@ To find out how many model agents your servers can carry before running the full
 
 Useful flags: `--heartbeat` and `--heartbeat-max` (adaptive wake-up interval), `--mode sync` (the simulation waits for every decision), `--model-name`, `--max-concurrency`, `--record run.mrec` (record for replay).
 
+`--log decisions.jsonl` records every decision with what the agent saw, what the model answered and how the skill call ended. `python -m murmind.dataset sft decisions.jsonl --out sft.jsonl` turns it into fine-tuning data; see [../models](../models/README.md) for plugging in other models and switching them during a run.
+
 ## What you get
 
 10,000 agents, 1,000 of them controlled by Qwen3-8B, 300 of those told the goal. Model and simulation share one A100 40GB.

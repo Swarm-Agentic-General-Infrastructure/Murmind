@@ -10,6 +10,11 @@ MockBackend stands in for a model server (for example vLLM serving an 8B model).
 run a model: a Python function writes the answer, and a cost model of a GPU server decides how
 long the answer takes. This is enough to test scheduling, batching and back-pressure at scale
 before any GPU is spent on inference.
+
+Every backend has the same interface (see murmind.models.ModelBackend): `submit(request) -> Ticket`,
+`poll(now) -> answered tickets`, `drain(now)`, `busy` and `close()`. Built in: Gateway (the mock
+server above), RemoteGateway (OpenAI-compatible HTTP servers) and FunctionBackend (any blocking
+Python call, e.g. a local Transformers model or another vendor's SDK).
 """
 
 from __future__ import annotations
@@ -36,6 +41,10 @@ class Request:
     submit_time: float  # simulated seconds
     prompt_tokens: int = 0
     model: str | None = None  # which model answers; None means the gateway's default
+    messages: list[dict] | None = None  # chat input; when given, `prompt` is only used to count tokens
+    images: list | None = None  # for VLM / VLA requests: URLs, data URLs or encoded image bytes
+    schema: dict | None = None  # JSON schema for constrained decoding of this request
+    tools: list[dict] | None = None  # tool definitions (OpenAI format) for tool-call answers
 
     def __post_init__(self):
         self.prompt_tokens = self.prompt_tokens or count_tokens(self.prompt)
@@ -51,6 +60,7 @@ class Ticket:
         self.output_tokens = 0
         self.latency = 0.0  # server-side seconds from submission to answer
         self.finish_time = np.inf  # simulated time at which the answer is available
+        self.source: dict | None = None  # which controller, model and backend asked (for decision records)
 
 
 @dataclass
@@ -121,8 +131,11 @@ class Gateway:
     second): 1.0 means the simulation runs at real-time speed relative to the model server.
     """
 
-    def __init__(self, backend: MockBackend, time_scale: float = 1.0):
+    name = "mock"
+
+    def __init__(self, backend: MockBackend, time_scale: float = 1.0, model: str = "mock"):
         self.backend = backend
+        self.model = model  # label in decision records
         self.time_scale = time_scale
         self.queue: list[Ticket] = []
         self.in_flight: list[Ticket] = []
@@ -193,6 +206,13 @@ class Gateway:
     def busy(self) -> int:
         return len(self.queue) + len(self.in_flight)
 
+    def cancel(self, ticket: Ticket) -> None:
+        """Forget a request that no batch has picked up yet (answers already in flight still arrive)."""
+        self.queue = [t for t in self.queue if t is not ticket]
+
+    def close(self) -> None:
+        pass
+
 
 class PendingDecision:
     """What a model controller hands back: the decision once the gateway has the answer."""
@@ -228,25 +248,65 @@ def parse_json_decision(text: str) -> Decision:
 
 
 class ModelController:
-    """A controller backed by a model behind the gateway.
+    """A controller backed by a model behind a backend (see murmind.models for the three parts).
 
-    `render(agent_id, event, obs) -> prompt` turns the local observation into the prompt; the
-    answer is parsed as JSON. The same controller works with the mock backend and a real server.
+    `render(agent_id, event, obs)` is the observation formatter: it returns the prompt text, a list
+    of chat messages, or an object with `text` / `messages` / `images` (murmind.models.ModelInput).
+    `parse(text) -> Decision` is the decision parser; if it has a `schema` or `tools` attribute,
+    requests carry it for constrained decoding or tool calls. The same controller works with every
+    backend. `model` picks one of the models a backend serves; `version` and `name` only label the
+    decision records.
     """
 
     kind = "llm"
 
-    def __init__(self, gateway: Gateway, render: Callable[[int, Event, Observation], str], max_tokens: int = 128,
-                 parse: Callable[[str], Decision] = parse_json_decision, model: str | None = None):
+    def __init__(self, gateway, render: Callable[[int, Event, Observation], object], max_tokens: int = 128,
+                 parse: Callable[[str], Decision] = parse_json_decision, model: str | None = None,
+                 version: str | None = None, name: str | None = None, kind: str | None = None):
         self.gateway = gateway
         self.render = render
         self.max_tokens = max_tokens
         self.parse = parse
         self.model = model  # with a RemoteGateway that serves several models, the one this controller uses
+        self.version = version
+        self.name = name
+        if kind is not None:
+            self.kind = kind
+        self._variants: dict = {}
+
+    @property
+    def info(self) -> dict:
+        """Labels for decision records: controller, kind, model, version, backend."""
+        return {"controller": self.name or self.kind, "kind": self.kind,
+                "model": self.model or getattr(self.gateway, "model", None), "version": self.version,
+                "backend": getattr(self.gateway, "name", type(self.gateway).__name__)}
+
+    def with_model(self, model: str, version: str | None = None) -> "ModelController":
+        """The same controller asking another model (one copy per model, reused)."""
+        import copy
+
+        key = (model, version)
+        if key not in self._variants:
+            c = copy.copy(self)
+            c.model, c.version, c._variants = model, version, {}
+            self._variants[key] = c
+        return self._variants[key]
 
     def on_event(self, agent_id: int, event: Event, obs: Observation) -> PendingDecision:
-        prompt = self.render(agent_id, event, obs)
-        ticket = self.gateway.submit(Request(agent_id, prompt, self.max_tokens, submit_time=event.time, model=self.model))
+        inp = self.render(agent_id, event, obs)
+        if isinstance(inp, str):
+            request = Request(agent_id, inp, self.max_tokens, submit_time=event.time, model=self.model)
+        else:
+            messages = inp if isinstance(inp, list) else getattr(inp, "messages", None)
+            text = getattr(inp, "text", None)
+            if text is None:
+                text = "\n".join(str(m.get("content", "")) for m in messages or [])
+            request = Request(agent_id, text, self.max_tokens, submit_time=event.time, model=self.model,
+                              messages=messages, images=getattr(inp, "images", None))
+        request.schema = getattr(self.parse, "schema", None)
+        request.tools = getattr(self.parse, "tools", None)
+        ticket = self.gateway.submit(request)
+        ticket.source = self.info
         return PendingDecision(ticket, self.parse)
 
 
@@ -271,115 +331,68 @@ class ServerStats:
                 "latency_p50": round(float(np.percentile(lat, 50)), 3), "latency_p95": round(float(np.percentile(lat, 95)), 3)}
 
 
-class RemoteGateway:
-    """Gateway to real model servers with an OpenAI-compatible chat API (for example vLLM).
+@dataclass
+class Completion:
+    """One answer from a blocking backend call. Token counts are estimated when not given."""
 
-    `servers` is one base URL, a list of URLs serving the same model (replicas), or a dict from
-    model name to its URLs, so that different agents can run different models. Each request goes
-    to the replica of its model with the fewest requests in flight; if that server fails, the
-    request is tried on the other replicas, and the failed server gets no new requests for
-    `cooldown` seconds. Requests are sent concurrently and the servers do the
-    batching (vLLM batches continuously).
+    text: str
+    prompt_tokens: int | None = None
+    output_tokens: int | None = None
 
-    An answer that took L seconds of wall time lands at submit_time + L * time_scale in
-    simulated time. Run the simulation paced to wall time (see `pace`) so that this mapping
-    holds; if the simulation runs ahead, answers land late and `stats.late` counts it.
+
+class ThreadedBackend:
+    """Base for backends that answer one request per blocking call: HTTP APIs, SDKs, local models.
+
+    Subclasses implement `complete(request) -> Completion | str`. Calls run in a thread pool; an
+    answer that took L seconds of wall time lands at submit_time + L * time_scale in simulated
+    time. Run the simulation paced to wall time so that this mapping holds; if the simulation
+    runs ahead, answers land late and `stats.late` counts it. A call that raises counts as an
+    error and its answer is empty (the agent gets an invalid decision and is asked again).
     """
 
-    def __init__(self, servers: str | list[str] | dict[str, list[str]], model: str | None = None, system: str = "",
-                 max_concurrency: int = 256, time_scale: float = 1.0, temperature: float = 0.0,
-                 json_schema: dict | None = None, extra_body: dict | None = None, request_timeout: float = 120.0,
-                 cooldown: float = 5.0):
+    name = "threaded"
+
+    def __init__(self, max_concurrency: int = 8, time_scale: float = 1.0, model: str | None = None):
         import threading
         from concurrent.futures import ThreadPoolExecutor
 
-        if isinstance(servers, str):
-            servers = [servers]
-        if not isinstance(servers, dict):
-            if model is None:
-                raise ValueError("give the model name served at these URLs")
-            servers = {model: list(servers)}
-        self.model = model or next(iter(servers))  # default for requests that name no model
-        self.servers = {m: [ServerStats(u.rstrip("/"), m) for u in urls] for m, urls in servers.items()}
-        if self.model not in self.servers:
-            raise ValueError(f"no server for the default model {self.model}")
-        self.system = system
+        self.model = model
         self.time_scale = time_scale
-        self.temperature = temperature
-        self.json_schema = json_schema
-        self.extra_body = extra_body or {}
-        self.request_timeout = request_timeout
-        self.cooldown = cooldown
-        n = sum(len(v) for v in self.servers.values())
-        self.pool = ThreadPoolExecutor(max_workers=max_concurrency * n)  # max_concurrency requests in flight per server
+        self.pool = ThreadPoolExecutor(max_workers=max_concurrency)
         self.lock = threading.Lock()
-        self.arrived: list[Ticket] = []  # answered by a server, not yet landed in the simulation
+        self.arrived: list[Ticket] = []  # answered, not yet landed in the simulation
         self.waiting: list[Ticket] = []
         self.futures = []
         self.stats = GatewayStats()
 
-    def _pick(self, model: str, tried: set) -> ServerStats | None:
-        import time
-
-        with self.lock:
-            free = [s for s in self.servers[model] if s.url not in tried]
-            if not free:
-                return None
-            now = time.monotonic()
-            up = [s for s in free if s.down_until <= now]
-            s = min(up or free, key=lambda s: s.inflight)
-            s.inflight += 1
-            s.requests += 1
-            return s
-
-    def _post(self, s: ServerStats, t: Ticket) -> dict:
-        import urllib.request
-
-        body = {"model": s.model, "max_tokens": t.request.max_tokens, "temperature": self.temperature,
-                "messages": ([{"role": "system", "content": self.system}] if self.system else [])
-                + [{"role": "user", "content": t.request.prompt}], **self.extra_body}
-        if self.json_schema is not None:
-            body["response_format"] = {"type": "json_schema", "json_schema": {"name": "decision", "schema": self.json_schema}}
-        req = urllib.request.Request(s.url + "/chat/completions", data=json.dumps(body).encode(),
-                                     headers={"Content-Type": "application/json"})
-        with urllib.request.urlopen(req, timeout=self.request_timeout) as r:
-            return json.loads(r.read())
+    def complete(self, request: Request) -> Completion | str:
+        raise NotImplementedError
 
     def _call(self, t: Ticket) -> None:
         import time
 
-        model = t.request.model or self.model
-        tried: set = set()
         t.text = ""
-        while (s := self._pick(model, tried)) is not None:
-            tried.add(s.url)
-            t0 = time.perf_counter()
-            try:
-                d = self._post(s, t)
-            except Exception:  # try another replica; with none left the answer becomes an invalid decision
-                with self.lock:
-                    s.inflight -= 1
-                    s.errors += 1
-                    s.down_until = time.monotonic() + self.cooldown
-                    self.stats.http_errors += 1
-                continue
+        try:
+            c = self.complete(t.request)
+            c = Completion(c) if isinstance(c, str) else c
+            t.text = c.text or ""
+            t.output_tokens = int(c.output_tokens if c.output_tokens is not None else count_tokens(t.text))
+            if c.prompt_tokens is not None:
+                t.request.prompt_tokens = int(c.prompt_tokens)
+        except Exception:
             with self.lock:
-                s.inflight -= 1
-                s.latencies.append(time.perf_counter() - t0)
-            t.text = d["choices"][0]["message"]["content"] or ""
-            u = d.get("usage", {})
-            t.output_tokens = int(u.get("completion_tokens", count_tokens(t.text)))
-            t.request.prompt_tokens = int(u.get("prompt_tokens", t.request.prompt_tokens))
-            break
-        t.latency = time.perf_counter() - t.wall_submit  # includes waiting for a free connection
+                self.stats.http_errors += 1
+        t.latency = time.perf_counter() - t.wall_submit  # includes waiting for a free worker
         with self.lock:
             self.arrived.append(t)
+
+    def check(self, request: Request) -> None:
+        """Reject a request before it is queued (e.g. a model this backend does not serve)."""
 
     def submit(self, request: Request) -> Ticket:
         import time
 
-        if request.model is not None and request.model not in self.servers:
-            raise ValueError(f"no server for model {request.model}")
+        self.check(request)
         t = Ticket(request)
         t.wall_submit = time.perf_counter()
         self.waiting.append(t)
@@ -431,25 +444,203 @@ class RemoteGateway:
     def busy(self) -> int:
         return len(self.waiting)
 
-    def server_summary(self) -> list[dict]:
-        return [s.summary() for v in self.servers.values() for s in v]
+    def cancel(self, ticket: Ticket) -> None:
+        """Forget a request: its answer is discarded when it arrives."""
+        if ticket in self.waiting:
+            self.waiting.remove(ticket)
 
     def close(self) -> None:
         self.pool.shutdown(wait=False, cancel_futures=True)
 
 
-DECISION_SCHEMA = {
-    "type": "object",
-    "properties": {
-        "skill_calls": {"type": "array", "maxItems": 3, "items": {
-            "type": "object",
-            "properties": {"skill": {"type": "string", "enum": ["stop", "navigate_to", "follow", "flock"]},
-                           "args": {"type": "object"}, "timeout": {"type": "number"}},
-            "required": ["skill"]}},
-        "messages": {"type": "array", "maxItems": 2, "items": {
-            "type": "object", "properties": {"text": {"type": "string", "maxLength": 120}, "to": {"type": "string"}},
-            "required": ["text"]}},
-        "memory": {"type": "object"},
-    },
-    "required": ["skill_calls"],
-}
+class FunctionBackend(ThreadedBackend):
+    """Any blocking Python call as a backend: `fn(request) -> str | Completion`.
+
+        backend = FunctionBackend(lambda r: my_model.generate(r.prompt), max_concurrency=4, model="my-model")
+    """
+
+    name = "function"
+
+    def __init__(self, fn: Callable[[Request], "Completion | str"], max_concurrency: int = 8, time_scale: float = 1.0,
+                 model: str | None = None):
+        super().__init__(max_concurrency, time_scale, model)
+        self.fn = fn
+
+    def complete(self, request: Request) -> Completion | str:
+        return self.fn(request)
+
+
+def image_url(img) -> str:
+    """An image for a chat request: a URL or data URL as is, encoded bytes or an array as a base64 data URL."""
+    import base64
+
+    if isinstance(img, str):
+        return img
+    if not isinstance(img, (bytes, bytearray)):  # an (H, W[, C]) uint8 array
+        import io
+
+        from PIL import Image
+
+        buf = io.BytesIO()
+        Image.fromarray(np.asarray(img)).save(buf, format="PNG")
+        img = buf.getvalue()
+    mime = "image/jpeg" if bytes(img[:3]) == b"\xff\xd8\xff" else "image/png"
+    return f"data:{mime};base64," + base64.b64encode(bytes(img)).decode()
+
+
+class RemoteGateway(ThreadedBackend):
+    """Gateway to real model servers with an OpenAI-compatible chat API (for example vLLM).
+
+    `servers` is one base URL, a list of URLs serving the same model (replicas), or a dict from
+    model name to its URLs, so that different agents can run different models. Each request goes
+    to the replica of its model with the fewest requests in flight; if that server fails, the
+    request is tried on the other replicas, and the failed server gets no new requests for
+    `cooldown` seconds. Requests are sent concurrently and the servers do the
+    batching (vLLM batches continuously).
+
+    An answer that took L seconds of wall time lands at submit_time + L * time_scale in
+    simulated time. Run the simulation paced to wall time (see `pace`) so that this mapping
+    holds; if the simulation runs ahead, answers land late and `stats.late` counts it.
+
+    Requests may carry chat messages, images (sent as image_url parts of the last user message),
+    a JSON schema (response_format) and tools. A tool-call answer is returned as the JSON text
+    {"content": ..., "tool_calls": [{"name": ..., "arguments": ...}]}.
+    """
+
+    name = "openai"
+
+    def __init__(self, servers: str | list[str] | dict[str, list[str]], model: str | None = None, system: str = "",
+                 max_concurrency: int = 256, time_scale: float = 1.0, temperature: float = 0.0,
+                 json_schema: dict | None = None, extra_body: dict | None = None, request_timeout: float = 120.0,
+                 cooldown: float = 5.0):
+        if isinstance(servers, str):
+            servers = [servers]
+        if not isinstance(servers, dict):
+            if model is None:
+                raise ValueError("give the model name served at these URLs")
+            servers = {model: list(servers)}
+        n = sum(len(v) for v in servers.values())
+        super().__init__(max_concurrency * n, time_scale)  # max_concurrency requests in flight per server
+        self.model = model or next(iter(servers))  # default for requests that name no model
+        self.servers = {m: [ServerStats(u.rstrip("/"), m) for u in urls] for m, urls in servers.items()}
+        if self.model not in self.servers:
+            raise ValueError(f"no server for the default model {self.model}")
+        self.system = system
+        self.temperature = temperature
+        self.json_schema = json_schema
+        self.extra_body = extra_body or {}
+        self.request_timeout = request_timeout
+        self.cooldown = cooldown
+
+    def _pick(self, model: str, tried: set) -> ServerStats | None:
+        import time
+
+        with self.lock:
+            free = [s for s in self.servers[model] if s.url not in tried]
+            if not free:
+                return None
+            now = time.monotonic()
+            up = [s for s in free if s.down_until <= now]
+            s = min(up or free, key=lambda s: s.inflight)
+            s.inflight += 1
+            s.requests += 1
+            return s
+
+    def messages(self, r: Request) -> list[dict]:
+        msgs = list(r.messages) if r.messages is not None else [{"role": "user", "content": r.prompt}]
+        if self.system and not any(m.get("role") == "system" for m in msgs):
+            msgs.insert(0, {"role": "system", "content": self.system})
+        if r.images:
+            k = max(i for i, m in enumerate(msgs) if m.get("role") == "user")
+            text = msgs[k]["content"]
+            parts = [{"type": "text", "text": text}] if isinstance(text, str) else list(text)
+            msgs[k] = {**msgs[k], "content": parts + [{"type": "image_url", "image_url": {"url": image_url(im)}}
+                                                      for im in r.images]}
+        return msgs
+
+    def _post(self, s: ServerStats, r: Request) -> dict:
+        import urllib.request
+
+        body = {"model": s.model, "max_tokens": r.max_tokens, "temperature": self.temperature,
+                "messages": self.messages(r), **self.extra_body}
+        schema = r.schema if r.schema is not None else self.json_schema
+        if schema is not None:
+            body["response_format"] = {"type": "json_schema", "json_schema": {"name": "decision", "schema": schema}}
+        if r.tools:
+            body["tools"] = r.tools
+        req = urllib.request.Request(s.url + "/chat/completions", data=json.dumps(body).encode(),
+                                     headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=self.request_timeout) as resp:
+            return json.loads(resp.read())
+
+    def complete(self, request: Request) -> Completion:
+        import time
+
+        model = request.model or self.model
+        tried: set = set()
+        while (s := self._pick(model, tried)) is not None:
+            tried.add(s.url)
+            t0 = time.perf_counter()
+            try:
+                d = self._post(s, request)
+            except Exception:  # try another replica; with none left the answer becomes an invalid decision
+                with self.lock:
+                    s.inflight -= 1
+                    s.errors += 1
+                    s.down_until = time.monotonic() + self.cooldown
+                    self.stats.http_errors += 1
+                continue
+            with self.lock:
+                s.inflight -= 1
+                s.latencies.append(time.perf_counter() - t0)
+            msg = d["choices"][0]["message"]
+            text = msg.get("content") or ""
+            if msg.get("tool_calls"):
+                calls = [{"name": c["function"]["name"], "arguments": c["function"].get("arguments")}
+                         for c in msg["tool_calls"]]
+                text = json.dumps({"content": text, "tool_calls": calls})
+            u = d.get("usage", {})
+            return Completion(text, u.get("prompt_tokens"), u.get("completion_tokens"))
+        return Completion("", None, 0)
+
+    def check(self, request: Request) -> None:
+        if request.model is not None and request.model not in self.servers:
+            raise ValueError(f"no server for model {request.model}")
+
+    def server_summary(self) -> list[dict]:
+        return [s.summary() for v in self.servers.values() for s in v]
+
+
+def decision_schema(names: list[str] | None = None, strict_args: bool = False, max_calls: int = 3, max_messages: int = 2,
+                    max_text: int = 120, **bounds) -> dict:
+    """JSON schema of a decision for constrained decoding, over the skills offered to models (murmind.skillkit).
+
+    With strict_args, each skill call is checked against that skill's arguments (skillkit.call_schema;
+    `bounds` are its half_size / max_speed); otherwise only the skill name is constrained (smaller
+    grammar, compiles faster). Newly registered skills, presets and composites appear automatically.
+    """
+    from murmind import skillkit
+
+    if strict_args:
+        call = skillkit.call_schema(names, **bounds)
+    else:
+        call = {"type": "object", "properties": {"skill": {"type": "string", "enum": [s.tool for s in skillkit.tools(names)]},
+                                                 "args": {"type": "object"}, "timeout": {"type": "number"}},
+                "required": ["skill"]}
+    return {
+        "type": "object",
+        "properties": {
+            "skill_calls": {"type": "array", "maxItems": max_calls, "items": call},
+            "messages": {"type": "array", "maxItems": max_messages, "items": {
+                "type": "object", "properties": {"text": {"type": "string", "maxLength": max_text}, "to": {"type": "string"}},
+                "required": ["text"]}},
+            "memory": {"type": "object"},
+        },
+        "required": ["skill_calls"],
+    }
+
+
+def __getattr__(name):
+    if name == "DECISION_SCHEMA":  # built on access, so that it lists the skills registered by then
+        return decision_schema()
+    raise AttributeError(f"module 'murmind.inference' has no attribute {name!r}")

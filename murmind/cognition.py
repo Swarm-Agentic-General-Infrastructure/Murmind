@@ -15,6 +15,10 @@ simulated time. Synchronous mode: the world pauses at each check until every ans
 
 Locality: observations hold only the agent's own state, its current neighbors (by local handle,
 never by global id), its inbox and its memory.
+
+Controllers are assigned per agent and can be switched while the world runs (`assign`); agents
+with different controllers and backends (rules, a mock model, remote models) run side by side.
+Decisions and their outcomes are recorded by a DecisionLog (murmind.records).
 """
 
 from __future__ import annotations
@@ -28,6 +32,7 @@ from murmind import skillkit
 from murmind.agents import Decision, Event, EventKind, Message, Neighbor, Observation, SkillCall
 from murmind.comm import LocalChannel
 from murmind.inference import Gateway, PendingDecision
+from murmind.records import DecisionLog, describe
 from murmind.skillkit import SkillError, Status
 
 NO_EVENT = 99
@@ -47,7 +52,7 @@ class CognitionConfig:
     neighbor_change: int = 3  # wake when the neighbor count changed this much since the last wake
     max_retries: int = 2  # invalid answers sent back to the model before giving up
     max_neighbors_in_obs: int = 8
-    log_path: str | None = None  # JSON lines: event, prompt, answer, decision (replay and fine-tuning data)
+    log_path: str | None = None  # JSON lines: decisions and their outcomes (murmind.records; replay and fine-tuning data)
 
 
 @dataclass
@@ -70,7 +75,7 @@ class Cognition:
 
     def __init__(self, world, controllers: list[tuple[np.ndarray, object]], cfg: CognitionConfig | None = None,
                  gateway: Gateway | None = None, channel: LocalChannel | None = None,
-                 max_speed: np.ndarray | float = 1.0, skill_defaults: dict | None = None):
+                 max_speed: np.ndarray | float = 1.0, skill_defaults: dict | None = None, log: DecisionLog | None = None):
         self.world = world
         self.cfg = cfg = cfg or CognitionConfig()
         self.gateway = gateway
@@ -103,8 +108,11 @@ class Cognition:
         self.refs: dict[int, dict] = {}
         self.every = max(1, int(round(world.cfg.physics_hz / cfg.check_hz)))
         self.stats = {"wakes": 0, "decisions": 0, "invalid": 0, "gave_up": 0, "by_event": {}}
-        self._log = open(cfg.log_path, "a") if cfg.log_path else None
         self._updates: dict[int, tuple[int, list]] = {}
+        self.log = log or (DecisionLog(cfg.log_path) if cfg.log_path else None)
+        if self.log is not None:
+            self.log.bind(self)
+        self._backends = self._find_backends()
         world.attach(self)
 
     # ---- observer hook --------------------------------------------------------------------
@@ -115,8 +123,9 @@ class Cognition:
     def check(self) -> None:
         w = self.world
         now = w.time
-        if self.gateway is not None and self.cfg.mode == "async":
-            self.gateway.poll(now)
+        if self.cfg.mode == "async":
+            for g in self._backends:
+                g.poll(now)
         self._snapshot()
         self._collect_answers()
         if self.channel is not None:
@@ -125,10 +134,82 @@ class Cognition:
             self._raise(got, EventKind.MESSAGE)
         self._detect()
         self._wake(now)
-        if self.cfg.mode == "sync" and self.gateway is not None and self.pending:
-            self.gateway.drain(now)
+        if self.cfg.mode == "sync" and self._backends and self.pending:
+            for g in self._backends:
+                g.drain(now)
             self._collect_answers()
         self._flush()
+        if self.log is not None:
+            self.log.on_check()
+
+    # ---- controllers ---------------------------------------------------------------------
+    def _find_backends(self) -> list:
+        """Every backend any controller has used (kept after a switch, so that answers still land)."""
+        out = [self.gateway] if self.gateway is not None else []
+        out += [g for g in getattr(self, "_backends", []) if all(g is not x for x in out)]
+        for c in self.controllers:
+            g = getattr(c, "gateway", None)
+            if g is not None and all(g is not x for x in out):
+                out.append(g)
+        return out
+
+    def assign(self, ids, controller=None, model: str | None = None, pending: str = "drop", wake: bool = False) -> dict:
+        """Give agents another controller, also while the world runs; returns the switch event.
+
+        controller: the new controller, or None with `model` to keep each agent's controller and
+        ask another model of its backend (ModelController.with_model); None without `model`
+        releases the agents (they keep running their current skill). pending: "drop" forgets
+        answers still in flight for switched agents (they are woken again), "land" lets them
+        arrive and apply. wake: wake every switched agent at once. The switch is written to the
+        decision log and to world.events (so a Recorder keeps it).
+        """
+        if pending not in ("drop", "land"):
+            raise ValueError("pending must be 'drop' or 'land'")
+        ids = np.atleast_1d(np.asarray(ids, int))
+        if controller is None and model is not None:
+            groups: dict[int, list] = {}
+            for a in ids:
+                if self.ctrl[a] < 0:
+                    raise ValueError(f"agent {a} has no controller to switch the model of")
+                groups.setdefault(int(self.ctrl[a]), []).append(int(a))
+            evs = [self.assign(g, self.controllers[k].with_model(model), pending=pending, wake=wake)
+                   for k, g in groups.items()]
+            return evs[0] if len(evs) == 1 else {"type": "controller", "switches": evs}
+        if controller is None:
+            k = -1
+        else:
+            k = next((i for i, c in enumerate(self.controllers) if c is controller), -1)
+            if k < 0:
+                self.controllers.append(controller)
+                k = len(self.controllers) - 1
+        old = self.ctrl[ids].copy()
+        ids = ids[old != k]
+        old = old[old != k]
+        dropped = []
+        for a, o in zip(ids.tolist(), old.tolist()):
+            if a in self.pending and (pending == "drop" or k < 0):
+                p = self.pending.pop(a)[0]
+                g = getattr(self.controllers[o], "gateway", None) if o >= 0 else None
+                if hasattr(g, "cancel") and hasattr(p, "ticket"):
+                    g.cancel(p.ticket)
+                dropped.append(a)
+        self.ctrl[ids] = k
+        self.ids = np.nonzero(self.ctrl >= 0)[0]
+        self._backends = self._find_backends()
+        if k < 0:
+            self.ev_kind[ids] = NO_EVENT
+            for a in ids.tolist():
+                self.plans.pop(a, None)
+                self.ev_info.pop(a, None)
+        else:
+            self._raise(ids[old < 0], EventKind.START)
+            self._raise(ids if wake else np.array(dropped, int), EventKind.START, {"reason": "switch"})
+        ev = {"time": self.world.time, "type": "controller", "agents": ids.tolist(), **describe(controller),
+              "pending": pending, "dropped": dropped}
+        self.world.events.append(ev)
+        if self.log is not None:
+            self.log.switched({"t": round(self.world.time, 3), **{k_: v for k_, v in ev.items() if k_ not in ("time", "type")}})
+        return ev
 
     # ---- state ---------------------------------------------------------------------------
     def _snapshot(self) -> None:
@@ -212,6 +293,8 @@ class Cognition:
             self.stats["wakes"] += 1
             self.stats["by_event"][kind.name] = self.stats["by_event"].get(kind.name, 0) + 1
             out = self.controllers[self.ctrl[a]].on_event(a, ev, obs)
+            if self.log is not None:
+                self.log.woken(a, obs, out)
             if isinstance(out, Decision):
                 self._resolve(a, out, ev, refs, None, None)
             else:
@@ -347,16 +430,11 @@ class Cognition:
 
     # ---- recording ------------------------------------------------------------------------
     def _write_log(self, a, ev, prompt, answer, dec, err) -> None:
-        if self._log is None:
-            return
-        row = {"t": round(self.world.time, 3), "agent": a, "event": ev.to_dict(), "prompt": prompt, "answer": answer, "error": err}
-        if dec is not None:
-            row["decision"] = {"skill_calls": [c.__dict__ for c in dec.skill_calls], "messages": [m.__dict__ for m in dec.messages],
-                               "memory": dec.memory_update}
-        self._log.write(json.dumps(row, default=float) + "\n")
+        if self.log is not None:
+            self.log.decision(a, ev, prompt, answer, dec, err)
 
     def close(self) -> None:
-        if self._log:
-            self._log.close()
-            self._log = None
+        if self.log is not None:
+            self.log.close()
+            self.log = None
         self.world.detach(self)
