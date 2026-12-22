@@ -109,7 +109,9 @@ def dirs(a, d: str = "") -> dict:
     root, k = Path(a.out), a.cycle
     sfx = "" if k == 1 else str(k)
     prev = None if k == 1 else root / ("summaries" if k == 2 else f"summaries{k - 1}") / d / "library.jsonl"
-    return {"evidence": root / f"round{k - 1}", "summ": root / f"summaries{sfx}" / d, "ab": root / f"ab{sfx}",
+    pb = a.kind == "playbooks"
+    return {"evidence": root / f"round{k - 1}", "summ": root / f"summaries{sfx}" / d, "ab": root / f"ab{sfx}{'_playbooks' if pb else ''}",
+            "candidates": f"candidates{'_playbooks' if pb else ''}.jsonl", "kind_library": f"library_{a.kind}.jsonl",
             "prev_library": prev, "round": root / f"round{k}", "base_arm": f"round{k - 1}", "arm": f"round{k}"}
 
 
@@ -124,7 +126,7 @@ def round0(a) -> None:
 
 def summarize(a) -> None:
     from murmind.inference import RemoteGateway
-    from murmind.skilllearn import LLMSummarizer, PresetMiner, SequenceMiner, SkillLibrary, from_log
+    from murmind.skilllearn import LLMSummarizer, PlaybookRules, PresetMiner, SequenceMiner, SkillLibrary, from_log
 
     gw = RemoteGateway(a.urls.split(","), a.model, max_concurrency=4, request_timeout=600.0,
                        extra_body={"chat_template_kwargs": {"enable_thinking": False}})
@@ -136,30 +138,36 @@ def summarize(a) -> None:
             e = from_log(str(P["evidence"] / f"{d}_{P['base_arm']}_s{s}.decisions.jsonl"))
             ev = e if ev is None else ev.merge(e)
         ev.scene = {"distribution": d}
-        summ = LLMSummarizer(gw, template=summary_prompt, max_skills=4, max_tokens=1500, model=a.model)
-        props = SequenceMiner(lengths=(2, 3), min_support=20, top=2)(ev)
+        if a.kind == "playbooks":
+            summ = LLMSummarizer(gw, template=playbook_prompt, mode="playbooks", max_skills=3, max_tokens=3000, model=a.model)
+            props = []
+        else:
+            summ = LLMSummarizer(gw, template=summary_prompt, max_skills=4, max_tokens=1500, model=a.model)
+            props = SequenceMiner(lengths=(2, 3), min_support=20, top=2)(ev)
         try:
             props += summ(ev)
         except ValueError as e:
             print(json.dumps({"distribution": d, "llm_summarizer_error": str(e)}), flush=True)
-        presets = PresetMiner(k=1, min_calls=20)(ev) if a.presets else []
+        presets = PresetMiner(k=1, min_calls=20)(ev) if a.presets and a.kind != "playbooks" else []
         lib = SkillLibrary()
         rows = []
         for p in props + presets:
             p.scene = {"distribution": d}
             p.tags = [d]
-            e = lib.add(p, bounds={"half_size": 25.0, "max_speed": 0.625})
+            kw = {"playbook": PlaybookRules(strict_locality=True)} if p.kind == "playbook" else {}
+            e = lib.add(p, bounds={"half_size": 25.0, "max_speed": 0.625}, **kw)
             rows.append({"name": p.name, "kind": p.kind, "by": p.provenance.get("summarizer"), "status": e.status,
                          "notes": e.notes, "definition": p.definition, "description": p.description})
             print(json.dumps({"distribution": d, **rows[-1]}), flush=True)
         dd = P["summ"]
         dd.mkdir(parents=True, exist_ok=True)
-        (dd / "llm_prompt.txt").write_text(summ.last_prompt or "")
-        (dd / "llm_answer.txt").write_text(summ.last_answer or "")
-        (dd / "proposals.json").write_text(json.dumps(rows, indent=1, default=float))
+        tag = "_playbooks" if a.kind == "playbooks" else ""
+        (dd / f"llm_prompt{tag}.txt").write_text(summ.last_prompt or "")
+        (dd / f"llm_answer{tag}.txt").write_text(summ.last_answer or "")
+        (dd / f"proposals{tag}.json").write_text(json.dumps(rows, indent=1, default=float))
         (dd / "evidence.json").write_text(json.dumps({**evidence_view(ev), "sequences": sequences(ev),
                                                        "foraging": foraging_stats(ev.sources)}, indent=1, default=float))
-        lib.save(str(dd / "candidates.jsonl"))
+        lib.save(str(dd / P["candidates"]))
         for e in list(prev or []):
             if e.status == "admitted" and e.name in skillkit.REGISTRY:
                 skillkit.unregister(e.name)
@@ -252,6 +260,34 @@ def foraging_stats(paths: list[str]) -> dict:
             "distance_of_that_next_pick_up_from_the_previous_pick_up_site_m": q(d_back)}
 
 
+def outcomes(ev) -> dict:
+    """Outcome numbers for the playbook summarizer: deliveries per minute and messages of each run, and the
+    pick-up and delivery statistics (foraging_stats)."""
+    runs = []
+    for src in ev.sources:
+        f = Path(src.replace(".decisions.jsonl", ".json"))
+        if f.exists():
+            r = json.loads(f.read_text())
+            runs.append({"delivered_per_min": r["result"]["delivered_per_min"], "messages": r["channel"]["messages"],
+                         "decisions": r["cognition"]["decisions"]})
+    msgs, decs = sum(r["messages"] for r in runs), sum(r["decisions"] for r in runs)
+    return {"runs": runs, "robots": 100, "run_seconds": 600, "messages_per_decision": round(msgs / max(decs, 1), 4),
+            **foraging_stats(ev.sources)}
+
+
+def playbook_prompt(ev) -> str:
+    """The default playbook prompt (murmind.skilllearn PLAYBOOK_TEMPLATE) over the foraging skills only."""
+    from murmind.skilllearn.summarizers import PLAYBOOK_TEMPLATE
+
+    names = llm.BASE + ["carry_home", "release", "go_home"]
+    names += [x.name for x in skillkit.REGISTRY.values() if (x.meta or {}).get("library")]
+    existing = [f"- {b.name}: {b.description}" for b in skillkit.PLAYBOOKS.values()]
+    evidence = {**evidence_view(ev), "sequences": sequences(ev)}
+    return PLAYBOOK_TEMPLATE.format(max_skills=3, skills="\n".join(llm.tool_lines(names)), playbooks="\n".join(existing) or "none",
+                                    evidence=json.dumps(evidence, separators=(",", ":"), default=float),
+                                    outcomes=json.dumps(outcomes(ev), separators=(",", ":"), default=float))
+
+
 def summary_prompt(ev) -> str:
     extra = [x.name for x in skillkit.REGISTRY.values() if (x.meta or {}).get("library")]  # admitted in earlier cycles
     skills = "\n".join(llm.tool_lines(llm.BASE + ["carry_home", "release", "go_home"] + extra))
@@ -277,7 +313,7 @@ def abtest(a) -> None:
         lib_arg = ["--library", str(P["prev_library"])] if P["prev_library"] else []
         control += [["--distribution", d, "--seed", str(s), "--arm", "base", "--out", str(P["ab"]), *common(a), *lib_arg]
                     for s in a.seeds if result(P["ab"], d, "base", s) is None]
-        lib = SkillLibrary.load(str(P["summ"] / "candidates.jsonl"), register=False)
+        lib = SkillLibrary.load(str(P["summ"] / P["candidates"]), register=False)
         for e in lib.with_status("candidate"):
             f = P["summ"] / f"proposal_{e.name}.json"
             f.write_text(json.dumps(e.proposal.to_dict()))
@@ -295,7 +331,7 @@ def admit(a) -> None:
     for d in a.distributions:
         P = dirs(a, d)
         prev = SkillLibrary.load(str(P["prev_library"])) if P["prev_library"] else SkillLibrary()
-        lib = SkillLibrary.load(str(P["summ"] / "candidates.jsonl"), register=False)
+        lib = SkillLibrary.load(str(P["summ"] / P["candidates"]), register=False)
         base = Arm("baseline", list(llm.BASE), [result(P["ab"], d, "base", s)["result"][METRIC] for s in a.seeds])
         rule = BetterThanBaseline(margin=a.margin * base.mean)
         for e in lib.with_status("candidate"):
@@ -313,13 +349,18 @@ def admit(a) -> None:
         for e in list(lib):
             if e.status == "candidate":
                 lib.admit(e.name)
-        for name, versions in prev.entries.items():  # the library grows: earlier cycles' entries are kept
-            lib.entries.setdefault(name, versions)
-        lib.save(str(P["summ"] / "library.jsonl"))
-        for e in list(lib):
-            if e.name in skillkit.REGISTRY and e.status == "admitted":
+        lib.save(str(P["summ"] / P["kind_library"]))
+        merged = SkillLibrary()  # the library grows: earlier cycles' entries and this cycle's of every kind
+        for f in [P["prev_library"]] + [P["summ"] / f"library_{k}.jsonl" for k in ("composites", "playbooks")]:
+            if f is not None and f.exists():
+                for name, versions in SkillLibrary.load(str(f), register=False).entries.items():
+                    merged.entries[name] = versions
+        for e in list(lib) + list(prev):
+            if e.status == "admitted" and (e.name in skillkit.REGISTRY or e.name in skillkit.PLAYBOOKS):
                 skillkit.unregister(e.name)
-    (dirs(a)["summ"] / "ab_results.json").write_text(json.dumps(rows, indent=1, default=float))
+        merged.save(str(P["summ"] / "library.jsonl"))
+        merged.export_skills(str(P["summ"] / "skills_md"), kinds=("preset", "composite", "playbook"), statuses=("admitted",))
+    (dirs(a)["summ"] / f"ab_results_{a.kind}.json").write_text(json.dumps(rows, indent=1, default=float))
 
 
 def next_round(a) -> None:
@@ -371,6 +412,8 @@ def main() -> None:
     ap.add_argument("--out", default="runs/flagship")
     ap.add_argument("--distributions", nargs="+", default=list(DISTRIBUTIONS))
     ap.add_argument("--seeds", type=int, nargs="+", default=[1, 2, 3, 4, 5])
+    ap.add_argument("--kind", choices=["composites", "playbooks"], default="composites",
+                    help="summarize, abtest, admit: proposals of this kind (presets and composites, or playbooks)")
     ap.add_argument("--cycle", type=int, default=1, help="summarize, abtest, admit, next_round: cycle k (evidence from round k-1)")
     ap.add_argument("--n", type=int, default=100)
     ap.add_argument("--seconds", type=float, default=600.0)

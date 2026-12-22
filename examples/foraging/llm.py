@@ -18,7 +18,8 @@ seeds it saw there (its own odometry memory), its inbox and its memory. Offered 
 foraging skills explore, search, pick_up, bring_home and go_to_site (murmind.foraging; carrying home
 and dropping the seed only as the composite bring_home, since an 8B model often forgot the drop when
 offered carry_home, go_home and release as well), or whatever `CONFIG["offer"]` returns (for
-example a murmind.skilllearn.SceneRetriever); messages go to the robots within radio range.
+example a murmind.skilllearn.SceneRetriever); messages go to the robots within radio range. Offered
+playbooks (murmind.skillkit.PLAYBOOKS) are given in full after the skills in the system text.
 
 The prompt is the user's choice; SYSTEM and `render` below are one simple version, the same for
 every seed distribution. Runs with a real model are paced to wall time, so that the model's
@@ -154,6 +155,12 @@ class LLMForagers:
         self.offered = list(offer(0, None, None))  # the same for every robot and decision here (fixed scene)
         system = SYSTEM.format(n=w.n, nest=nest, half=p["half_size"], sense=p["sense_range"], comm=p["comm_range"], tol=tol,
                                tools="\n".join(tool_lines(self.offered)))
+        pbs = [skillkit.PLAYBOOKS[x] for x in self.offered if x in skillkit.PLAYBOOKS]
+        if pbs:  # playbooks offered in full: their text joins the stable part of the input
+            from murmind.models import render_playbooks
+
+            system += "\n\n" + render_playbooks([{"name": b.name, "description": b.description, "instructions": b.instructions}
+                                                   for b in pbs])
         self.gateway = RemoteGateway(c["urls"], c["model"], system=system, max_concurrency=256, extra_body=c["extra_body"])
         self.memory = {"site": {}}
         ctrl = ModelController(self.gateway, render(self.memory, nest, lambda a: bool(w.objects.held.numpy()[a] >= 0)), max_tokens=c["max_tokens"],
