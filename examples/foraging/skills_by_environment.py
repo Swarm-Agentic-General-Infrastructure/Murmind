@@ -151,7 +151,13 @@ def summarize(a) -> None:
         presets = PresetMiner(k=1, min_calls=20)(ev) if a.presets and a.kind != "playbooks" else []
         lib = SkillLibrary()
         rows = []
+        taken = set(prev.entries) if prev else set()
+        if a.kind == "playbooks" and (P["summ"] / "candidates.jsonl").exists():  # names of this cycle's composites
+            taken |= {json.loads(x)["proposal"]["name"] if "proposal" in json.loads(x) else json.loads(x)["name"]
+                      for x in open(P["summ"] / "candidates.jsonl")}
         for p in props + presets:
+            if p.name in taken:
+                p.name = f"{p.name}_{'playbook' if p.kind == 'playbook' else a.cycle}"
             p.scene = {"distribution": d}
             p.tags = [d]
             kw = {"playbook": PlaybookRules(strict_locality=True)} if p.kind == "playbook" else {}
