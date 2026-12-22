@@ -8,24 +8,149 @@ once (rules) or hand back a pending result that the inference gateway fills in l
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from enum import IntEnum
 from typing import Any, Protocol, Union
 
+import numpy as np
 
-class EventKind(IntEnum):
-    """Why an agent is woken. Lower value = higher priority when events are merged."""
+from murmind import registry
 
-    SAFETY = 0
-    MESSAGE = 1
-    SKILL_FAILED = 2
-    SKILL_DONE = 3
-    TIMEOUT = 4
-    NEIGHBORS = 5  # local surroundings changed (neighbor count jumped)
-    INVALID = 6  # the previous decision failed validation; the error is in the observation
-    HEARTBEAT = 7  # longest allowed gap between decisions
-    START = 8
-    SENSED = 9  # raised by an event source (a sensor or region, see Cognition.add_event_source); details in info
-    READ = 10  # the agent asked to read a playbook (read_skill); its text is in this observation
+MAX_EVENT_KIND = 98  # event kinds have values 0..98; 99 means "no event" in Cognition
+NO_PRIORITY = 1.0e9
+
+
+class _EventKinds(type):
+    def __iter__(cls):
+        return iter(sorted(cls._by_value.values()))
+
+    def __len__(cls) -> int:
+        return len(cls._by_value)
+
+    def __getitem__(cls, name: str) -> "EventKind":
+        return cls._by_name[name]
+
+    def __contains__(cls, x) -> bool:
+        return (x in cls._by_name) if isinstance(x, str) else (int(x) in cls._by_value)
+
+
+class EventKind(int, metaclass=_EventKinds):
+    """Why an agent is woken. Lower value = higher priority when events are merged.
+
+    The built-in kinds are below; more are defined with `event_kind(name)`. An EventKind is an int with a
+    `name`; `EventKind(value)`, `EventKind("name")` and `EventKind["NAME"]` look up a defined kind."""
+
+    _by_value: dict = {}
+    _by_name: dict = {}
+    _priorities = np.full(MAX_EVENT_KIND + 2, 1.0e9)  # by value; the last entry stands for "no event"
+    name: str
+    description: str
+    priority: float  # lower wins; the built-in kinds: their value
+
+    def __new__(cls, value):
+        if isinstance(value, EventKind):
+            return value
+        if isinstance(value, str):
+            if value.upper() not in cls._by_name and not registry.registry._discovered:
+                registry.discover()
+            try:
+                return cls._by_name[value.upper()]
+            except KeyError:
+                raise ValueError(f"no EventKind {value!r}; defined: {[x.name for x in cls]}") from None
+        k = cls._by_value.get(int(value))
+        if k is None and not registry.registry._discovered:
+            registry.discover()  # a plugin's kind, e.g. from a checkpoint
+            k = cls._by_value.get(int(value))
+        if k is None:
+            raise ValueError(f"{value} is not a defined EventKind; defined: {[f'{x.name}={int(x)}' for x in cls]}")
+        return k
+
+    def __reduce__(self):
+        return EventKind, (int(self),)
+
+    @property
+    def value(self) -> int:
+        return int(self)
+
+    def __repr__(self) -> str:
+        return f"<EventKind.{self.name}: {int(self)}>"
+
+    def __str__(self) -> str:
+        return f"EventKind.{self.name}"
+
+    @classmethod
+    def _define(cls, name: str, value: int, description: str = "", priority: float | None = None) -> "EventKind":
+        k = int.__new__(cls, value)
+        k.name, k.description = name, description
+        k.priority = float(value if priority is None else priority)
+        cls._priorities[value] = k.priority
+        cls._by_value[value], cls._by_name[name] = k, k
+        setattr(cls, name, k)
+        return k
+
+    # built-in kinds, set below by _define (listed for readers and type checkers)
+    SAFETY: "EventKind"
+    MESSAGE: "EventKind"
+    SKILL_FAILED: "EventKind"
+    SKILL_DONE: "EventKind"
+    TIMEOUT: "EventKind"
+    NEIGHBORS: "EventKind"
+    INVALID: "EventKind"
+    HEARTBEAT: "EventKind"
+    START: "EventKind"
+    SENSED: "EventKind"
+    READ: "EventKind"
+
+
+for _v, (_n, _d) in enumerate([
+        ("SAFETY", "a safety condition"),
+        ("MESSAGE", "a message arrived"),
+        ("SKILL_FAILED", "the running skill failed"),
+        ("SKILL_DONE", "the running skill is done"),
+        ("TIMEOUT", "a skill call's timeout passed"),
+        ("NEIGHBORS", "local surroundings changed (neighbor count jumped)"),
+        ("INVALID", "the previous decision failed validation; the error is in the observation"),
+        ("HEARTBEAT", "longest allowed gap between decisions"),
+        ("START", "the first wake, a newborn's wake or a switch of controller"),
+        ("SENSED", "raised by an event source (a sensor or region, see Cognition.add_event_source); details in info"),
+        ("READ", "the agent asked to read a playbook (read_skill); its text is in this observation")]):
+    registry.register("event_kind", _n.lower(), EventKind._define(_n, _v, _d), description=_d)
+
+
+def event_kind(name: str, priority: float | None = None, description: str = "") -> EventKind:
+    """Define a kind of event that wakes agents (or return the kind already defined under `name`, if it matches).
+
+    `priority`: lower wins when several events wait for one agent. The built-in kinds have the priorities 0 (SAFETY)
+    to 10 (READ), their values; a new kind may sit between them (e.g. 2.5, after SKILL_FAILED and before SKILL_DONE)
+    or after them. Without it the kind comes after every kind defined so far. Its value (the int, kept in
+    checkpoints) is the next free one from 11. The kind is registered in murmind.registry under "event_kind" (its
+    name in lower case), so plugins define kinds when they are imported. Raise it with
+    Cognition.add_event_source(fn, kind) or Cognition.raise_event(agents, kind, info)."""
+    name = name.upper()
+    if not name.isidentifier():
+        raise ValueError(f"event kind name {name!r} is not an identifier")
+    old = EventKind._by_name.get(name)
+    if old is not None:
+        if priority is not None and float(priority) != old.priority:
+            raise ValueError(f"event kind {name} is already defined with priority {old.priority:g}")
+        return old
+    value = max(EventKind._by_value) + 1
+    if value > MAX_EVENT_KIND:
+        raise ValueError(f"at most {MAX_EVENT_KIND + 1} event kinds")
+    if priority is None:
+        priority = max(k.priority for k in EventKind) + 1
+    priority = float(priority)
+    if not priority >= 0 or priority >= NO_PRIORITY:
+        raise ValueError(f"event priority must be in [0, {NO_PRIORITY})")
+    taken = [k.name for k in EventKind if k.priority == priority]
+    if taken:
+        raise ValueError(f"priority {priority:g} is taken by {taken[0]}")
+    k = EventKind._define(name, value, description, priority)
+    registry.register("event_kind", name.lower(), k, description=description or f"priority {priority:g}")
+    return k
+
+
+def priorities() -> np.ndarray:
+    """Priority of every event kind value, 0..MAX_EVENT_KIND + 1 (the last: no event, NO_PRIORITY)."""
+    return EventKind._priorities
 
 
 @dataclass

@@ -95,7 +95,14 @@ def _regions(stage, regions: list[dict], height: float = 0.01) -> None:
     UsdGeom.Xform.Define(stage, "/World/Regions")
     for k, r in enumerate(regions):
         path = f"/World/Regions/region_{k:02d}"
-        if r["shape"] == "box":
+        if r["shape"] == "polygon":  # outline: one closed linear curve per ring
+            g = UsdGeom.BasisCurves.Define(stage, path)
+            rings = [[*ring, ring[0]] for ring in r["rings"]]
+            g.CreateTypeAttr("linear")
+            g.CreateCurveVertexCountsAttr([len(x) for x in rings])
+            g.CreatePointsAttr([Gf.Vec3f(float(x), float(y), height) for ring in rings for x, y in ring])
+            g.CreateWidthsAttr([0.05])
+        elif r["shape"] == "box":
             x0, y0, x1, y1 = (float(v) for v in r["box"])
             g = UsdGeom.Cube.Define(stage, path)
             g.CreateSizeAttr(2.0)

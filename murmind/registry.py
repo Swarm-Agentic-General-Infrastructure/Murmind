@@ -26,6 +26,11 @@ Kinds and what is registered under them:
     operator   a variation operator of per-agent skill libraries (murmind.skilllearn.libraries)
     selection  a selection rule of per-agent skill libraries, rule(scores, rng, alive) -> parents
     score      a per-agent score for selection, fn(run, **options) -> (N,) array (murmind.scenario)
+    event_kind an EventKind (why an agent is woken), defined with murmind.agents.event_kind(name, priority)
+    region_shape  a RegionShape: a shape of murmind.regions.Region (disc, box, polygon, or the user's own)
+    object_shape  an ObjectShape: a named object geometry for world.add_objects(shape=name) (murmind.objects)
+    task       a benchmark Task (murmind.bench.register)
+    foraging_controller  a controller factory for the foraging benchmark (murmind.bench.foraging.register_controller)
 
 Registering:
 
@@ -58,10 +63,12 @@ import types
 import warnings
 from dataclasses import dataclass, field
 from importlib.metadata import entry_points
+from collections.abc import Mapping
 from typing import Any, Callable
 
 KINDS = ("attribute", "field", "extension", "skill", "sensor", "channel", "backend", "formatter", "parser", "scene",
-         "metric", "placement", "controller", "event", "latency", "operator", "selection", "score")
+         "metric", "placement", "controller", "event", "latency", "operator", "selection", "score",
+         "event_kind", "region_shape", "object_shape", "task", "foraging_controller")
 GROUP = "murmind.plugins"
 
 
@@ -123,6 +130,10 @@ class Registry:
     def entries(self, kind: str) -> list[Entry]:
         return [self._entries[kind][n] for n in self.names(kind)]
 
+    def view(self, kind: str) -> "KindView":
+        """A read-only mapping name -> object over one kind, always current (third-party plugins included)."""
+        return KindView(self, kind)
+
     def add_kind(self, kind: str) -> None:
         """A new extension point (for plugins that define their own kinds)."""
         self._entries.setdefault(kind, {})
@@ -139,6 +150,26 @@ class Registry:
                 warnings.warn(f"murmind plugin {ep.name!r} ({ep.value}) failed to load: {e}")
 
 
+class KindView(Mapping):
+    def __init__(self, reg: Registry, kind: str):
+        self._reg, self._kind = reg, kind
+
+    def __getitem__(self, name: str):
+        return self._reg.get(self._kind, name)
+
+    def __iter__(self):
+        return iter(self._reg.names(self._kind))
+
+    def __len__(self) -> int:
+        return len(self._reg.names(self._kind))
+
+    def __contains__(self, name) -> bool:
+        return isinstance(name, str) and self._reg.has(self._kind, name)
+
+    def __repr__(self) -> str:
+        return f"<{self._kind} plugins: {', '.join(self)}>"
+
+
 registry = Registry()
 register: Callable = registry.register
 get = registry.get
@@ -146,3 +177,4 @@ has = registry.has
 names = registry.names
 entry = registry.entry
 discover = registry.discover
+view = registry.view

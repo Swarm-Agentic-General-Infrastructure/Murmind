@@ -16,9 +16,9 @@ nest, the range of harvester ant foragers (Pogonomyrmex barbatus forage up to ab
 robots pulling together. A seed is delivered when it lies in the nest and nobody holds it; it is
 then removed (murmind.regions).
 
-The controller is chosen by name (`controller`) from CONTROLLERS. Baselines are not part of the
-simulator; examples/foraging/rules.py registers "random" (random-walk foragers) and "fidelity"
-(site fidelity plus recruitment by local message):
+The controller is chosen by name (`controller`) from CONTROLLERS, the kind "foraging_controller" of
+murmind.registry. Baselines are not part of the simulator; examples/foraging/rules.py registers "random"
+(random-walk foragers) and "fidelity" (site fidelity plus recruitment by local message):
 
     PYTHONPATH=examples/foraging python -m murmind.bench run foraging --plugin rules --set controller=fidelity
 
@@ -33,16 +33,20 @@ from typing import Callable
 
 import numpy as np
 
+from murmind import registry
 from murmind.bench.core import Episode, Task, register
 
-CONTROLLERS: dict[str, Callable] = {}  # name -> factory(scene, params, seed) -> decide() (called every decide_every)
+# name -> factory(scene, params, seed) -> decide() (called every decide_every): kind "foraging_controller" of murmind.registry
+CONTROLLERS = registry.view("foraging_controller")
 
 
 def register_controller(name: str, factory: Callable | None = None):
-    """Register a foraging controller factory: factory(scene: ForagingScene, params: dict, seed: int) -> callable."""
+    """Register a foraging controller factory: factory(scene: ForagingScene, params: dict, seed: int) -> callable.
+    A factory of the same name is replaced. Third-party packages may also register them through the entry point
+    group "murmind.plugins" (murmind.registry)."""
     if factory is None:
         return lambda f: register_controller(name, f)
-    CONTROLLERS[name] = factory
+    registry.register("foraging_controller", name, factory, replace=True)
     return factory
 
 

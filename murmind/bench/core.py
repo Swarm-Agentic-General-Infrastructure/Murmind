@@ -17,6 +17,8 @@ from typing import Callable
 
 import numpy as np
 
+from murmind import registry
+
 
 @dataclass
 class Episode:
@@ -39,18 +41,19 @@ class Task:
         raise NotImplementedError
 
 
-TASKS: dict[str, Task] = {}
+TASKS = registry.view("task")  # name -> Task: the plugin registry's kind "task" (built-in and third-party tasks)
 
 
 def register(task: Task) -> Task:
-    TASKS[task.name] = task
+    """Register a task under its name (kind "task" of murmind.registry; a task of the same name is replaced)."""
+    registry.register("task", task.name, task, replace=True, description=task.description)
     return task
 
 
 def get_task(name: str) -> Task:
-    if name not in TASKS:
-        raise KeyError(f"unknown task {name!r}; available: {', '.join(sorted(TASKS))}")
-    return TASKS[name]
+    if not registry.has("task", name):
+        raise KeyError(f"unknown task {name!r}; available: {', '.join(TASKS)}")
+    return registry.get("task", name)
 
 
 def _round(d: dict) -> dict:

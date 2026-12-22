@@ -77,7 +77,7 @@ STATIC = ("radius", "mass", "type_id", "sense_radius", "k_nearest")
 def _find_regions(world):
     from murmind.regions import Regions
 
-    return next((e for e in getattr(world, "_extensions", ()) if isinstance(e, Regions)), None)
+    return world.extension(Regions) if hasattr(world, "extension") else None
 
 
 def _skill_table() -> dict[str, str]:
@@ -87,9 +87,24 @@ def _skill_table() -> dict[str, str]:
 
 
 def _regions_meta(regions) -> list[dict]:
-    return [{"name": r.name, "shape": "box" if r.box is not None else "disc", "center": list(r.center),
-             "radius": r.radius, "box": list(r.box) if r.box is not None else None, "deliver": r.deliver}
-            for r in regions.regions]
+    out = []
+    for r in regions.regions:
+        if r.kind in ("disc", "box"):
+            out.append({"name": r.name, "shape": "box" if r.box is not None else "disc", "center": list(r.center),
+                        "radius": r.radius, "box": list(r.box) if r.box is not None else None, "deliver": r.deliver})
+            continue
+        kind, g = r.geometry()  # a polygon or a registered shape: its primitive
+        d = {"name": r.name, "shape": kind, "kind": r.kind, "deliver": r.deliver}
+        if kind == "disc":
+            d.update(center=[g[0], g[1]], radius=g[2], box=None)
+        elif kind == "box":
+            d.update(center=[(g[0] + g[2]) / 2, (g[1] + g[3]) / 2], radius=0.0, box=list(g))
+        else:
+            allv = np.concatenate(g)
+            d.update(center=allv.mean(0).tolist(), radius=0.0, box=[*allv.min(0).tolist(), *allv.max(0).tolist()],
+                     rings=[ring.tolist() for ring in g])
+        out.append(d)
+    return out
 
 
 def _pad(a: np.ndarray, shape: tuple) -> np.ndarray:

@@ -357,7 +357,11 @@ class Regions(Layer):
     def draw(self, ctx):
         cv = ctx.canvas
         for r in ctx.rec.regions:
-            if r["shape"] == "box":
+            if r["shape"] == "polygon":  # outline only
+                for ring in r["rings"]:
+                    c = np.asarray(ring, np.float64)
+                    cv.segments(c, np.roll(c, -1, 0), self.color, max(self.outline, 1.0))
+            elif r["shape"] == "box":
                 x0, y0, x1, y1 = r["box"]
                 cv.rects(np.array([r["box"]]), self.color, alpha=self.fill_alpha)
                 if self.outline:

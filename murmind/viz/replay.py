@@ -99,8 +99,13 @@ class _Logger:
     def regions(self, regions: list[dict]) -> None:
         rr = self.rr
         col = [[160, 134, 96]]
-        discs = [r for r in regions if r["shape"] != "box"]
+        discs = [r for r in regions if r["shape"] == "disc"]
         boxes = [r for r in regions if r["shape"] == "box"]
+        polys = [r for r in regions if r["shape"] == "polygon"]
+        if polys:
+            strips = [_flip(np.asarray([*ring, ring[0]], np.float32)) for r in polys for ring in r["rings"]]
+            labels = [r["name"] for r in polys for _ in r["rings"]]
+            rr.log("regions/polygons", rr.LineStrips2D(strips, colors=col, labels=labels, draw_order=-6), static=True)
         if discs:
             rr.log("regions/discs", rr.Ellipses2D(centers=_flip(np.array([r["center"] for r in discs])),
                                                   half_sizes=[[r["radius"]] * 2 for r in discs], colors=col,

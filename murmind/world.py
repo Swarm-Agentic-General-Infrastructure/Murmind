@@ -469,6 +469,23 @@ class World:
         self._extensions.append(extension)
         return extension
 
+    @property
+    def extensions(self) -> list:
+        """The installed extensions, in the order they were installed (a new list)."""
+        return list(self._extensions)
+
+    @property
+    def observers(self) -> list:
+        """The attached observers, in the order they were attached (a new list)."""
+        return list(self._observers)
+
+    def extension(self, kind):
+        """The first installed extension that is an instance of `kind` (a class, or a name registered as an
+        "extension" plugin), or None."""
+        if isinstance(kind, str):
+            kind = registry.get("extension", kind)
+        return next((e for e in self._extensions if isinstance(e, kind)), None)
+
     # Fields used by the built-in skills, under their old names.
     def _field(self, name: str, dtype=float) -> Field:
         return self.fields.get(name) or (self._none2 if dtype is wp.vec2 else self._none)
@@ -712,10 +729,11 @@ class World:
                            description="push away from the nearest active obstacle, 1 at its surface, 0 beyond the margin")
 
     def add_objects(self, pos, shape="disc", radius=0.2, size=None, mass=1.0, friction=0.5, damping=1.0, angle=0.0,
-                    fixed=False, type_id=0, config=None) -> np.ndarray:
+                    fixed=False, type_id=0, config=None, shape_args: dict | None = None) -> np.ndarray:
         """Add objects that agents can push, grasp and carry (murmind.objects); returns their indices.
 
-        pos (M, 2); shape "disc" (radius) or "box" (size: half extents (hx, hy)); mass [kg]; friction: Coulomb
+        pos (M, 2); shape "disc" (radius), "box" (size: half extents (hx, hy)) or a registered ObjectShape (kind
+        "object_shape", with its options in shape_args); mass [kg]; friction: Coulomb
         coefficient against the ground; damping: viscous [1/s]; angle [rad]; fixed objects do not move. Every
         argument may be one value or one per object. config: murmind.objects.ObjectConfig, used by the first call.
         """
@@ -724,7 +742,7 @@ class World:
 
         if self.objects is None:
             self.objects = Objects(self, config)
-        ids = self.objects.add(pos, shape, radius, size, mass, friction, damping, angle, fixed, type_id)
+        ids = self.objects.add(pos, shape, radius, size, mass, friction, damping, angle, fixed, type_id, shape_args)
         self.events.append({"time": self.time, "type": "objects_added", "ids": ids.tolist()})
         return ids
 
@@ -831,7 +849,8 @@ class World:
         self.attr.on_kill(ids)
 
     def spawn(self, ids, pos, skill: Skill, params, energy=None, heading=None, **attributes) -> None:
-        """Bring agents (dead slots) to life at `pos` (len(ids), 2) with a skill and per-agent params.
+        """Bring agents (dead slots) to life at `pos` (len(ids), 2) with a skill (one for all, or one per agent) and
+        per-agent params.
 
         Attributes are set from keyword arguments by name (e.g. energy=..., battery=...), the
         others according to their `on_spawn`. Then every extension and observer that has
@@ -857,7 +876,11 @@ class World:
         q = np.asarray(params, np.float32)
         if q.ndim == 1:
             q = np.tile(q, (len(ids), 1))
-        self.set_skills(ids, np.full(len(ids), skillkit.get(skill).runs.id), q)
+        if isinstance(skill, (str, int, np.integer, skillkit.SkillSpec, skillkit.Composite)):
+            sk = np.full(len(ids), skillkit.get(skill).runs.id)
+        else:
+            sk = np.array([skillkit.get(s).runs.id for s in np.atleast_1d(skill).tolist()], np.int32)
+        self.set_skills(ids, sk, q)
         if energy is not None and "energy" in self.attr:
             attributes["energy"] = energy
         self.attr.on_spawn(self, ids, attributes)

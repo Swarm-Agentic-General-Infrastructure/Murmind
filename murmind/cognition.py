@@ -50,7 +50,7 @@ from dataclasses import dataclass, field
 import numpy as np
 
 from murmind import skillkit
-from murmind.agents import Decision, Event, EventKind, Message, Neighbor, Observation, SkillCall
+from murmind.agents import Decision, Event, EventKind, Message, Neighbor, Observation, SkillCall, priorities
 from murmind.comm import LocalChannel
 from murmind.inference import Gateway, PendingDecision
 from murmind.records import DecisionLog, describe
@@ -231,7 +231,14 @@ class Cognition:
     def add_event_source(self, fn, kind: EventKind = EventKind.SENSED) -> None:
         """Wake agents on events found elsewhere: at every check, `fn(now)` returns [(agents, info), ...]
         (e.g. murmind.regions.Regions.event_source: an object delivered, a region entered)."""
-        self._sources.append((fn, kind))
+        self._sources.append((fn, EventKind(kind)))
+
+    def raise_event(self, agents, kind: EventKind, info: dict | None = None) -> None:
+        """Wake these agents at the next check with an event of `kind` (a built-in kind or one defined with
+        murmind.agents.event_kind) and `info`. Agents without a controller, dead agents and agents already waiting
+        for an event of higher priority are left as they are."""
+        agents = np.atleast_1d(np.asarray(agents, int))
+        self._raise(agents[self.ctrl[agents] >= 0] if len(agents) else agents, EventKind(kind), info)
 
     # ---- controllers ---------------------------------------------------------------------
     def _find_backends(self) -> list:
@@ -363,6 +370,12 @@ class Cognition:
         self.s_alive = w.alive.numpy().copy()  # a copy: on CPU numpy() is a view of the world's array
         self._full = None  # positions and neighbor lists, fetched only if someone wakes
 
+    def world_state(self) -> dict:
+        """The world as of the current check, observer side: arrays over all agent slots "pos", "vel", "head" (xy),
+        "nbr" (neighbor ids, N x capacity), "skill" and "type". Fetched from the device once per check, on first use.
+        For decision-log metrics and analysis; controllers get only their local observation."""
+        return self._full_state()
+
     def _full_state(self):
         if self._full is None:
             w = self.world
@@ -378,7 +391,8 @@ class Cognition:
         alive = getattr(self, "s_alive", None)
         if alive is not None:
             agents = agents[alive[agents] != 0]
-        better = agents[kind < self.ev_kind[agents]]
+        kind = EventKind(kind)
+        better = agents[kind.priority < priorities()[self.ev_kind[agents]]]
         held = better[self.ev_kind[better] == EventKind.START]
         if len(held):  # a newborn's first wake stays START (reason born)
             born = [a for a in held.tolist() if self.ev_info.get(a, {}).get("reason") == "born"]

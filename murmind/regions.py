@@ -1,4 +1,4 @@
-"""Regions: named areas of the arena (discs or boxes), membership events and delivery of objects.
+"""Regions: named areas of the arena (discs, boxes, polygons or the user's shapes), membership events and delivery of objects.
 
     regions = world.use(Regions([Region("nest", center=(0, 0), radius=3.0, deliver="remove", released=True)]))
     world.step(...)
@@ -7,14 +7,30 @@
     regions.take_events()            # agents that entered or left a region, or delivered, since the last call
     regions.agents_in("nest")        # ids of the agents inside now
 
-Every skill period, after the skills, the GPU marks which regions each agent is in (a bit mask
-per agent, so at most 32 regions) and raises sticky flags when an agent enters or leaves one.
+Every skill period, after the skills, the GPU marks which regions each agent is in (bit masks per
+agent, 31 regions to a 32-bit word, as many words as the regions need) and raises sticky flags when an
+agent enters or leaves one.
 A region with `deliver` takes the objects (murmind.objects) whose center is inside it: "count"
 counts each object once, "remove" also removes it, as when a robot drops a seed in the nest.
 With `released=True` only objects that no agent holds are taken, so an object counts once its
 carriers let go of it. Objects can be restricted to some types. Each delivery is counted per
 region and written to a log on the device, and is credited to the agents that held the object
 within the last `credit_window` seconds (`deliveries()`, and a "delivered" event).
+
+Shapes: a region is a disc (center, radius), a box (box=(x0, y0, x1, y1)), a polygon (polygon=[(x, y), ...],
+or several rings: a point is inside when it lies inside an odd number of rings, so inner rings are holes), or
+a shape registered under the kind "region_shape" of murmind.registry (shape="<name>", args={...}). A
+registered RegionShape turns a region into one of the three primitives on the GPU:
+
+    @registry.register("region_shape", "ring")
+    class Ring(RegionShape):
+        def geometry(self, region):  # -> ("disc", (cx, cy, r)) | ("box", (x0, y0, x1, y1)) | ("polygon", rings)
+            a = np.linspace(0, 2 * np.pi, 64, endpoint=False)
+            c, r0, r1 = np.asarray(region.center), region.args["inner"], region.radius
+            return "polygon", [c + r1 * np.c_[np.cos(a), np.sin(a)], c + r0 * np.c_[np.cos(a), np.sin(a)]]
+
+A polygon test costs one step per edge of the region, for every agent and object. Regions can be added and
+replaced while the world runs (`add`, `replace`); the captured CUDA graph is rebuilt then.
 
 Regions are an observer-side and environment mechanism: agents do not see them. What a robot can
 know of a region (e.g. a nest beacon) is a sensor's business (see murmind.sensors.home). The
@@ -24,7 +40,8 @@ all of it is captured in the world's CUDA graph.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, field
+from typing import Callable
 
 import numpy as np
 import warp as wp
@@ -33,6 +50,9 @@ from murmind import registry
 
 DISC = 0
 BOX = 1
+POLYGON = 2
+PRIMITIVES = {"disc": DISC, "box": BOX, "polygon": POLYGON}
+BITS = 31  # regions per word of the membership masks
 _DELIVER = {None: 0, "count": 1, "remove": 2}
 
 
@@ -45,23 +65,86 @@ class Region:
     deliver: str | None = None  # None, "count" or "remove"
     released: bool = False  # deliver only objects nobody holds
     types: tuple | None = None  # object types delivered (None: all)
+    polygon: list | None = None  # [(x, y), ...] or a list of such rings (even-odd: inner rings are holes)
+    shape: str | None = None  # a registered region shape (kind "region_shape"); default from the fields above
+    args: dict = field(default_factory=dict)  # options of a registered shape
+
+    @property
+    def kind(self) -> str:
+        if self.shape is not None:
+            return self.shape
+        return "polygon" if self.polygon is not None else "box" if self.box is not None else "disc"
+
+    def geometry(self) -> tuple[str, object]:
+        """The GPU primitive: ("disc", (cx, cy, r)), ("box", (x0, y0, x1, y1)) or ("polygon", [ring, ...])."""
+        kind, g = registry.get("region_shape", self.kind).geometry(self)
+        if kind not in PRIMITIVES:
+            raise ValueError(f"region {self.name}: shape {self.kind!r} gave the primitive {kind!r}; expected one of "
+                             f"{list(PRIMITIVES)}")
+        return kind, (_rings(g) if kind == "polygon" else tuple(float(x) for x in g))
 
     def contains(self, xy) -> np.ndarray:
         p = np.asarray(xy, np.float64).reshape(-1, 2)
-        if self.box is not None:
-            x0, y0, x1, y1 = self.box
+        kind, g = self.geometry()
+        if kind == "box":
+            x0, y0, x1, y1 = g
             return (p[:, 0] >= x0) & (p[:, 0] <= x1) & (p[:, 1] >= y0) & (p[:, 1] <= y1)
-        return np.hypot(*(p - np.asarray(self.center)).T) <= self.radius
+        if kind == "polygon":
+            inside = np.zeros(len(p), bool)
+            for ring in g:
+                a, b = ring, np.roll(ring, -1, 0)
+                for (x0, y0), (x1, y1) in zip(a, b):
+                    cross = (y0 > p[:, 1]) != (y1 > p[:, 1])
+                    with np.errstate(divide="ignore", invalid="ignore"):
+                        xi = x0 + (p[:, 1] - y0) * (x1 - x0) / (y1 - y0)
+                    inside ^= cross & (p[:, 0] < xi)
+            return inside
+        return np.hypot(*(p - np.asarray(g[:2])).T) <= g[2]
+
+
+def _rings(g) -> list[np.ndarray]:
+    """One ring [(x, y), ...] or a list of rings, as a list of (k, 2) float32 arrays with k >= 3."""
+    a = np.asarray(g[0], np.float64)
+    rings = [g] if a.ndim == 1 else list(g)
+    out = [np.asarray(r, np.float32).reshape(-1, 2) for r in rings]
+    if not out or any(len(r) < 3 for r in out):
+        raise ValueError("a polygon needs rings of at least 3 vertices")
+    return out
+
+
+@dataclass
+class RegionShape:
+    """A kind of region: `geometry(region)` gives its GPU primitive, ("disc", (cx, cy, r)), ("box", (x0, y0, x1, y1))
+    or ("polygon", rings). Register subclasses or instances under the kind "region_shape" of murmind.registry."""
+
+    name: str = ""
+    fn: Callable | None = None  # geometry as a function of the region, for instances made without subclassing
+    description: str = ""
+
+    def geometry(self, region: Region) -> tuple[str, object]:
+        if self.fn is None:
+            raise NotImplementedError
+        return self.fn(region)
+
+
+for _name, _fn, _doc in (("disc", lambda r: ("disc", (*r.center, r.radius)), "center and radius"),
+                         ("box", lambda r: ("box", r.box), "box = (x0, y0, x1, y1)"),
+                         ("polygon", lambda r: ("polygon", r.polygon), "polygon = vertices, or several rings (even-odd)")):
+    registry.register("region_shape", _name, RegionShape(_name, _fn, _doc), description=_doc)
 
 
 @wp.struct
 class RegionTable:
     n: int
+    words: int  # 32-bit words per agent in the membership masks
     shape: wp.array(dtype=int)
-    geom: wp.array(dtype=wp.vec4)  # disc: (cx, cy, r, 0); box: (x0, y0, x1, y1)
+    geom: wp.array(dtype=wp.vec4)  # disc: (cx, cy, r, 0); box: (x0, y0, x1, y1); polygon: its bounding box
     deliver: wp.array(dtype=int)  # 0 no, 1 count, 2 remove
     released: wp.array(dtype=int)
     type_mask: wp.array(dtype=int)  # per region: bit t set if objects of type t are delivered (-1: all)
+    edge_start: wp.array(dtype=int)  # polygon: its edges are edges[edge_start[r] : edge_start[r] + edge_count[r]]
+    edge_count: wp.array(dtype=int)
+    edges: wp.array(dtype=wp.vec4)  # (x0, y0, x1, y1)
 
 
 @wp.func
@@ -71,15 +154,26 @@ def region_contains(t: RegionTable, r: int, p: wp.vec3):
         dx = p[0] - g[0]
         dy = p[1] - g[1]
         return dx * dx + dy * dy <= g[2] * g[2]
-    return p[0] >= g[0] and p[0] <= g[2] and p[1] >= g[1] and p[1] <= g[3]
+    inbox = p[0] >= g[0] and p[0] <= g[2] and p[1] >= g[1] and p[1] <= g[3]
+    if t.shape[r] == 1 or not inbox:
+        return inbox
+    c = int(0)  # polygon: even-odd rule
+    s0 = t.edge_start[r]
+    for k in range(s0, s0 + t.edge_count[r]):
+        e = t.edges[k]
+        if (e[1] > p[1]) != (e[3] > p[1]):
+            if p[0] < e[0] + (p[1] - e[1]) * (e[2] - e[0]) / (e[3] - e[1]):
+                c = 1 - c
+    return c == 1
 
 
 @wp.func
-def region_mask(t: RegionTable, p: wp.vec3):
+def region_mask(t: RegionTable, p: wp.vec3, word: int):
     m = int(0)
-    for r in range(t.n):
+    r0 = word * 31
+    for r in range(r0, wp.min(t.n, r0 + 31)):
         if region_contains(t, r, p):
-            m = m | (1 << r)
+            m = m | (1 << (r - r0))
     return m
 
 
@@ -127,13 +221,15 @@ def _agents(t: RegionTable, period: wp.array(dtype=int), pos: wp.array(dtype=wp.
             last_held: wp.array(dtype=int), last_age: wp.array(dtype=int), window: int,
             deliveries: wp.array(dtype=int), delivered: wp.array(dtype=int)):
     i = wp.tid()
-    m = int(0)
-    if alive[i] != 0:
-        m = region_mask(t, pos[i])
-    old = inside[i]
-    entered[i] = entered[i] | (m & ~old)
-    left[i] = left[i] | (old & ~m)
-    inside[i] = m
+    for w in range(t.words):
+        m = int(0)
+        if alive[i] != 0:
+            m = region_mask(t, pos[i], w)
+        k = i * t.words + w
+        old = inside[k]
+        entered[k] = entered[k] | (m & ~old)
+        left[k] = left[k] | (old & ~m)
+        inside[k] = m
     if has_objects == 0:
         return
     # credit the agents that held a delivered object (now or within the window)
@@ -172,8 +268,25 @@ class Regions:
 
     # ---- set-up --------------------------------------------------------------------------
     def add(self, region: Region) -> Region:
-        assert not self._installed, "add regions before installing the extension"
+        """Add a region, also while the world runs (it starts empty: agents already inside enter it at the next
+        skill period)."""
+        if any(r.name == region.name for r in self.regions):
+            raise ValueError(f"region names must be unique; {region.name!r} exists")
         self.regions.append(region)
+        if self._installed:
+            self._build()
+            self._changed = True
+        return region
+
+    def replace(self, name: str, region: Region) -> Region:
+        """Give region `name` new geometry or rules (e.g. a nest that moves); its index and counts stay."""
+        k = self.index(name)
+        if region.name != name and any(r.name == region.name for r in self.regions):
+            raise ValueError(f"region names must be unique; {region.name!r} exists")
+        self.regions[k] = region
+        if self._installed:
+            self._build()
+            self._changed = True
         return region
 
     def index(self, name: str) -> int:
@@ -182,36 +295,72 @@ class Regions:
                 return k
         raise KeyError(f"no region {name!r}; regions: {[r.name for r in self.regions]}")
 
-    def install(self, world) -> None:
-        assert 0 < len(self.regions) <= 31, "between 1 and 31 regions"
-        assert len({r.name for r in self.regions}) == len(self.regions), "region names must be unique"
-        d, n = world.cfg.device, world.n
-        self.device, self.n = d, n
-        rs = self.regions
-        geom = np.array([r.box if r.box is not None else (*r.center, r.radius, 0.0) for r in rs], np.float32)
-        tm = [-1 if r.types is None else int(sum(1 << int(x) for x in r.types)) for r in rs]
+    @property
+    def words(self) -> int:
+        """32-bit words per agent in the membership masks (31 regions each)."""
+        return max(1, -(-len(self.regions) // BITS))
+
+    def _build(self) -> None:
+        """The GPU table from self.regions; membership arrays and counts grow to fit (their values are kept)."""
+        d, rs = self.device, self.regions
+        assert len(rs) > 0, "at least one region"
+        assert len({r.name for r in rs}) == len(rs), "region names must be unique"
+        shape, geom, starts, counts, edges = [], [], [], [], []
         for r in rs:
             assert r.deliver in _DELIVER, f"region {r.name}: deliver must be None, 'count' or 'remove'"
+            kind, g = r.geometry()
+            shape.append(PRIMITIVES[kind])
+            starts.append(len(edges))
+            if kind == "polygon":
+                for ring in g:
+                    edges += [(*a, *b) for a, b in zip(ring, np.roll(ring, -1, 0))]
+                allv = np.concatenate(g)
+                geom.append((*allv.min(0), *allv.max(0)))
+            else:
+                geom.append(g if kind == "box" else (*g, 0.0))
+            counts.append(len(edges) - starts[-1])
+        tm = [-1 if r.types is None else int(sum(1 << int(x) for x in r.types)) for r in rs]
         t = RegionTable()
         t.n = len(rs)
-        t.shape = wp.array([BOX if r.box is not None else DISC for r in rs], dtype=int, device=d)
-        t.geom = wp.array(geom, dtype=wp.vec4, device=d)
+        t.words = self.words
+        t.shape = wp.array(shape, dtype=int, device=d)
+        t.geom = wp.array(np.array(geom, np.float32), dtype=wp.vec4, device=d)
         t.deliver = wp.array([_DELIVER[r.deliver] for r in rs], dtype=int, device=d)
         t.released = wp.array([int(r.released) for r in rs], dtype=int, device=d)
         t.type_mask = wp.array(tm, dtype=int, device=d)
+        t.edge_start = wp.array(starts, dtype=int, device=d)
+        t.edge_count = wp.array(counts, dtype=int, device=d)
+        t.edges = wp.array(np.array(edges or [(0.0, 0.0, 0.0, 0.0)], np.float32), dtype=wp.vec4, device=d)
         self.table = t
+        n, w = self.n, self.words
+        if getattr(self, "_words", None) != w:
+            for k in ("inside", "entered", "left"):
+                new = np.zeros((n, w), np.int32)
+                if getattr(self, "_words", None):
+                    new[:, : self._words] = getattr(self, k).numpy().reshape(n, self._words)
+                setattr(self, k, wp.array(new.reshape(-1), dtype=int, device=d))
+            self._words = w
+        if getattr(self, "counts", None) is None or len(self.counts) != len(rs):
+            c = np.zeros(len(rs), np.int32)
+            if getattr(self, "counts", None) is not None:
+                old = self.counts.numpy()
+                c[: min(len(old), len(rs))] = old[: len(rs)]
+            self.counts = wp.array(c, dtype=int, device=d)
+
+    def install(self, world) -> None:
+        d, n = world.cfg.device, world.n
+        self.device, self.n = d, n
+        self.counts = None
+        self._build()
+        self._changed = False
         tps = world.ticks_per_skill
         self.start_tick = -(-world.tick // tps) * tps  # the first skill period this extension runs in
         self.period_ticks, self.dt = tps, world.dt
         self.period = wp.zeros(1, dtype=int, device=d)
-        self.inside = wp.zeros(n, dtype=int, device=d)
-        self.entered = wp.zeros(n, dtype=int, device=d)
-        self.left = wp.zeros(n, dtype=int, device=d)
         self.last_held = wp.full(n, -1, dtype=int, device=d)
         self.last_age = wp.zeros(n, dtype=int, device=d)
         self._deliveries = wp.zeros(n, dtype=int, device=d)
         self.delivered_flag = wp.zeros(n, dtype=int, device=d)
-        self.counts = wp.zeros(len(rs), dtype=int, device=d)
         self.log_n = wp.zeros(1, dtype=int, device=d)
         self.log_i = wp.zeros((self.log_capacity, 5), dtype=int, device=d)
         self.log_f = wp.zeros((self.log_capacity, 2), dtype=float, device=d)
@@ -259,11 +408,14 @@ class Regions:
 
     def agents_in(self, name: str) -> np.ndarray:
         """Agents inside region `name` at the last skill period."""
-        return np.flatnonzero(self.inside.numpy() & (1 << self.index(name)))
+        w, b = divmod(self.index(name), BITS)
+        return np.flatnonzero(self.inside.numpy().reshape(self.n, -1)[:, w] & (1 << b))
 
     def membership(self) -> np.ndarray:
-        """(N,) bit masks: bit k set if the agent is in region k."""
-        return self.inside.numpy()
+        """Bit masks: bit k set if the agent is in region k; (N,) for up to 31 regions, else (N, words) with region k
+        in word k // 31, bit k % 31."""
+        m = self.inside.numpy()
+        return m if self.words == 1 else m.reshape(self.n, -1)
 
     def delivered(self, name: str | None = None):
         """Objects delivered to region `name` (or a dict over all delivering regions)."""
@@ -302,11 +454,13 @@ class Regions:
     def take_events(self) -> list[dict]:
         """Agents that entered or left a region, or were credited with a delivery, since the last call."""
         e, lft, dl = self.entered.numpy(), self.left.numpy(), self.delivered_flag.numpy()
+        e2, l2 = e.reshape(self.n, -1), lft.reshape(self.n, -1)
         out = []
         for k, r in enumerate(self.regions):
-            b = 1 << k
-            out += [{"agent": int(a), "region": r.name, "event": "entered"} for a in np.flatnonzero(e & b)]
-            out += [{"agent": int(a), "region": r.name, "event": "left"} for a in np.flatnonzero(lft & b)]
+            w, b = divmod(k, BITS)
+            b = 1 << b
+            out += [{"agent": int(a), "region": r.name, "event": "entered"} for a in np.flatnonzero(e2[:, w] & b)]
+            out += [{"agent": int(a), "region": r.name, "event": "left"} for a in np.flatnonzero(l2[:, w] & b)]
         out += [{"agent": int(a), "event": "delivered", "count": int(dl[a])} for a in np.flatnonzero(dl)]
         if np.any(e) or np.any(lft):
             self.entered.zero_()
@@ -329,10 +483,19 @@ class Regions:
     def state_dict(self) -> dict:
         """Host state: the collected log, the first skill period and the size of the per-object arrays. The device
         counters, flags and the deliveries not yet collected are GPU arrays, which the checkpoint saves."""
-        return {"log": list(self._log), "obj_n": self._obj_n, "start_tick": self.start_tick}
+        d = {"log": list(self._log), "obj_n": self._obj_n, "start_tick": self.start_tick}
+        if self._changed:  # regions added or replaced while running: the restoring code does not have them
+            d["regions"] = [asdict(r) for r in self.regions]
+        return d
 
     def load_layout(self, d: dict) -> None:
-        """Before the checkpoint's arrays are copied in: per-object arrays as large as when it was saved."""
+        """Before the checkpoint's arrays are copied in: the regions and per-object arrays as when it was saved."""
+        if "regions" in d:
+            self.regions = [Region(**{**r, "center": tuple(r["center"]),
+                                      "box": None if r["box"] is None else tuple(r["box"]),
+                                      "types": None if r["types"] is None else tuple(r["types"])}) for r in d["regions"]]
+            self._build()
+            self._changed = True
         n = int(d["obj_n"])
         if n != self._obj_n:
             self.done_at = wp.full(n, -1, dtype=int, device=self.device)

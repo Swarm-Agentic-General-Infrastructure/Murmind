@@ -34,16 +34,40 @@ ObjectsView); the built-in manipulation skills are grasp, release, push, carry_t
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Callable
 
 import numpy as np
 import warp as wp
 
+from murmind import registry
 from murmind.grid import Grid, GridView, grid_bucket, grid_coord, grid_end
 from murmind.sensors.contact import touch
 
 DISC = 0
 BOX = 1
-SHAPES = {"disc": DISC, "box": BOX}
+PRIMITIVES = {"disc": DISC, "box": BOX}
+
+
+@dataclass
+class ObjectShape:
+    """A named object shape for world.add_objects(shape=name), registered under the kind "object_shape" of
+    murmind.registry. Contacts, grasping and sensing know two geometries, the disc and the oriented box
+    (`primitive`); a shape gives the size of that primitive from its own options (`size`, called as
+    size(radius, size, **shape_args) -> (k, 2) half extents, (r, r) for a disc) and may give its own moment of inertia
+    (`inertia(mass, half_extents) -> (k,)`, e.g. for a hollow body). Other contact geometries need a change in
+    this module."""
+
+    name: str
+    primitive: str = "disc"
+    size: Callable | None = None
+    inertia: Callable | None = None
+    description: str = ""
+
+
+for _s in (ObjectShape("disc", "disc", description="a solid disc of `radius`"),
+           ObjectShape("box", "box", description="a solid oriented box of half extents `size`")):
+    registry.register("object_shape", _s.name, _s, description=_s.description)
+SHAPES = registry.view("object_shape")  # name -> ObjectShape
 
 
 @dataclass
@@ -458,6 +482,13 @@ def object_integrate(ob: ObjectsView, mass: wp.array(dtype=float), inertia: wp.a
 
 
 # ---- host side ----------------------------------------------------------------------------------
+def _primitive(s) -> int:
+    """GPU shape code of a primitive name, a registered shape name or a code."""
+    if isinstance(s, str):
+        return PRIMITIVES[s] if s in PRIMITIVES else PRIMITIVES[registry.get("object_shape", s).primitive]
+    return int(s)
+
+
 def _col(v, n: int, dtype, width: int | None = None) -> np.ndarray:
     a = np.asarray(v, dtype)
     shape = (n,) if width is None else (n, width)
@@ -519,7 +550,7 @@ class Objects:
         return self._view
 
     def add(self, pos, shape="disc", radius=0.2, size=None, mass=1.0, friction=0.5, damping=1.0, angle=0.0,
-            fixed=False, type_id=0) -> np.ndarray:
+            fixed=False, type_id=0, shape_args: dict | None = None) -> np.ndarray:
         pos = np.asarray(pos, np.float32).reshape(-1, 2)
         k = len(pos)
         if k == 0:
@@ -533,8 +564,18 @@ class Objects:
             self._alloc(cap)
             free = np.flatnonzero(self.alive.numpy() == 0)
         ids = free[:k]
-        shp = _col([SHAPES[s] if isinstance(s, str) else int(s) for s in np.atleast_1d(shape)] if not isinstance(shape, str)
-                   else SHAPES[shape], k, np.int32)
+        spec = None
+        if isinstance(shape, str) and shape not in PRIMITIVES:  # a registered shape
+            spec = registry.get("object_shape", shape)
+            if spec.primitive not in PRIMITIVES:
+                raise ValueError(f"object shape {shape!r}: primitive must be one of {list(PRIMITIVES)}")
+            if spec.size is not None:
+                size = np.asarray(spec.size(radius, size, **(shape_args or {})), np.float32)
+            shape = spec.primitive
+        elif shape_args:
+            raise ValueError(f"shape_args are for registered shapes; {shape!r} takes radius or size")
+        shp = _col([_primitive(s) for s in np.atleast_1d(shape)] if not isinstance(shape, str)
+                   else PRIMITIVES[shape], k, np.int32)
         if size is None:
             sz = np.repeat(_col(radius, k, np.float32)[:, None], 2, 1)
         else:
@@ -542,7 +583,10 @@ class Objects:
             disc = shp == DISC
             sz[disc, 1] = sz[disc, 0]
         m = _col(mass, k, np.float32)
-        inertia = np.where(shp == DISC, 0.5 * m * sz[:, 0] ** 2, m * (sz[:, 0] ** 2 + sz[:, 1] ** 2) / 3.0)
+        if spec is not None and spec.inertia is not None:
+            inertia = _col(np.asarray(spec.inertia(m, sz), np.float32), k, np.float32)
+        else:
+            inertia = np.where(shp == DISC, 0.5 * m * sz[:, 0] ** 2, m * (sz[:, 0] ** 2 + sz[:, 1] ** 2) / 3.0)
         bound = np.where(shp == DISC, sz[:, 0], np.hypot(sz[:, 0], sz[:, 1]))
         p3 = np.zeros((k, 3), np.float32)
         p3[:, :2] = pos

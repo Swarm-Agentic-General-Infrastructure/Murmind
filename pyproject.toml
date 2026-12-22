@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "murmind"
-version = "0.0.1"
+dynamic = ["version"]  # from murmind.__version__
 description = "Large-scale embodied swarm simulation, powered by foundation models"
 readme = "README.md"
 license = "Apache-2.0"
@@ -20,6 +20,9 @@ viz = ["pillow", "scipy", "rerun-sdk>=0.23"]
 
 [project.scripts]
 murmind = "murmind.cli:main"
+
+[tool.setuptools.dynamic]
+version = {attr = "murmind.__version__"}
 
 [tool.setuptools.packages.find]
 include = ["murmind*"]

@@ -203,7 +203,7 @@ class DecisionLog:
 
     def _local(self, a: int) -> dict:
         cog = self.cog
-        s = cog._full_state()
+        s = cog.world_state()
         m = {"x": float(s["pos"][a][0]), "y": float(s["pos"][a][1]), "neighbors": int(cog.s_count[a])}
         if self.metrics is not None:
             m.update(self.metrics(cog, a))

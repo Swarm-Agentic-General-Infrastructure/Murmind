@@ -86,7 +86,7 @@ def forage_episode(minutes: float, n0: int = 2000, half: float = 50.0):
         reader = open(births)
 
         def sample():
-            life._log.flush()
+            life.flush()
             for line in reader:  # births in order: a child belongs to its parent's lineage
                 b = json.loads(line)
                 lineage[b["child"]] = lineage[b["parent"]]
@@ -231,7 +231,7 @@ def informed_episode(seconds: float, n: int = 500, models: int = 60, log_dir: st
         log = None
         if log_dir:
             def progress(cog, k):  # outcome label only (observer side); never in the model input
-                return {"to_goal": -float(np.linalg.norm(cog._full_state()["pos"][k] - goal))}
+                return {"to_goal": -float(np.linalg.norm(cog.world_state()["pos"][k] - goal))}
             log = DecisionLog(os.path.join(log_dir, f"informed_s{seed}.jsonl"), metrics=progress, meta={"scene": scene})
         playbooks = [s for s in skills if s in skillkit.PLAYBOOKS]  # the arm's playbook, if any, is offered
         cog = Cognition(world, [(ids, ctrl)], CognitionConfig(heartbeat=scene.get("heartbeat_s", 30.0),

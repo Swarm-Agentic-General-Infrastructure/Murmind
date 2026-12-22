@@ -97,7 +97,8 @@ def cmd_info(a) -> None:
     if rec.n_objects:
         print(f"  {rec.n_objects} object slots (obj_* fields)")
     for r in rec.regions:
-        geom = f"box {r['box']}" if r["shape"] == "box" else f"disc at {r['center']} radius {r['radius']:g}"
+        geom = f"box {r['box']}" if r["shape"] == "box" else f"disc at {r['center']} radius {r['radius']:g}" \
+            if r["shape"] == "disc" else f"polygon, {len(r['rings'])} ring(s), bounds {r['box']}"
         print(f"  region {r['name']}: {geom}" + (f", delivers ({r['deliver']})" if r.get("deliver") else ""))
     traits = rec.meta.get("info", {}).get("traits")
     if traits:

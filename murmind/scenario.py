@@ -146,7 +146,8 @@ class Placement:
 class ObjectSet:
     count: int = _doc(doc="objects in this set")
     name: str | None = _doc(None, "default objects<k>; run.objects[name] holds their indices")
-    shape: str = _doc("disc", "disc | box")
+    shape: str = _doc("disc", "disc | box | a registered object shape (kind object_shape)")
+    shape_args: dict = _doc(doc="options of a registered object shape", factory=dict)
     radius: float | list = _doc(0.2, "disc radius [m] (one value or one per object)")
     size: list | None = _doc(None, "box half extents [hx, hy] (or one pair per object)")
     mass: float | list = _doc(1.0, "[kg]")
@@ -160,10 +161,13 @@ class ObjectSet:
 
 @dataclass
 class RegionArea:
-    name: str = _doc(doc="unique; at most 31 regions")
+    name: str = _doc(doc="unique")
     center: list = _doc(doc="disc center [x, y]", factory=lambda: [0.0, 0.0])
     radius: float = _doc(1.0, "disc radius [m]")
     box: list | None = _doc(None, "[x0, y0, x1, y1]: a box instead of a disc")
+    polygon: list | None = _doc(None, "[[x, y], ...], or a list of such rings (even-odd rule: inner rings are holes)")
+    shape: str | None = _doc(None, "a registered region shape (kind region_shape), with its options in args")
+    args: dict = _doc(doc="options of a registered region shape", factory=dict)
     deliver: str | None = _doc(None, "null | count (count objects that enter) | remove (count and remove them)")
     released: bool = _doc(False, "deliver only objects nobody holds")
     types: list | None = _doc(None, "object types delivered (default all)")
@@ -260,7 +264,10 @@ class Cognition:
     max_speed: float = 1.0
     skill_defaults: dict = _doc(doc="skill -> parameters used when a model omits them", factory=dict)
     observe_sensors: list = _doc(doc="sensors whose readings go into observations", factory=list)
-    events: list = _doc(doc="wake sources (kind event: regions, object_seen, ...), in order; each gets run", factory=list)
+    events: list = _doc(doc="wake sources (kind event: regions, object_seen, ...), in order; each gets run; `kind`: the "
+                            "event kind they raise (default sensed)", factory=list)
+    event_kinds: list = _doc(doc="event kinds to define: names, or {name, priority, description} "
+                                 "(murmind.agents.event_kind)", factory=list)
     offer: dict | None = _doc(None, "skills offered per decision: {call: ...} or {ref: ...}, fn(agent, obs, event) -> "
                                     "names; default every tool, or the agent's library (libraries)")
     playbooks: str = _doc("full", "offered playbooks: full (their text) | progressive (read_skill on request)")
@@ -269,7 +276,16 @@ class Cognition:
 
 @dataclass
 class Lifecycle:
-    genome: str | dict = _doc("forage", "'forage' or {call: 'module:fn', ...} returning an evolution.Genome")
+    genome: str | dict = _doc("forage", "'forage', 'declared' (the skill's declared parameters and bounds), "
+                                        "{sigma_scale, fixed, bounds} (the same with options) or {call: 'module:fn', ...} "
+                                        "returning an evolution.Genome")
+    genomes: dict | None = _doc(None, "one genome per skill for a population running several skills: {skill: genome "
+                                      "as above}")
+    ready: str | dict | None = _doc(None, "reproduction rule (default energy >= reproduce_at): {attribute, at_least}, "
+                                          "'module:fn' or {call: ...} / {ref: ...}: fn(world) -> (N,) bool")
+    offspring_skill: str | dict | None = _doc(None, "the children's skill (default `skill`): 'inherit' (the parent's), "
+                                                    "'module:fn' or {call: ...} / {ref: ...}: fn(world, parents, rng) -> "
+                                                    "skill per child")
     skill: str = "forage"
     reproduce_at: float = 4.0
     birth_radius: float = 0.6
@@ -1043,6 +1059,14 @@ def _validate(sc: Scenario) -> None:
         _validate_cognition(sc, s.cognition)
     if s.lifecycle is not None:
         _skill(s.lifecycle.skill, "lifecycle.skill")
+        lc = s.lifecycle
+        for k in lc.genomes or {}:
+            _skill(k, f"lifecycle.genomes.{k}")
+        if isinstance(lc.ready, dict) and not ({"call", "ref"} & set(lc.ready)):
+            if set(lc.ready) != {"attribute", "at_least"}:
+                raise ScenarioError("lifecycle.ready: expected {attribute, at_least}, 'module:fn', {call: ...} or {ref: ...}")
+        if isinstance(lc.offspring_skill, dict) and not ({"call", "ref"} & set(lc.offspring_skill)):
+            raise ScenarioError("lifecycle.offspring_skill: expected 'inherit', 'module:fn', {call: ...} or {ref: ...}")
     _validate_learning(sc)
     for j, h in enumerate(s.hooks):
         _hook_target(sc, h, f"hooks.{j}")
@@ -1099,6 +1123,8 @@ def _validate_world_parts(sc: Scenario) -> None:
         p = f"objects.{j}"
         if o.shape not in SHAPES:
             raise ScenarioError(f"{p}.shape: {o.shape!r}{_hint(o.shape, list(SHAPES))}")
+        if o.shape_args and o.shape in ("disc", "box"):
+            raise ScenarioError(f"{p}.shape_args: for registered shapes; {o.shape} takes radius or size")
         if o.shape == "box" and o.size is None:
             raise ScenarioError(f"{p}.size: a box needs size [hx, hy]")
         if o.count < 0:
@@ -1112,8 +1138,8 @@ def _validate_world_parts(sc: Scenario) -> None:
         _check_options(ObjectConfig, s.object_config, "object_config")
     if s.regions is not None:
         areas = s.regions.areas
-        if not 1 <= len(areas) <= 31:
-            raise ScenarioError("regions: between 1 and 31 regions")
+        if not areas:
+            raise ScenarioError("regions: at least one region")
         names = set()
         for j, a in enumerate(areas):
             if a.name in names:
@@ -1123,6 +1149,15 @@ def _validate_world_parts(sc: Scenario) -> None:
                 raise ScenarioError(f"regions.areas.{j}.deliver: {a.deliver!r}{_hint(a.deliver, ['count', 'remove'])}")
             if a.box is not None and len(a.box) != 4:
                 raise ScenarioError(f"regions.areas.{j}.box: expected [x0, y0, x1, y1]")
+            if a.shape is not None:
+                _lookup("region_shape", a.shape, f"regions.areas.{j}.shape")
+            from murmind.regions import Region
+
+            try:
+                Region(a.name, tuple(a.center), a.radius, None if a.box is None else tuple(a.box), polygon=a.polygon,
+                       shape=a.shape, args=dict(a.args)).geometry()
+            except Exception as e:  # noqa: BLE001
+                raise ScenarioError(f"regions.areas.{j}: {e}") from None
     for j, e in enumerate(s.extensions):
         c = _check(Component, e, f"extensions.{j}")
         if c.type == "regions":
@@ -1166,6 +1201,24 @@ def _validate_backend(sc: Scenario, b: Component, path: str) -> None:
             raise ScenarioError(f"{path}.latency: no decision log {sc.path(spec[1]['path'])}")
 
 
+def _event_kinds(cs: Cognition, define: bool = False) -> set:
+    """Names of the event kinds known to this scenario: defined ones and those in cognition.event_kinds."""
+    from murmind.agents import EventKind, event_kind
+
+    names = {k.name for k in EventKind}
+    for j, d in enumerate(cs.event_kinds):
+        d = {"name": d} if isinstance(d, str) else d
+        if not isinstance(d, dict) or set(d) - {"name", "priority", "description"} or "name" not in d:
+            raise ScenarioError(f"cognition.event_kinds.{j}: expected a name or {{name, priority, description}}")
+        if define:
+            try:
+                event_kind(d["name"], d.get("priority"), d.get("description", ""))
+            except ValueError as e:
+                raise ScenarioError(f"cognition.event_kinds.{j}: {e}") from None
+        names.add(str(d["name"]).upper())
+    return names
+
+
 def _validate_cognition(sc: Scenario, cs: Cognition) -> None:
     if isinstance(cs.channel, dict) and "type" in cs.channel:
         c = _check(Component, cs.channel, "cognition.channel")
@@ -1177,9 +1230,14 @@ def _validate_cognition(sc: Scenario, cs: Cognition) -> None:
                 raise ScenarioError(f"cognition.log: unknown key {k!r}{_hint(k, ['path', 'observations', 'outcomes', 'meta'])}")
     if cs.playbooks not in ("full", "progressive"):
         raise ScenarioError(f"cognition.playbooks: {cs.playbooks!r}{_hint(cs.playbooks, ['full', 'progressive'])}")
+    kinds = _event_kinds(cs)
     for j, e in enumerate(cs.events):
         c = _check(Component, e, f"cognition.events.{j}")
-        _check_options(_lookup("event", c.type, f"cognition.events.{j}.type"), c.options, f"cognition.events.{j}", ("run",))
+        opts = dict(c.options)
+        k = opts.pop("kind", None)
+        if k is not None and str(k).upper() not in kinds:
+            raise ScenarioError(f"cognition.events.{j}.kind: {k!r}{_hint(str(k).upper(), sorted(kinds))}")
+        _check_options(_lookup("event", c.type, f"cognition.events.{j}.type"), opts, f"cognition.events.{j}", ("run",))
         if c.type in ("regions",) and sc.spec.regions is None:
             raise ScenarioError(f"cognition.events.{j}: the regions event source needs a regions section")
     if cs.offer is not None:
@@ -1505,7 +1563,7 @@ class Run:
             params = g.skill.params if isinstance(g.skill, SkillRef) else None
             if params == "genome" or (isinstance(params, dict) and "sample" in params):  # 2. initial parameters
                 if params == "genome":
-                    traits = self._genome(sc).random(alive, rng)
+                    traits = self._genome(sc, g.skill.name).random(alive, rng)
                 else:
                     pool = np.load(sc.path(params["sample"]))[params.get("key", "params")]
                     traits = pool[rng.integers(0, len(pool), alive)]
@@ -1614,13 +1672,15 @@ class Run:
                 size = None if o.size is None else np.asarray(o.size, float)
                 self.objects[o.name or f"objects{j}"] = world.add_objects(
                     xy, shape=o.shape, radius=col(o.radius), size=size, mass=col(o.mass), friction=col(o.friction),
-                    damping=col(o.damping), angle=col(o.angle), fixed=o.fixed, type_id=col(o.type_id), config=cfg)
+                    damping=col(o.damping), angle=col(o.angle), fixed=o.fixed, type_id=col(o.type_id), config=cfg,
+                    **({"shape_args": o.shape_args} if o.shape_args else {}))
         self.regions = None
         if s.regions is not None:
             from murmind.regions import Region, Regions
 
             rs = [Region(a.name, tuple(a.center), a.radius, None if a.box is None else tuple(a.box), a.deliver, a.released,
-                         None if a.types is None else tuple(a.types)) for a in s.regions.areas]
+                         None if a.types is None else tuple(a.types), polygon=a.polygon, shape=a.shape, args=dict(a.args))
+                  for a in s.regions.areas]
             self.regions = world.use(Regions(rs, credit_window=s.regions.credit_window,
                                              log_capacity=s.regions.log_capacity))
         self.extensions = []
@@ -1654,33 +1714,62 @@ class Run:
                 self.world.add_field(name, FieldGrid.arena(half, f.cell), v, writable=f.writable,
                                      description=f.description)
 
-    def _genome(self, sc: Scenario):
-        from murmind.evolution import forage_genome
-
-        g = sc.spec.lifecycle.genome
+    def _genome(self, sc: Scenario, skill=None):
+        """The lifecycle's genome; with `genomes`, the genome of `skill` (when it has one)."""
+        lc = sc.spec.lifecycle
         if not hasattr(self, "genome"):
-            if g == "forage":
-                self.genome = forage_genome()
-            elif isinstance(g, dict):
-                self.genome = _resolve_options(sc, {"g": g}, self.rng)["g"]
+            if lc.genomes:
+                self.genome = {k: self._make_genome(sc, g, k, f"lifecycle.genomes.{k}") for k, g in lc.genomes.items()}
             else:
-                self.genome = _import(g, "lifecycle.genome", sc.base_dir)()
+                self.genome = self._make_genome(sc, lc.genome, lc.skill, "lifecycle.genome")
+        if isinstance(self.genome, dict):
+            from murmind import skillkit
+
+            sid = skillkit.get(skill if skill is not None else lc.skill).runs.id
+            for k, g in self.genome.items():
+                if skillkit.get(k).runs.id == sid:
+                    return g
+            raise ScenarioError(f"lifecycle.genomes: no genome for skill {skillkit.name_of(sid)!r}")
         return self.genome
 
+    def _make_genome(self, sc: Scenario, g, skill, path: str):
+        from murmind.evolution import Genome, forage_genome
+
+        if g == "forage":
+            return forage_genome()
+        half = sc.spec.world.get("half_size")
+        if g == "declared":
+            return Genome.for_skill(skill, half_size=half)
+        if isinstance(g, dict) and not ({"call", "ref"} & set(g)):
+            return Genome.for_skill(skill, half_size=half, **g)
+        if isinstance(g, dict):
+            return _resolve_options(sc, {"g": g}, self.rng)["g"]
+        return _import(g, path, sc.base_dir)()
+
     def _lifecycle(self, sc: Scenario):
-        from murmind.evolution import Lifecycle
+        from murmind.evolution import Lifecycle, at_least
 
         lc = sc.spec.lifecycle
-        rep = lc.reproduce
-        if isinstance(rep, str):
-            rep = _import(rep, "lifecycle.reproduce", sc.base_dir)
-        elif isinstance(rep, dict):
-            rep = _resolve_options(sc, {"r": rep}, self.rng)["r"]
+
+        def fn(v, path):
+            if isinstance(v, str):
+                return _import(v, path, sc.base_dir)
+            if isinstance(v, dict):
+                return _resolve_options(sc, {"r": v}, self.rng)["r"]
+            return v
+
+        rep = fn(lc.reproduce, "lifecycle.reproduce")
+        ready = at_least(lc.ready["attribute"], lc.ready["at_least"]) if isinstance(lc.ready, dict) and \
+            "attribute" in lc.ready else fn(lc.ready, "lifecycle.ready")
+        off = lc.offspring_skill if lc.offspring_skill in (None, "inherit") else fn(lc.offspring_skill,
+                                                                                    "lifecycle.offspring_skill")
         log = None
         if lc.log and self.write:
             log = self._file("births.jsonl" if lc.log is True else lc.log)
-        return Lifecycle(self.world, self._genome(sc), skill=self._skillkit_id(lc.skill), reproduce_at=lc.reproduce_at,
-                         birth_radius=lc.birth_radius, rate_hz=lc.rate_hz, reproduce=rep, log_path=log, seed=self.seed)
+        self._genome(sc)
+        return Lifecycle(self.world, self.genome, skill=self._skillkit_id(lc.skill), reproduce_at=lc.reproduce_at,
+                         birth_radius=lc.birth_radius, rate_hz=lc.rate_hz, reproduce=rep, log_path=log, seed=self.seed,
+                         ready=ready, offspring_skill=off)
 
     @staticmethod
     def _skillkit_id(name):
@@ -1812,10 +1901,19 @@ class Run:
                                          max_speed=cs.max_speed, skill_defaults=cs.skill_defaults, sensors=obs or None,
                                          log=dlog, offer=offer)
         self.decision_log = cog.log
+        from murmind.agents import EventKind
+
+        _event_kinds(cs, define=True)
         for e in cs.events:
             c = _check(Component, e, "event")
             fn = registry.get("event", c.type)
-            cog.add_event_source(fn(**_with_injected(fn, _resolve_options(sc, c.options, self.rng, self), run=self)))
+            opts = dict(c.options)
+            kind = opts.pop("kind", None)
+            src = fn(**_with_injected(fn, _resolve_options(sc, opts, self.rng, self), run=self))
+            if kind is None:
+                cog.add_event_source(src)
+            else:
+                cog.add_event_source(src, EventKind[str(kind).upper()])
         for ids, mem in plan["memory"]:
             for i in ids:
                 cog.memory[i].update(copy.deepcopy(mem))
