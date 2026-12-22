@@ -10,6 +10,8 @@
 
 **Large-scale agent-based simulator for embodied swarms with foundation-model-based controllers**
 
+**[Website](https://swarm-agentic-general-infrastructure.github.io/Murmind-website/)** · **[Documentation](https://swarm-agentic-general-infrastructure.github.io/Murmind-website/docs/)**
+
 > *To scale is to coordinate. Collective intelligence emerges from interaction.*
 
 Murmind is the simulation platform for building intelligent robot swarms.
