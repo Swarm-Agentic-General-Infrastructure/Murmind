@@ -16,6 +16,7 @@ usd = ["usd-core"]
 rerun = ["rerun-sdk>=0.23"]
 yaml = ["pyyaml>=5.1"]
 rl = ["torch"]  # zero-copy tensors in murmind.rl (numpy otherwise)
+viz = ["pillow", "scipy", "rerun-sdk>=0.23"]
 
 [project.scripts]
 murmind = "murmind.cli:main"

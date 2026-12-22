@@ -10,12 +10,15 @@ File layout (`.mrec`, an uncompressed zip so it can be appended to while the run
     static/<name>.npy         per-agent constants: radius, mass, type_id, sense_radius, k_nearest
     frames/<chunk>/<field>.npy  K consecutive frames, field arrays shaped (K, N, ...)
     frames/<chunk>/time.npy     (K,) simulated time of each frame
+    maps/<field>/<k>.npy      optional snapshots of world fields (resources, ...), every m-th frame
     index.json                frame count and chunk table, written at close
 
 If a run dies before `close()`, the reader rebuilds the index from the chunks on disk.
 
 Besides the built-in fields below, any agent attribute of the world (World.add_attribute) can be
 recorded by its name; the attributes with `record=True` are recorded unless `fields` is given.
+World fields (murmind.fields) are recorded as snapshots with `maps=("resource",)`, every
+`map_every`-th frame, for heat maps in murmind.viz; `Recording.map_at(name, t)` reads them back.
 """
 
 from __future__ import annotations
@@ -66,9 +69,11 @@ class Recorder:
     """
 
     def __init__(self, world, path: str | Path, fps: float = 25.0, fields=None,
-                 chunk_frames: int = 64, info: dict | None = None, extra: dict | None = None):
+                 chunk_frames: int = 64, info: dict | None = None, extra: dict | None = None,
+                 maps=(), map_every: int = 1):
         """fields: built-in fields and attribute names; default DEFAULT_FIELDS and the attributes with record=True.
-        extra: additional per-agent fields, name -> (callable returning an (N, ...) array, dtype)."""
+        extra: additional per-agent fields, name -> (callable returning an (N, ...) array, dtype).
+        maps: names of world fields to snapshot (float16) every `map_every` frames."""
         attrs = getattr(world, "attr", {})
         if fields is None:
             fields = DEFAULT_FIELDS + tuple(k for k in attrs if attrs.specs[k].record and k not in DEFAULT_FIELDS)
@@ -85,6 +90,11 @@ class Recorder:
         self._times: list[float] = []
         self._chunks: list[dict] = []
         self.n_frames = 0
+        wf = getattr(world, "fields", {})
+        unknown = set(maps) - set(wf)
+        assert not unknown, f"unknown world fields {unknown}; available {list(wf)}"
+        self.maps, self.map_every = tuple(maps), max(1, int(map_every))
+        self._map_times: dict[str, list[float]] = {m: [] for m in self.maps}
 
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._zf = zipfile.ZipFile(self.path, "w", zipfile.ZIP_STORED, allowZip64=True)
@@ -95,6 +105,10 @@ class Recorder:
             "environment": {"boxes": world.env.boxes.tolist(), "active": world.env.active.tolist()},
             "static": list(STATIC), "info": info or {},
         }
+        if self.maps:
+            meta["maps"] = {m: {"origin": list(wf[m].grid.origin), "cell": wf[m].grid.cell, "shape": list(wf[m].shape),
+                                "every": self.map_every}
+                            for m in self.maps}
         self._zf.writestr("meta.json", json.dumps(meta, indent=1))
         for name in STATIC:
             a = getattr(world, name)
@@ -127,6 +141,11 @@ class Recorder:
         for f in self.fields:
             fn = self.extra[f][0] if f in self.extra else get.get(f) or w.attr[f].numpy
             self._buf[f].append(np.asarray(fn()).astype(self._dtype(f)))
+        if self.n_frames % self.map_every == 0:
+            for m in self.maps:
+                k = len(self._map_times[m])
+                self._zf.writestr(f"maps/{m}/{k:06d}.npy", _npy_bytes(w.fields[m].numpy().astype(np.float16)))
+                self._map_times[m].append(w.time)
         self._times.append(w.time)
         self.n_frames += 1
         if len(self._times) >= self.chunk_frames:
@@ -149,7 +168,10 @@ class Recorder:
             return
         self._flush()
         events = [e for e in self.world.events if e["time"] >= self._t0]
-        self._zf.writestr("index.json", json.dumps({"n_frames": self.n_frames, "chunks": self._chunks, "events": events}))
+        index = {"n_frames": self.n_frames, "chunks": self._chunks, "events": events}
+        if self.maps:
+            index["maps"] = self._map_times
+        self._zf.writestr("index.json", json.dumps(index))
         self._zf.close()
         self._zf = None
         self.world.detach(self)
@@ -174,10 +196,13 @@ class Recording:
         self.fields = tuple(self.meta["fields"])
         self.static = {s: _npy_load(self._zf, f"static/{s}.npy") for s in self.meta["static"]}
         self.events: list[dict] = []
+        self.maps: dict[str, dict] = self.meta.get("maps", {})
+        self._map_times: dict[str, np.ndarray] = {}
         if "index.json" in names:
             index = json.loads(self._zf.read("index.json"))
             self._chunks = index["chunks"]
             self.events = index.get("events", [])
+            self._map_times = {m: np.asarray(v, np.float64) for m, v in index.get("maps", {}).items()}
         else:  # unfinished run: rebuild the index from the chunks that made it to disk
             self._chunks, start = [], 0
             ids = sorted({n.split("/")[1] for n in names if n.startswith("frames/") and n.endswith("/time.npy")})
@@ -186,6 +211,11 @@ class Recording:
                 self._chunks.append({"start": start, "count": k})
                 start += k
         self.n_frames = sum(c["count"] for c in self._chunks)
+        for m in self.maps:
+            if m not in self._map_times:  # unfinished run: snapshots have no times, they follow the frames
+                k = sum(1 for n in names if n.startswith(f"maps/{m}/"))
+                every = self.meta["maps"][m].get("every", 1)
+                self._map_times[m] = self.times()[::every][:k] if k else np.zeros(0)
         self._cached: tuple[int, dict] | None = None
 
     @property
@@ -211,6 +241,13 @@ class Recording:
             if e["type"] == "box_active" and e["time"] <= t:
                 a[e["index"]] = e["active"]
         return a
+
+    def map_at(self, name: str, t: float) -> tuple[np.ndarray, dict]:
+        """The latest snapshot of world field `name` at or before simulated time t, and its grid
+        {"origin", "cell", "shape"}."""
+        ts = self._map_times[name]
+        k = int(np.clip(np.searchsorted(ts, t + 1e-9, "right") - 1, 0, len(ts) - 1))
+        return _npy_load(self._zf, f"maps/{name}/{k:06d}.npy"), self.maps[name]
 
     def chunk(self, c: int) -> dict[str, np.ndarray]:
         if self._cached is None or self._cached[0] != c:
