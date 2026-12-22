@@ -13,6 +13,7 @@ world's list that the built-in skills read, so their behavior feels the sensor's
 
 from __future__ import annotations
 
+import numpy as np
 import warp as wp
 
 from murmind.grid import GridView, grid_bucket, grid_coord, grid_end
@@ -127,3 +128,16 @@ class Neighbors(Sensor):
                                       int(self.occlude_boxes), int(self.occlude_agents), box_index(w), self.range_noise, self.bearing_noise, int(self.override), self._dist,
                                       o["ids"], o["range"], o["bearing"], o["heading"], o["count"], w.nbr, w.nbr_dist,
                                       w.nbr_count])]
+
+    def describe(self, i: int, type_names: dict | None = None) -> list[dict]:
+        """Agent i's visible neighbors, nearest first, e.g. for a prompt (cognition.localize turns ids into handles)."""
+        if not self.read("valid")[i]:
+            return []
+        out = []
+        for m in range(int(self.read("count")[i])):
+            j = int(self.read("ids")[i, m])
+            t = int(self.world.type_id[j])
+            out.append({"id": j, "type": (type_names or {}).get(t, t), "range": round(float(self.read("range")[i, m]), 2),
+                        "bearing_deg": round(float(np.degrees(self.read("bearing")[i, m])), 1),
+                        "heading_deg": round(float(np.degrees(self.read("heading")[i, m])), 1)})
+        return out

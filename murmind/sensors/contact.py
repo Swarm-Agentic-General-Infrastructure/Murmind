@@ -10,6 +10,7 @@ sensor the physics does not collect anything and its results are unchanged.
 
 from __future__ import annotations
 
+import numpy as np
 import warp as wp
 
 from murmind.sensors.base import GaussianNoise, Sensor, sensor_start
@@ -80,3 +81,14 @@ class Contact(Sensor):
     def ops(self, world) -> list:
         return [(_publish, self.n, [*self.args(), self.acc, self.n_sectors, self.noise.std, self.noise.rel,
                                     self.outputs["sector_force"], self.outputs["bumped"]])]
+
+    def describe(self, i: int, min_force: float = 0.0) -> list[dict]:
+        """Agent i's touches, e.g. for a prompt: whether it bumped, and each sector pressed harder than `min_force`
+        with its direction (body frame, counterclockwise from straight ahead)."""
+        if not self.read("valid")[i]:
+            return []
+        f = self.read("sector_force")[i]
+        step = 360.0 / self.n_sectors
+        touches = [{"bearing_deg": round(float((k * step + 180.0) % 360.0 - 180.0), 1), "force": round(float(f[k]), 2)}
+                   for k in range(self.n_sectors) if f[k] > min_force]
+        return [{"bumped": bool(self.read("bumped")[i]), "touches": touches}]

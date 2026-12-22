@@ -188,7 +188,8 @@ class Controller:
     type: str = _doc("model", "model | rule | a registered controller (kind controller; its options are the other "
                               "keys, and it gets run if it takes it)")
     backend: str | Component | None = _doc(None, "model: name in `backends` or a backend {type: mock|openai|function, ...}")
-    formatter: Component | None = _doc(None, "model: observation formatter (kind formatter: json, text, chat); default json")
+    formatter: Component | None = _doc(None, "model: observation formatter (kind formatter: json, text, chat); default "
+                                             "json; chat takes images: <sensor name> (e.g. an image_camera)")
     parser: Component | None = _doc(None, "model: decision parser (kind parser: json, tool_calls); default plain JSON")
     max_tokens: int = 128
     model: str | None = _doc(None, "model: which model of the backend")
@@ -1722,7 +1723,13 @@ class Run:
                     first = first or b
                     fc = c.formatter or Component("json")
                     ffn = registry.get("formatter", fc.type)
-                    fmt = ffn(**_with_injected(ffn, _resolve_options(sc, fc.options, self.rng, self), run=self))
+                    fopts = _resolve_options(sc, fc.options, self.rng, self)
+                    if isinstance(fopts.get("images"), str):  # a sensor name: its images (e.g. image_camera)
+                        if fopts["images"] not in self.sensors:
+                            raise ScenarioError(f"formatter images: no sensor {fopts['images']!r}"
+                                                f"{_hint(fopts['images'], sorted(self.sensors))}")
+                        fopts["images"] = self.sensors[fopts["images"]].images
+                    fmt = ffn(**_with_injected(ffn, fopts, run=self))
                     if c.parser is None:
                         parse = parse_json_decision
                     else:

@@ -117,6 +117,34 @@ class Lidar(Sensor):
                                                          self.fov, self.max_range, self.noise.std, self.noise.rel,
                                                          self.outputs["ranges"]])]
 
+    def describe(self, i: int, sectors: int = 8) -> list[dict]:
+        """Agent i's scan for a prompt: the nearest return in each of `sectors` directions (body frame,
+        counterclockwise from straight ahead), and the nearest overall."""
+        if not self.read("valid")[i]:
+            return []
+        r = self.read("ranges")[i]
+        a = np.degrees(self.angles())
+        a = (a + 180.0) % 360.0 - 180.0
+        if self.fov >= 2 * np.pi - 1e-6:
+            edges = (np.arange(sectors) * 360.0 / sectors)
+            sec = np.round(((a % 360.0) / (360.0 / sectors))).astype(int) % sectors
+            centers = (edges + 180.0) % 360.0 - 180.0
+        else:
+            lo, hi = -np.degrees(self.fov) / 2, np.degrees(self.fov) / 2
+            sectors = min(sectors, len(r))
+            w = (hi - lo) / sectors
+            sec = np.clip(((a - lo) / w).astype(int), 0, sectors - 1)
+            centers = lo + (np.arange(sectors) + 0.5) * w
+        out = []
+        for k in range(sectors):
+            m = sec == k
+            if m.any():
+                out.append({"bearing_deg": round(float(centers[k]), 1), "range": round(float(r[m].min()), 2),
+                            "clear": bool(r[m].min() >= self.max_range)})
+        j = int(np.argmin(r))
+        out.append({"nearest": True, "bearing_deg": round(float(a[j]), 1), "range": round(float(r[j]), 2)})
+        return out
+
     def _ops(self, w) -> list:
         return [(_scan, self.n * self.n_beams, [*self.args(), w.sense_grid.view, w.pos, w.heading, w.radius, w.max_radius,
                                  int(self.see_agents), box_index(w), w.cfg.half_size, self.n_beams,

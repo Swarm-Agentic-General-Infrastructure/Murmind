@@ -16,6 +16,11 @@ simulated time. Synchronous mode: the world pauses at each check until every ans
 Locality: observations hold only the agent's own state, its current neighbors (by local handle,
 never by global id), its inbox and its memory.
 
+Sensor readings enter observations through `sensors` (name -> fn(agent) -> list of dicts, e.g. a
+sensor's `describe`). Before the woken agents' observations are built, every mounted sensor with
+`prepare(ids)` gets them, so an on-demand sensor (murmind.sensors.ImageCamera) renders their
+images in one batch.
+
 Controllers are assigned per agent and can be switched while the world runs (`assign`); agents
 with different controllers and backends (rules, a mock model, remote models) run side by side.
 Decisions and their outcomes are recorded by a DecisionLog (murmind.records).
@@ -436,6 +441,9 @@ class Cognition:
         if not len(cand):
             return
         s = self._full_state()
+        for sensor in self.world.sensors.values():  # on-demand sensors (e.g. the image camera) render the woken in one batch
+            if hasattr(sensor, "prepare"):
+                sensor.prepare(cand)
         for a in cand:
             a = int(a)
             kind = EventKind(self.ev_kind[a])

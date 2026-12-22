@@ -152,3 +152,9 @@ class RangeBearing(Sensor):
         return [{"sender": int(self.read("sender")[i, m]), "range": float(self.read("range")[i, m]),
                  "bearing": float(self.read("bearing")[i, m]), "msg": self.read("msg")[i, m].tolist()}
                 for m in range(int(self.read("count")[i]))]
+
+    def describe(self, i: int, digits: int = 3) -> list[dict]:
+        """Agent i's received vectors, nearest sender first, e.g. for a prompt (cognition.localize turns the sender
+        into a handle)."""
+        return [{"sender": d["sender"], "range": round(d["range"], 2), "bearing_deg": round(float(np.degrees(d["bearing"])), 1),
+                 "msg": [round(x, digits) for x in d["msg"]]} for d in self.received(i)]

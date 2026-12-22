@@ -124,3 +124,18 @@ class Proprioception(Sensor):
         v = self.prev_vel.numpy()
         v[ids] = w.vel.numpy()[ids]
         self.prev_vel.assign(v)
+
+    def describe(self, i: int) -> list[dict]:
+        """Agent i's readings, e.g. for a prompt: odometry pose in its own start frame, body-frame velocity,
+        turn rate, acceleration and its own attributes."""
+        if not self.read("valid")[i]:
+            return []
+        o, v, a = self.read("odom")[i], self.read("vel")[i], self.read("accel")[i]
+        d = {"odom": {"x": round(float(o[0]), 2), "y": round(float(o[1]), 2), "yaw_deg": round(float(np.degrees(o[2])), 1)},
+             "vel": {"forward": round(float(v[0]), 3), "left": round(float(v[1]), 3)},
+             "yaw_rate_deg_s": round(float(np.degrees(self.read("yaw_rate")[i])), 1),
+             "accel": {"forward": round(float(a[0]), 3), "left": round(float(a[1]), 3)}}
+        if self.attributes:
+            x = self.read("attr")[i]
+            d["attributes"] = {k: round(float(x[c]), 3) for c, k in enumerate(self.attributes)}
+        return [d]
