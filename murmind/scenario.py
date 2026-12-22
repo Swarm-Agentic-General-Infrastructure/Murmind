@@ -180,7 +180,7 @@ class Group:
 @dataclass
 class Skills:
     presets: list = _doc(doc="skillkit.preset arguments: {name, base, values, description, expose}", factory=list)
-    composites: list = _doc(doc="skillkit.composite arguments: {name, steps, params, description}", factory=list)
+    composites: list = _doc(doc="skillkit.composite arguments: {name, steps, params, description}; a step may name a composite listed before it", factory=list)
     library: list = _doc(doc="skill library files (JSON lines, skillkit.save_library)", factory=list)
 
 

@@ -106,6 +106,8 @@ class Step:
     decision: int
     t0: float
     situation: dict | None = None
+    call: int | None = None  # for a step of a composite: the index of the composite call in its decision
+    composite_args: dict | None = None  # and that call's arguments, as the model gave them
 
 
 @dataclass
@@ -224,8 +226,12 @@ def from_log(path: str, scene: dict | None = None, success: Callable[[dict], boo
         u.params.append(o.get("params"))
         u.situations.append(sit)
         tr = traces.setdefault(o["agent"], Trace(o["agent"], src))
+        call, cargs = o.get("call"), None
+        if o.get("composite") and call is not None:
+            calls = (d.get("decision") or {}).get("skill_calls") or []
+            cargs = dict(calls[call].get("args") or {}) if call < len(calls) else None
         tr.steps.append(Step(o["skill"], o.get("args") or {}, o["status"], ok, float(o.get("duration", 0.0)),
-                             o.get("delta") or {}, o.get("composite"), o["id"], float(o.get("t0", 0.0)), sit))
+                             o.get("delta") or {}, o.get("composite"), o["id"], float(o.get("t0", 0.0)), sit, call, cargs))
         if o.get("composite"):
             comp_runs.setdefault((o["id"], o["agent"], o["composite"]), []).append(o)
     for (rid, _, name), rows in comp_runs.items():  # a composite call succeeds when none of its steps failed

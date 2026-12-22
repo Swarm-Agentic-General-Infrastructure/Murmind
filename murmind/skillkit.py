@@ -26,6 +26,12 @@ must still be locally visible), and `skill_schemas` gives the tool descriptions 
 Parameter presets and composite skills (sequences of skill calls) can be registered at any time,
 also while a world runs; they need no compilation.
 
+A step of a composite may itself be a composite (A = explore, pick_up; B = A, go_home, drop), up to
+MAX_DEPTH levels; a composite may not reach itself. Steps refer to skills by name and are resolved
+when a plan is expanded, so a newer version of a sub-skill registered under the same name is what
+runs. A step's timeout on a composite step bounds the whole sub-sequence (see expand_calls). A skill
+that registered composites use cannot be unregistered while they are there (see dependents).
+
 Playbooks are a fourth kind of entry, kept apart from the skills (PLAYBOOKS): guidance in natural
 language for model controllers on when and how to use the skills and messaging, as in the body of
 an Agent Skills SKILL.md. A playbook adds no motion primitive and is not a tool; it reaches the
@@ -174,7 +180,8 @@ class SkillSpec:
 @dataclass
 class Step:
     """One call of a composite skill. Args may refer to the composite's parameters as "$name".
-    The step ends when its skill is done; on timeout it moves on ("next") or wakes the controller ("wake")."""
+    The step ends when its skill is done; on timeout it moves on ("next") or wakes the controller ("wake"). When the
+    skill is a composite, the step ends when its last step does, and the timeout bounds all of its steps."""
 
     skill: str
     args: dict = field(default_factory=dict)
@@ -184,7 +191,7 @@ class Step:
 
 @dataclass
 class Composite:
-    """A skill made of other skills, run one after another on the CPU side (like a model's plan)."""
+    """A skill made of other skills (composites included), run one after another on the CPU side (like a model's plan)."""
 
     name: str
     steps: list[Step]
@@ -197,6 +204,7 @@ class Composite:
 
 REGISTRY: dict[str, SkillSpec | Composite] = {}  # registration order is the order models see
 _BY_ID: dict[int, SkillSpec] = {}
+MAX_DEPTH = 8  # composites within composites, at most this many levels
 
 
 def _param(v) -> Param:
@@ -305,10 +313,53 @@ def composite(name: str, steps: list[Step | dict], params: dict | None = None, d
     for s in st:
         assert s.on_timeout in ("wake", "next"), f"on_timeout must be 'wake' or 'next', got {s.on_timeout!r}"
         get(s.skill)
+    _check_nesting(name, st)
     c = Composite(name, st, {k: _param(v) for k, v in (params or {}).items()}, description,
                   name if tool is True else (tool or None), dict(meta or {}))
     _add(c)
     return c
+
+
+def _sub(s: Step):
+    """The registered skill a step names (looked up when used, so a newer version of it is what runs)."""
+    return get(s.skill)
+
+
+def _check_nesting(name: str, steps: list[Step]) -> None:
+    """A composite named `name` with these steps may not reach itself, nor nest deeper than MAX_DEPTH."""
+    def walk(st, path):
+        for s in st:
+            if s.skill == name:
+                raise SkillError(f"composite '{name}' would reach itself: {' -> '.join(path + [name])}")
+            try:
+                sub = _sub(s)
+            except SkillError:  # a step of a sub-composite whose skill was removed (unregister with force)
+                continue
+            if not isinstance(sub, Composite):
+                continue
+            if sub.name == name or sub.tool == name:
+                raise SkillError(f"composite '{name}' would reach itself: {' -> '.join(path + [name])}")
+            if len(path) >= MAX_DEPTH:
+                raise SkillError(f"composite '{name}' nests more than {MAX_DEPTH} levels: {' -> '.join(path + [sub.name])}")
+            walk(sub.steps, path + [sub.name])
+
+    walk(steps, [name])
+
+
+def dependents(name: str) -> list[str]:
+    """Registered composites that run `name` (directly or through other composites), in registration order."""
+    s = REGISTRY.get(name)
+    keys = {name} | ({s.tool} if s is not None and s.tool else set())
+    out, grew = [], True
+    while grew:
+        grew = False
+        for c in REGISTRY.values():
+            if isinstance(c, Composite) and c.name not in out and c.name != name \
+                    and any(st.skill in keys for st in c.steps):
+                out.append(c.name)
+                keys |= {c.name} | ({c.tool} if c.tool else set())
+                grew = True
+    return [k for k in REGISTRY if k in out]
 
 
 @dataclass
@@ -341,14 +392,20 @@ def playbooks(names=None) -> list[Playbook]:
     return [p for p in PLAYBOOKS.values() if names is None or p.name in names]
 
 
-def unregister(name: str) -> None:
-    """Remove a preset, composite or playbook (code skills stay, since agents may run them)."""
+def unregister(name: str, force: bool = False) -> None:
+    """Remove a preset, composite or playbook (code skills stay, since agents may run them). A skill that registered
+    composites use is not removed (SkillError naming them) unless `force`, which leaves those composites unable to
+    run until a skill of that name is registered again."""
     if name in PLAYBOOKS:
         del PLAYBOOKS[name]
         return
     s = REGISTRY.get(name)
     if isinstance(s, SkillSpec) and s.base is None:
         raise SkillError(f"'{name}' is a code skill and cannot be removed")
+    if s is not None and not force:
+        dep = dependents(name)
+        if dep:
+            raise SkillError(f"'{name}' is used by the composite skills {', '.join(dep)}; remove them first")
     REGISTRY.pop(name, None)
     registry.registry.unregister("skill", name)
 
@@ -575,34 +632,69 @@ def validate_call(name: str, args: dict | None, ctx, names=None) -> tuple[int, l
 
 
 def with_steps(names: list[str]) -> list[str]:
-    """Tool names plus the steps of the composite skills among them (what a plan made of them may run)."""
+    """Tool names plus the skills the composite skills among them run, through every level (what a plan made of
+    them may run)."""
     out = list(names)
+
+    def leaves(c: Composite, depth: int) -> None:
+        for st in c.steps:
+            sub = get(st.skill)
+            if isinstance(sub, Composite):
+                if depth >= MAX_DEPTH:
+                    raise SkillError(f"composite '{c.name}' nests more than {MAX_DEPTH} levels")
+                leaves(sub, depth + 1)
+            elif (sub.tool or sub.name) not in out:
+                out.append(sub.tool or sub.name)
+
     for n in names:
         s = REGISTRY.get(n) or next((x for x in REGISTRY.values() if x.tool == n), None)
         if isinstance(s, Composite):
-            for st in s.steps:
-                sub = get(st.skill)
-                if (sub.tool or sub.name) not in out:
-                    out.append(sub.tool or sub.name)
+            leaves(s, 1)
     return out
 
 
+def _composite_values(s: Composite, args) -> dict:
+    """A composite's parameter values from a call's arguments (checked against its ranges; defaults filled in)."""
+    args = args if isinstance(args, dict) else {}
+    num = lambda x, inf: x if isinstance(x, (int, float)) else inf  # noqa: E731
+    return {k: args.get(k, p.default) if p.kind in ("neighbor", "object") else
+            _num(args, k, num(p.default, None), num(p.low, -np.inf), num(p.high, np.inf)) for k, p in s.params.items()}
+
+
 def expand_calls(calls: list, make_call: Callable) -> list:
-    """Replace composite calls by their steps: make_call(skill, args, timeout, on_timeout) builds one call."""
+    """Replace composite calls by the calls of the skills they run, through every level of nesting:
+    make_call(skill, args, timeout, on_timeout) builds one call. Arguments "$name" are filled in from the
+    composite's parameters at each level.
+
+    A call that comes from a composite nested in another one carries `units`: one (unit, timeout, on_timeout)
+    per enclosing composite step, outermost first, where `unit` numbers that step's run within this expansion.
+    The timeout of such a step bounds its whole sub-sequence: when it is up, "next" skips the rest of the
+    sub-sequence and "wake" wakes the controller (murmind.cognition)."""
     out = []
+    unit = [0]
+
+    def expand(s: Composite, args, units: tuple, depth: int) -> None:
+        if depth > MAX_DEPTH:
+            raise SkillError(f"composite '{s.name}' nests more than {MAX_DEPTH} levels")
+        vals = _composite_values(s, args)
+        for st in s.steps:
+            a = {k: vals[v[1:]] if isinstance(v, str) and v.startswith("$") else v for k, v in st.args.items()}
+            sub = get(st.skill)
+            if isinstance(sub, Composite):
+                unit[0] += 1
+                expand(sub, a, units + ((unit[0], st.timeout, st.on_timeout),), depth + 1)
+                continue
+            c = make_call(sub.tool or sub.name, a, st.timeout, st.on_timeout)
+            if units:
+                c.units = units
+            out.append(c)
+
     for c in calls:
         s = REGISTRY.get(c.skill) or next((x for x in REGISTRY.values() if x.tool == c.skill), None)
         if not isinstance(s, Composite):
             out.append(c)
             continue
-        args = c.args if isinstance(c.args, dict) else {}
-        num = lambda x, inf: x if isinstance(x, (int, float)) else inf  # noqa: E731
-        vals = {k: args.get(k, p.default) if p.kind in ("neighbor", "object") else
-                _num(args, k, num(p.default, None), num(p.low, -np.inf), num(p.high, np.inf)) for k, p in s.params.items()}
-        for st in s.steps:
-            a = {k: vals[v[1:]] if isinstance(v, str) and v.startswith("$") else v for k, v in st.args.items()}
-            sub = get(st.skill)
-            out.append(make_call(sub.tool or sub.name, a, st.timeout, st.on_timeout))
+        expand(s, c.args, (), 1)
     return out
 
 
@@ -685,12 +777,47 @@ def from_dict(d: dict):
     return preset(**d)
 
 
+def dependency_order(rows: list, key: Callable = lambda d: d) -> list:
+    """Rows (anything `key` maps to a to_dict() dict) reordered so that a composite comes after the presets and
+    composites among the rows that its steps name (all rows of that name, in their order, so that the last one is
+    still registered last); otherwise the given order is kept."""
+    ds = [key(r) for r in rows]
+    names: dict[str, list[int]] = {}
+    for k, d in enumerate(ds):
+        names.setdefault(d["name"], []).append(k)
+    for k, d in enumerate(ds):
+        if d.get("tool") and d["tool"] != d["name"] and d["tool"] not in names:
+            names.setdefault("tool:" + d["tool"], []).append(k)
+    out, done, busy = [], set(), set()
+
+    def visit(k: int) -> None:
+        if k in done or k in busy:
+            return
+        busy.add(k)
+        d = ds[k]
+        if d.get("kind") == "composite":
+            for st in d.get("steps", []):
+                ref = st["skill"] if isinstance(st, dict) else st.skill
+                for j in names.get(ref, names.get("tool:" + ref, [])):
+                    if ds[j]["name"] != d["name"]:
+                        visit(j)
+        busy.discard(k)
+        done.add(k)
+        out.append(rows[k])
+
+    for k in range(len(rows)):
+        visit(k)
+    return out
+
+
 def save_library(path: str, names=None) -> None:
-    """Write presets, composites and playbooks (with their meta: provenance, scene, evaluation) as JSON lines."""
+    """Write presets, composites and playbooks (with their meta: provenance, scene, evaluation) as JSON lines.
+    A composite is written after the skills it uses."""
     with open(path, "w") as f:
-        for k, s in REGISTRY.items():
-            if (names is None or k in names) and (isinstance(s, Composite) or s.base is not None):
-                f.write(json.dumps(to_dict(k)) + "\n")
+        rows = [to_dict(k) for k, s in REGISTRY.items()
+                if (names is None or k in names) and (isinstance(s, Composite) or s.base is not None)]
+        for d in dependency_order(rows):
+            f.write(json.dumps(d) + "\n")
         for k in PLAYBOOKS:
             if names is None or k in names:
                 f.write(json.dumps(to_dict(k)) + "\n")
@@ -698,10 +825,11 @@ def save_library(path: str, names=None) -> None:
 
 def load_library(path: str) -> list:
     """Register the presets, composites and playbooks of a library file (other line kinds, e.g. a skill library's
-    rejected or retired entries, are skipped)."""
+    rejected or retired entries, are skipped). Composites are registered after the skills of the file they use,
+    whatever the order of the lines."""
     with open(path) as f:
         rows = [json.loads(line) for line in f if line.strip()]
-    return [from_dict(d) for d in rows if d.get("kind") in ("preset", "composite", "playbook")]
+    return [from_dict(d) for d in dependency_order([d for d in rows if d.get("kind") in ("preset", "composite", "playbook")])]
 
 
 from murmind import skills as _builtins  # noqa: E402,F401  (the built-in skills take their ids first)

@@ -5,13 +5,14 @@ A proposal is a candidate skill in one of these forms (design 11.10), from safes
     playbook   guidance for model controllers on when and how to use        {"instructions", "uses"}
                the registered skills and messaging (no motion primitive; the body of an Agent Skills SKILL.md)
     preset     a registered skill with a named set of parameter values      {"base", "values", "expose"}
-    composite  a sequence of registered skills (declarative)                {"steps", "params"}
+    composite  a sequence of registered skills, composites included (declarative)  {"steps", "params"}
     learned    a trained policy loaded as a skill executor                  (declared; not implemented yet)
     code       a model-written Warp function                                (declared; not implemented yet)
 
 `validate` checks a proposal against the skill registry without registering it: format and
-parameter ranges, that composites only reference registered skills, locality (the skills it
-uses declare only local inputs, and no step names a fixed agent), and that it is not a duplicate
+parameter ranges, that composites only reference registered skills (a step may be a composite, as
+long as the proposal does not reach itself through it), locality (the skills it runs, through every
+level, declare only local inputs, and no step names a fixed agent), and that it is not a duplicate
 or near-duplicate of a skill that is already there. Playbooks are checked for name and length
 limits, that every skill they use is registered and offered to models, by a locality heuristic on
 their text (patterns for global ids, absolute coordinates and global quantities; warnings by
@@ -126,6 +127,35 @@ def _check_inputs(spec, allowed, errors: list) -> None:
             continue
         if x not in kinds and x.partition(":")[0] not in kinds:
             errors.append(f"skill '{spec.name}' uses input {x!r}, which is not an allowed local input")
+
+
+def _runs_name(s) -> str:
+    """The code skill a preset or skill runs; a composite by its own name."""
+    return s.name if isinstance(s, Composite) else s.runs.name
+
+
+def _leaves(c: Composite, seen: tuple = ()) -> list:
+    """The skills (not composites) a composite runs, through every level."""
+    out = []
+    for st in c.steps:
+        sub = skillkit.get(st.skill)
+        if isinstance(sub, Composite):
+            if sub.name not in seen:
+                out += _leaves(sub, seen + (sub.name,))
+        else:
+            out.append(sub)
+    return out
+
+
+def _reaches(c: Composite, name: str, seen: tuple = ()) -> bool:
+    """Whether composite c runs the skill `name`, at any level."""
+    for st in c.steps:
+        sub = skillkit.get(st.skill)
+        if sub.name == name or st.skill == name:
+            return True
+        if isinstance(sub, Composite) and sub.name not in seen and _reaches(sub, name, seen + (sub.name,)):
+            return True
+    return False
 
 
 def validate(p: SkillProposal, near: float = 0.05, bounds: dict | None = None, local_inputs=LOCAL_INPUTS,
@@ -246,12 +276,16 @@ def _check_composite(p, d, ctx, local_inputs, errors, warnings):
         except SkillError:
             errors.append(f"step {n}: '{s['skill']}' is not a registered skill")
             continue
-        if isinstance(sub, Composite):
-            errors.append(f"step {n}: '{s['skill']}' is a composite; steps must be skills (no nesting)")
-            continue
         if not sub.tool:
             errors.append(f"step {n}: '{sub.name}' is not offered to models, so a plan cannot call it")
-        _check_inputs(sub.runs, local_inputs, errors)
+        if isinstance(sub, Composite):
+            if sub.name == p.name or _reaches(sub, p.name):
+                errors.append(f"step {n}: '{s['skill']}' runs '{p.name}' itself; a composite may not reach itself")
+                continue
+            for leaf in _leaves(sub):
+                _check_inputs(leaf.runs, local_inputs, errors)
+        else:
+            _check_inputs(sub.runs, local_inputs, errors)
         if s.get("on_timeout", "wake") not in ("wake", "next"):
             errors.append(f"step {n}: on_timeout must be 'wake' or 'next'")
         t = s.get("timeout")
@@ -286,7 +320,7 @@ def _check_composite(p, d, ctx, local_inputs, errors, warnings):
         missing = [k for k, q in sub.params.items() if q.model and q.default is None and k not in args]
         if missing:
             errors.append(f"step {n}: '{sub.tool or sub.name}' needs {', '.join(missing)}")
-        seq.append((sub.runs.name, tuple(sorted(lit))))
+        seq.append((_runs_name(sub), tuple(sorted(lit))))
     for k in set(params) - used:
         warnings.append(f"parameter '{k}' is not used by any step")
     if errors:
@@ -294,7 +328,7 @@ def _check_composite(p, d, ctx, local_inputs, errors, warnings):
     nearest = None
     for s in skillkit.REGISTRY.values():
         if isinstance(s, Composite) and s.name != p.name:
-            other = [(skillkit.get(st.skill).runs.name, tuple(sorted((k, round(float(v), 3)) for k, v in st.args.items()
+            other = [(_runs_name(skillkit.get(st.skill)), tuple(sorted((k, round(float(v), 3)) for k, v in st.args.items()
                                                                      if not (isinstance(v, str)))))
                      for st in s.steps]
             same = [a[0] for a in seq] == [b[0] for b in other]

@@ -21,7 +21,7 @@ from typing import Callable
 import numpy as np
 
 from murmind import skillkit
-from murmind.skilllearn.evidence import Evidence
+from murmind.skilllearn.evidence import Evidence, Step
 from murmind.skilllearn.proposals import SkillProposal, provenance
 
 
@@ -132,6 +132,9 @@ class PresetMiner:
 class SequenceMiner:
     """Composites from frequent successful sequences of skill calls in agents' histories.
 
+    A call of a composite skill is one item of the sequence, named by the composite (its steps, however deeply
+    nested, are not mined separately), so a frequent sequence that starts with a composite becomes a bigger
+    composite whose first step is that composite: skills chain up generation by generation.
     Repeats of the same skill in a row count once (a model that keeps calling it is carrying on). A
     sequence of `length` distinct skills is kept when it occurs at least `min_support` times and succeeded
     (no execution failed, at least one succeeded) in at least `min_success` of the occurrences. Arguments that are the same in every
@@ -152,9 +155,7 @@ class SequenceMiner:
         occ: dict[tuple, list] = {}
         for tr in ev.traces:
             runs = []
-            for s in tr.steps:
-                if s.composite:  # already a composite: not mined again
-                    continue
+            for s in _units(tr.steps):
                 if runs and runs[-1][-1].skill == s.skill:
                     runs[-1].append(s)
                 else:
@@ -211,6 +212,36 @@ class SequenceMiner:
             desc = "Run " + ", then ".join(seq) + f" (seen {len(good)} times, {rate:.0%} successful)."
         return SkillProposal("composite", name, desc, {"steps": steps, "params": params},
                              provenance(self.name, ev.sources, evidence=info), dict(ev.scene))
+
+
+def _units(steps: list) -> list:
+    """A trace with the steps of each composite call collapsed into one step named by the composite: its arguments
+    are the call's, its duration and metric change the sums over its steps, it failed if a step failed and
+    succeeded otherwise if a step succeeded."""
+    out, key = [], None
+    for s in steps:
+        if not s.composite:
+            out.append(s)
+            key = None
+            continue
+        k = (s.decision, s.composite, s.call)
+        if k != key:
+            out.append([s])
+            key = k
+        else:
+            out[-1].append(s)
+    return [_unit(x) if isinstance(x, list) else x for x in out]
+
+
+def _unit(rows: list) -> Step:
+    oks = [r.success for r in rows]
+    delta: dict = {}
+    for r in rows:
+        for k, v in r.delta.items():
+            delta[k] = round(delta.get(k, 0.0) + v, 4)
+    ok = False if False in oks else (True if any(oks) else None)
+    return Step(rows[0].composite, dict(rows[0].composite_args or {}), "failed" if ok is False else rows[-1].status, ok,
+                float(sum(r.duration for r in rows)), delta, None, rows[0].decision, rows[0].t0, rows[0].situation)
 
 
 # ---- a model as the summarizer -----------------------------------------------------------------------

@@ -14,8 +14,9 @@ Line types (rows without "type" are decisions; their first keys are the original
               playbooks (names offered, if any), playbook_text (names whose full text was in the input:
               all offered in full mode, the ones read in progressive mode); decision.read_skill (asked to read)
     outcome   type "outcome", id (of the decision), agent, step (index in its plan, composite skills
-              expanded), skill and args (as called), composite (the composite skill the step belongs
-              to, if any), runs and params (the registered skill that ran and its kernel parameters),
+              expanded through every level), skill and args (as called), composite (the composite skill
+              the step belongs to, if any, as the model called it) and call (that call's index in the
+              decision), runs and params (the registered skill that ran and its kernel parameters),
               t0, t, duration, status (done, failed, timeout, replaced, unfinished),
               delta (local metrics at the end minus at the start)
     model     type "model": controller, kind, model, version, backend, system (first use of each)
@@ -172,17 +173,22 @@ class DecisionLog:
         for a in moved:  # a follow-on step of a plan (or a call started without a decision record)
             a = int(a)
             self._close(a, None)
-            rid, step = (self.plan[a][0], self.plan[a][1] + 1) if a in self.plan else (-1, 0)
+            skipped = cog.skipped.pop(a, 0)  # steps of a nested composite left out when its time was up
+            rid, step = (self.plan[a][0], self.plan[a][1] + 1 + skipped) if a in self.plan else (-1, 0)
             calls = self.plan[a][2] if a in self.plan else []
             self._open(a, rid, step, calls)
 
     # ---- outcome bookkeeping -----------------------------------------------------------------
     @staticmethod
     def _steps(calls) -> list[tuple]:
-        """The plan as cognition runs it: (call, composite name or None) with composite skills expanded."""
+        """The plan as cognition runs it: (call, composite name or None) with composite skills expanded (through every
+        level); a step of a composite carries `call`, the index of the composite call in the decision."""
         out = []
-        for c in calls:
+        for i, c in enumerate(calls):
             sub = skillkit.expand_calls([c], lambda s, a, t, o: SkillCall(s, a, t))
+            if sub != [c]:
+                for x in sub:
+                    x.call = i
             out += [(x, None if sub == [c] else c.skill) for x in sub]
         return out
 
@@ -221,12 +227,16 @@ class DecisionLog:
         rid, step, calls = self.plan.get(a, (-1, 0, []))
         call, comp = calls[step] if step < len(calls) else (None, None)
         runs, params = self.open_runs.pop(a, (None, None))
-        self.write({"type": "outcome", "id": int(self.open_id[a]), "agent": a, "step": int(self.open_step[a]),
-                    "skill": call.skill if call is not None else None, "args": call.args if call is not None else None,
-                    "composite": comp, "runs": runs, "params": params, "t0": round(float(self.open_t0[a]), 3), "t": round(w.time, 3),
+        row = {"type": "outcome", "id": int(self.open_id[a]), "agent": a, "step": int(self.open_step[a]),
+               "skill": call.skill if call is not None else None, "args": call.args if call is not None else None,
+               "composite": comp}
+        if comp is not None and getattr(call, "call", None) is not None:
+            row["call"] = call.call
+        row.update({"runs": runs, "params": params, "t0": round(float(self.open_t0[a]), 3), "t": round(w.time, 3),
                     "duration": round(float(w.time - self.open_t0[a]), 3), "status": status,
                     "delta": {k: round(v - start[k], 4) for k, v in end.items()
                               if k in start and isinstance(v, (int, float)) and isinstance(start[k], (int, float))}})
+        self.write(row)
         self.open_id[a] = -1
 
     def close(self) -> None:

@@ -159,6 +159,11 @@ class Cognition:
         self.current: dict[int, tuple[int, list]] = {}  # skill and parameters last assigned
         self.pending: dict[int, tuple[PendingDecision, Event, dict, str | None]] = {}
         self.plans: dict[int, list] = {}  # remaining skill calls after the current one
+        # nested composite steps of the running plan (skillkit.expand_calls, call.units): agent -> {unit: [deadline,
+        # on_timeout]}; the unit whose deadline is the current one; plan calls skipped when a unit's time was up
+        self.units: dict[int, dict] = {}
+        self.cut: dict[int, int] = {}
+        self.skipped: dict[int, int] = {}
         self.memory: list[dict] = [{} for _ in range(n)]
         self.errors: dict[int, str] = {}
         self.refs: dict[int, dict] = {}
@@ -326,12 +331,25 @@ class Cognition:
         step_on = timed[self.next_on_timeout[timed]]  # composite steps that move on when their time is up
         for a in step_on:
             self.deadline[a] = np.inf
+            u = self.cut.pop(int(a), None)
+            if u is not None and self.plans.get(int(a)):  # a nested composite's time is up: skip the rest of it
+                plan, k = self.plans[int(a)], 0
+                while k < len(plan) and any(x[0] == u for x in getattr(plan[k][0], "units", ())):
+                    k += 1
+                del plan[:k]
+                if k and self.log is not None:
+                    self.skipped[int(a)] = self.skipped.get(int(a), 0) + k
             if self.plans.get(int(a)):
                 call, ref_snapshot = self.plans[int(a)].pop(0)
                 self._apply_call(int(a), call, ref_snapshot)
             else:
                 self._raise(np.array([a]), EventKind.SKILL_DONE)
-        self._raise(np.setdiff1d(timed, step_on), EventKind.TIMEOUT)
+        wake_on = np.setdiff1d(timed, step_on)
+        for a in wake_on:
+            u = self.cut.pop(int(a), None)
+            if u is not None:  # a nested composite's time is up: it no longer bounds the steps after the wake
+                self.units[int(a)][u][0] = np.inf
+        self._raise(wake_on, EventKind.TIMEOUT)
         self._raise(ids[np.abs(self.s_count[ids] - self.count_at_wake[ids]) >= self.cfg.neighbor_change], EventKind.NEIGHBORS)
         self._raise(ids[np.isfinite(self.last_wake[ids]) & (now - self.last_wake[ids] >= self.hb[ids])], EventKind.HEARTBEAT)
 
@@ -469,6 +487,7 @@ class Cognition:
             cur = self.current.get(a)
             unchanged = cur is not None and cur[0] == int(skill) and np.allclose(cur[1], params, atol=1e-3) \
                 and len(calls) == 1
+            self.units.pop(a, None)
             self._apply_call(a, calls[0], refs)
             self.plans[a] = [(c, refs) for c in calls[1:]]
         self.retries[a] = 0
@@ -531,6 +550,22 @@ class Cognition:
         self.reported[a] = False
         self.deadline[a] = self.world.time + call.timeout if call.timeout else np.inf
         self.next_on_timeout[a] = getattr(call, "on_timeout", "wake") == "next"
+        units = getattr(call, "units", None)
+        if units:  # a step of composites nested in the plan's composite: their timeouts bound it too
+            self.cut.pop(a, None)
+            held = self.units.setdefault(a, {})
+            ids = [u for u, _, _ in units]
+            for k in [k for k in held if k not in ids]:
+                del held[k]
+            for u, t, on in units:
+                if u not in held:
+                    held[u] = [self.world.time + t if t else np.inf, on]
+            for u in ids:
+                if held[u][0] < self.deadline[a]:
+                    self.deadline[a], self.next_on_timeout[a], self.cut[a] = held[u][0], held[u][1] == "next", u
+        elif a in self.units:
+            del self.units[a]
+            self.cut.pop(a, None)
 
     def _flush(self) -> None:
         if not self._updates:

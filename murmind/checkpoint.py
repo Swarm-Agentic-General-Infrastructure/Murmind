@@ -365,15 +365,24 @@ _COG_DICTS = ("ev_info", "errors", "refs", "stats")
 def _call_dict(c) -> dict:
     from murmind.cognition import _Step
 
-    return {"skill": c.skill, "args": c.args, "timeout": c.timeout, "on_timeout": getattr(c, "on_timeout", None),
-            "step": isinstance(c, _Step)}
+    d = {"skill": c.skill, "args": c.args, "timeout": c.timeout, "on_timeout": getattr(c, "on_timeout", None),
+         "step": isinstance(c, _Step)}
+    for k in ("units", "call"):  # steps of nested composites, and the composite call a logged step belongs to
+        if getattr(c, k, None) is not None:
+            d[k] = c.__dict__[k]
+    return d
 
 
 def _call_obj(d: dict):
     from murmind.agents import SkillCall
     from murmind.cognition import _Step
 
-    return _Step(d["skill"], d["args"], d["timeout"], d["on_timeout"]) if d["step"] else SkillCall(d["skill"], d["args"], d["timeout"])
+    c = _Step(d["skill"], d["args"], d["timeout"], d["on_timeout"]) if d["step"] else SkillCall(d["skill"], d["args"], d["timeout"])
+    if d.get("units"):
+        c.units = tuple(tuple(u) for u in d["units"])
+    if d.get("call") is not None:
+        c.call = d["call"]
+    return c
 
 
 class _Tickets:
@@ -441,6 +450,9 @@ def cognition_state(cog, in_flight: str = "error") -> dict:
             d[k] = getattr(cog, k)
     if getattr(cog, "offered_playbooks", None) or getattr(cog, "read", None):
         d["playbooks"] = {"offered": cog.offered_playbooks, "read": cog.read}
+    if cog.units or cog.cut or cog.skipped:  # nested composite steps of running plans
+        d["units"] = {"held": {a: [[u, *v] for u, v in h.items()] for a, h in cog.units.items()}, "cut": cog.cut,
+                      "skipped": cog.skipped}
     ch = cog.channel
     if ch is not None:
         d["channel"] = {"rng": ch.rng.bit_generator.state, "stats": ch.stats,
@@ -486,6 +498,10 @@ def load_cognition_state(cog, d: dict) -> None:
     pb = d.get("playbooks") or {}
     cog.offered_playbooks = {int(a): list(v) for a, v in pb.get("offered", {}).items()}
     cog.read = {int(a): dict(v) for a, v in pb.get("read", {}).items()}
+    un = d.get("units") or {}
+    cog.units = {int(a): {int(u): [float(t), on] for u, t, on in h} for a, h in un.get("held", {}).items()}
+    cog.cut = {int(a): int(u) for a, u in un.get("cut", {}).items()}
+    cog.skipped = {int(a): int(k) for a, k in un.get("skipped", {}).items()}
     cog._full = None
     cog.pending = {}
     for a, p in d["pending"].items():

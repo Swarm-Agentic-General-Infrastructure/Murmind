@@ -6,6 +6,11 @@ admitted (registered, offered to controllers), rejected (failed validation or ev
 retired (was admitted; removed for lack of use or for doing worse). A new proposal under a
 taken name becomes the next version of it.
 
+Composites may use other skills of the library, composites included. Their steps name skills, so
+when a skill they use is admitted in a new version, they run the new version. A skill that admitted
+composites use is not retired while they are registered (retire returns False and notes why);
+retire them first.
+
 Saved as JSON lines in the format of `skillkit.save_library`: admitted skills are ordinary preset,
 composite and playbook lines, with the library's record under meta["library"], so
 `skillkit.load_library` registers them; the other entries are "library_entry" lines, which skillkit
@@ -110,14 +115,22 @@ class SkillLibrary:
         e.proposal.register(meta={"library": e.record()})
         return True
 
-    def retire(self, name: str, reason: str = "") -> None:
+    def retire(self, name: str, reason: str = "") -> bool:
+        """Retire an admitted skill and unregister it. A skill that registered composites use stays (False)."""
         e = self.current(name)
         if e is None or e.status != "admitted":
-            return
+            return False
+        dep = skillkit.dependents(name) if registered_entry(name) is not None else []
+        if dep:
+            note = f"kept: used by {', '.join(dep)}" + (f" (would retire: {reason})" if reason else "")
+            if not e.notes or e.notes[-1] != note:
+                e.notes.append(note)
+            return False
         e.status = "retired"
         e.notes.append(f"retired: {reason}" if reason else "retired")
         if registered_entry(name) is not None:
             skillkit.unregister(name)
+        return True
 
     # ---- usage and retirement ---------------------------------------------------------------------
     def observe(self, ev: Evidence, time: float | None = None) -> None:
@@ -146,8 +159,7 @@ class SkillLibrary:
         out = []
         for e in self.with_status("admitted"):
             reason = policy(e)
-            if reason:
-                self.retire(e.name, reason)
+            if reason and self.retire(e.name, reason):
                 out.append(e.name)
         return out
 
@@ -167,8 +179,10 @@ class SkillLibrary:
 
     @staticmethod
     def load(path: str, register: bool = True) -> SkillLibrary:
-        """Read a library file; admitted skills are registered (unless register=False)."""
+        """Read a library file; admitted skills are registered (unless register=False), composites after the skills
+        of the file they use."""
         lib = SkillLibrary()
+        admitted = []
         with open(path) as f:
             for line in f:
                 if not line.strip():
@@ -179,7 +193,9 @@ class SkillLibrary:
                 e = Entry(prop, rec["version"], rec["status"], rec.get("evals", []), rec.get("usage", {}), rec.get("notes", []))
                 lib.entries.setdefault(prop.name, []).append(e)
                 if register and e.status == "admitted":
-                    prop.register(meta={"library": e.record()})
+                    admitted.append(e)
+        for e in skillkit.dependency_order(admitted, _definition):
+            e.proposal.register(meta={"library": e.record()})
         return lib
 
     def export_skills(self, path: str, kinds: tuple = ("playbook",), statuses: tuple | None = ("admitted", "candidate")
@@ -206,12 +222,13 @@ class SkillLibrary:
         out = []
         read = [read_entry(f) for f in skill_folders(path)]
         read.sort(key=lambda x: not (keep_status and x[1] and x[1].get("status") == "admitted"))  # admitted first
+        read = skillkit.dependency_order(read, lambda x: _definition(x[0]))  # composites after the skills they use
         for prop, rec, notes in read:
             if keep_status and rec and rec.get("status") == "admitted":
                 e = Entry(prop, rec.get("version", 1), "admitted", rec.get("evals", []), rec.get("usage", {}),
                           rec.get("notes", []) + notes)
                 if registered_entry(prop.name) is not None:
-                    skillkit.unregister(prop.name)
+                    skillkit.unregister(prop.name, force=True)  # replaced right away
                 prop.register(meta={"library": e.record()})
                 self.entries.setdefault(prop.name, []).append(e)
             else:
@@ -224,6 +241,12 @@ class SkillLibrary:
         """One row per skill (current version): status, version, scene, evaluations, usage."""
         return [{"name": e.name, "kind": e.proposal.kind, "version": e.version, "status": e.status, "scene": e.proposal.scene,
                  "admitted_in": e.admitted_scenes(), "evals": len(e.evals), "calls": e.usage.get("calls", 0)} for e in self]
+
+
+def _definition(x) -> dict:
+    """An entry's or proposal's name, kind and steps, for skillkit.dependency_order."""
+    p = x.proposal if isinstance(x, Entry) else x
+    return {"name": p.name, "kind": p.kind, "steps": (p.definition or {}).get("steps", []) if p.kind == "composite" else []}
 
 
 def default_retirement(min_calls: int = 1, after_sweeps: int = 2, max_failure: float = 0.5) -> Callable[[Entry], str | None]:

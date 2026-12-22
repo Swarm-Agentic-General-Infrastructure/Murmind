@@ -107,14 +107,17 @@ def registered(proposal: SkillProposal):
 
 @contextlib.contextmanager
 def hidden(names):
-    """Presets, composites and playbooks in `names` are unregistered inside the block and restored after."""
+    """Presets, composites and playbooks in `names` are unregistered inside the block and restored after, together
+    with the registered composites that use them (they cannot run without them)."""
+    names = list(names)
+    names += [d for n in list(names) if n in skillkit.REGISTRY for d in skillkit.dependents(n) if d not in names]
     saved = [skillkit.to_dict(n) for n in names if n in skillkit.REGISTRY or n in skillkit.PLAYBOOKS]
     for d in saved:
-        skillkit.unregister(d["name"])
+        skillkit.unregister(d["name"], force=True)
     try:
         yield
     finally:
-        for d in saved:
+        for d in skillkit.dependency_order(saved):
             skillkit.from_dict(d)
 
 
