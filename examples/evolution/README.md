@@ -1,10 +1,10 @@
 # Evolution
 
-The same starting swarm evolves in two environments that differ only in where the food is. Agents forage with eight traits of their own (alignment, cohesion, separation, speed, noise, following the food gradient, slowing on food). Eating gives energy, living and moving cost it, agents with no energy die, and agents with enough energy have an offspring beside them that inherits their traits with small mutations. Different environments evolve different agents, and different collective behavior emerges.
+The same starting swarm evolves in two environments that differ only in where the food is. Agents forage with eight traits of their own (alignment, cohesion, separation, speed, noise, following the food gradient, slowing on food). Eating gives energy, living and moving cost it, agents with no energy die, and agents with enough energy have an offspring beside them that inherits their traits with small mutations. Different environments give rise to different skills, and with them different collective behavior.
 
 ![evolution](figures/evolution.gif)
 
-*Left: food spread evenly. Right: the same total amount in eight patches. Both start from the same 2,000 agents with random traits. Disc color marks groups (within 1.6 m, heading within 45 degrees); gray agents are alone. After 24 simulated hours the agents on the left roam alone and follow the food gradient, and those on the right stay on the patches in dense groups.*
+*Left: food spread evenly. Right: the same total amount in eight patches. Both start from the same 2,000 agents with random traits. Disc color marks groups (within 1.6 m, heading within 45 degrees); gray agents are alone. After 24 simulated hours the swarm on the left has developed a roaming skill (fast, alone, following the food gradient) and the one on the right a settling skill (slow, staying on a patch in dense groups).*
 
 ## Run
 
