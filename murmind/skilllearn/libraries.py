@@ -90,20 +90,38 @@ class Truncation:
 
 
 # ---- variation operators ----------------------------------------------------------------------------
-def short_namer(max_len: int = 40):
-    """SequenceMiner namer: "a_then_b" while it fits in max_len characters, else the first skill and the step count."""
+def leaf_skills(name: str, depth: int = 0) -> list[str]:
+    """The skills (not composites) a tool runs, in order, through every level of composites."""
+    sk = skillkit.REGISTRY.get(name) or next((x for x in skillkit.REGISTRY.values() if x.tool == name), None)
+    if not isinstance(sk, skillkit.Composite):
+        return [name]
+    if depth >= skillkit.MAX_DEPTH:
+        return []
+    return [x for st in sk.steps for x in leaf_skills(st.skill, depth + 1)]
+
+
+def short_namer(max_len: int = 48):
+    """SequenceMiner namer: "a_then_b" while it fits in max_len characters, else the skills it runs at the bottom
+    level ("go_to_site_search_pick_up_bring_home"), else the first of them and the number of steps. The description
+    names the steps and, for nested composites, the skills they run."""
 
     def namer(seq, steps, params, info):
+        flat = [x for s in seq for x in leaf_skills(s)]
+        flat = [x for k, x in enumerate(flat) if k == 0 or x != flat[k - 1]]
         name = "_then_".join(seq)
         if len(name) > max_len:
-            name = f"{seq[0][: max_len - 12]}_and_{len(seq) - 1}_more"
+            name = "_".join(flat)
+        if len(name) > max_len:
+            name = f"{flat[0]}_{len(flat)}_steps"
         desc = "Run " + ", then ".join(seq) + "."
+        if len(flat) > len(seq):
+            desc += " Runs " + ", ".join(flat) + "."
         return name, desc
 
     return namer
 
 
-def preset_namer(max_len: int = 40):
+def preset_namer(max_len: int = 48):
     """PresetMiner namer: the base skill and the values that differ from its defaults ("search_mu3_step0p3")."""
     from murmind.skilllearn.summarizers import describe_values
 
@@ -162,7 +180,7 @@ class Chain:
 
     name = "chain"
 
-    def __init__(self, p: float = 0.1, learned_only: bool = False, max_len: int = 40):
+    def __init__(self, p: float = 0.1, learned_only: bool = False, max_len: int = 48):
         self.p, self.learned_only = p, learned_only
         # arguments stay parameters of the composite (rtol < 0): the chain fixes the order, the caller the values
         self.miner = SequenceMiner(lengths=(2,), min_support=1, min_success=0.0, rtol=-1.0, namer=short_namer(max_len))
@@ -253,7 +271,7 @@ class SkillLibraries:
 
     def __init__(self, n: int, base: list[str], operators: list | None = None, max_skills: int = 8, memory: int = 2,
                  seed: int = 0, initial: list[str] | None = None, near: float = 0.05, bounds: dict | None = None,
-                 log_path: str | None = None, tree_path: str | None = None, max_name: int = 40,
+                 log_path: str | None = None, tree_path: str | None = None, max_name: int = 64,
                  success: Callable[[dict], bool | None] = default_success, prune: bool = True):
         self.n, self.base = n, list(base)
         self.operators = default_operators() if operators is None else list(operators)

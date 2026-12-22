@@ -34,6 +34,7 @@ import numpy as np
 from murmind import foraging, skillkit  # noqa: F401  (foraging registers the skills)
 from murmind.bench.foraging import register_controller
 from murmind.models import ModelInput, render_playbooks
+from murmind.skilllearn import leaf_skills
 
 BASE = ["explore", "search", "pick_up", "bring_home", "go_to_site"]
 
@@ -138,12 +139,17 @@ class Formatter:
 
 
 # ---- a mock model ----------------------------------------------------------------------------------------
-def leaves(name: str, depth: int = 0) -> list[str]:
-    """The base skills a tool runs, in order, through every level of composites (a preset: its base skill)."""
-    s = skillkit.get(name)
-    if isinstance(s, skillkit.Composite):
-        return [x for st in s.steps for x in leaves(st.skill, depth + 1)] if depth < skillkit.MAX_DEPTH else []
-    return [s.runs.tool or s.runs.name]
+def first_base(name: str) -> str:
+    """The base skill a learned skill starts with: the first step of composites, down to a base skill (a preset:
+    the skill it presets)."""
+    for _ in range(skillkit.MAX_DEPTH + 1):
+        if name in BASE:
+            return name
+        s = skillkit.get(name)
+        if not isinstance(s, skillkit.Composite):
+            return s.runs.tool or s.runs.name
+        name = s.steps[0].skill
+    return name
 
 
 def mock_model(nest_radius: float, half_size: float):
@@ -204,11 +210,11 @@ def mock_model(nest_radius: float, half_size: float):
             best = None
             for s in own:
                 try:
-                    lv = leaves(s)
+                    first, size = first_base(s), len(leaf_skills(s))
                 except skillkit.SkillError:
                     continue
-                if lv and lv[0] == name and (best is None or len(lv) > best[1]):
-                    best = (s, len(lv))
+                if first == name and (best is None or size > best[1]):
+                    best = (s, size)
             if best is not None:
                 spec = skillkit.get(best[0])
                 ps = {k for k, p in spec.params.items() if getattr(p, "model", True)}

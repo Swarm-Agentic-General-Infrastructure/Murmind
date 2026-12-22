@@ -61,8 +61,8 @@ from murmind.skilllearn.evaluation import (ABResult, Arm, BetterThanBaseline, ab
                                            registered, run_arm)
 from murmind.skilllearn.evidence import (Evidence, GenomeSet, Step, Trace, Usage, collect, default_situation,
                                          default_success, from_genomes, from_log, from_population, from_rows)
-from murmind.skilllearn.libraries import (Chain, Forget, SkillLibraries, Summarize, Tournament, Truncation, preset_namer,
-                                          short_namer)
+from murmind.skilllearn.libraries import (Chain, Forget, SkillLibraries, Summarize, Tournament, Truncation, leaf_skills,
+                                          preset_namer, short_namer)
 from murmind.skilllearn.library import Entry, SkillLibrary, default_retirement
 from murmind.skilllearn.proposals import (KINDS, LOCALITY_PATTERNS, Check, PlaybookRules, SkillProposal, locality_flags,
                                           provenance, text_similarity, validate)
@@ -76,6 +76,6 @@ __all__ = ["ABResult", "Arm", "BetterThanBaseline", "Chain", "Check", "Entry", "
            "SceneRetriever", "SequenceMiner", "SkillLibraries", "SkillLibrary", "SkillProposal", "Step", "Summarize", "TEMPLATE",
            "Tournament", "Trace", "Truncation", "Usage", "ab_test", "chain", "collect", "default_retirement", "default_score",
            "default_situation", "default_success", "evaluate", "from_genomes", "from_log", "from_population", "from_rows",
-           "from_task", "hidden", "locality_flags", "parse_proposals", "playbook_schema", "preset_namer", "provenance",
+           "from_task", "hidden", "leaf_skills", "locality_flags", "parse_proposals", "playbook_schema", "preset_namer", "provenance",
            "read_entry", "read_skill_md", "registered", "run_arm", "scene_similarity", "short_namer", "text_similarity",
            "validate"]
