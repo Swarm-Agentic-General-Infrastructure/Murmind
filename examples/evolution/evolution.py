@@ -5,7 +5,9 @@ eight traits of their own (alignment, cohesion, separation, speed, noise, ... se
 murmind.evolution.forage_genome). Eating gives energy, living and moving cost it, agents
 with no energy die, and agents with enough energy have an offspring beside them that inherits
 their traits with small mutations. The resource is either spread evenly or concentrated in a
-few patches, with the same total amount. Nothing else differs.
+few patches, or follows a continuous random field that changes in space and time (--env field,
+with --length for the size of rich areas and --period for how fast they change), always with
+the same total amount. Nothing else differs.
 
     python examples/evolution/evolution.py --env uniform --minutes 60 --out uniform.jsonl --genomes-out uniform.npz
     python examples/evolution/evolution.py --env patches --minutes 60 --out patches.jsonl --genomes-out patches.npz
@@ -24,7 +26,7 @@ import time
 import numpy as np
 
 from murmind import AgentSpec, Recorder, Skill, World, WorldConfig
-from murmind.ecology import EcologyConfig, patchy_resources, uniform_resources
+from murmind.ecology import EcologyConfig, patchy_resources, random_resources, uniform_resources
 from murmind.environment import Environment
 from murmind.evolution import Lifecycle, forage_genome
 from murmind.groups import group_labels, group_stats
@@ -32,13 +34,17 @@ from murmind.groups import group_labels, group_stats
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--env", choices=["uniform", "patches"], default="patches")
+    ap.add_argument("--env", choices=["uniform", "patches", "field"], default="patches")
     ap.add_argument("--n-max", type=int, default=6000, help="room for agents; the population lives below it")
     ap.add_argument("--n0", type=int, default=2000, help="agents at the start")
     ap.add_argument("--half", type=float, default=50.0, help="half the arena side [m]")
     ap.add_argument("--total", type=float, default=15000.0, help="total resource capacity (the same in every environment)")
     ap.add_argument("--patches", type=int, default=8)
     ap.add_argument("--radius", type=float, default=8.0, help="patch radius [m]")
+    ap.add_argument("--length", type=float, default=10.0, help="field: size of rich and poor areas [m]")
+    ap.add_argument("--period", type=float, default=0.0, help="field: time scale of change [s]; 0 keeps it fixed")
+    ap.add_argument("--cover", type=float, default=0.25, help="field: share of the area that is rich")
+    ap.add_argument("--contrast", type=float, default=4.0, help="field: sharpness of rich areas (0 is uniform)")
     ap.add_argument("--regrow", type=float, default=0.02, help="per second, fraction of what is missing")
     ap.add_argument("--minutes", type=float, default=60.0, help="simulated time")
     ap.add_argument("--mutation", type=float, default=0.05, help="mutation size as a fraction of each trait's range")
@@ -66,6 +72,9 @@ def main() -> None:
 
     if args.env == "uniform":
         res = uniform_resources(args.half, args.total, regrow=args.regrow)
+    elif args.env == "field":
+        res = random_resources(args.half, args.total, args.length, args.period or None, args.cover, args.contrast, regrow=args.regrow,
+                               seed=args.seed)
     else:
         res = patchy_resources(args.half, args.total, args.patches, args.radius, regrow=args.regrow, seed=args.seed)
     eco = EcologyConfig()
@@ -99,14 +108,16 @@ def main() -> None:
         alive = world.alive.numpy().astype(bool)
         lab = group_labels(world.pos.numpy()[:, :2], world.heading.numpy()[:, :2], world.nbr.numpy().reshape(-1, cap),
                            world.nbr_count.numpy())
-        on_food = 0.0
-        if alive.any():  # share of the living standing on a cell with food
+        on_food = food_index = 0.0
+        if alive.any():  # share of the living on a cell with food; capacity where they stand vs on average
             xy = world.pos.numpy()[alive, :2]
             c = np.clip(((xy - np.array(res.origin)) / res.cell).astype(int), 0, res.capacity.shape[0] - 1)
-            on_food = float((res.capacity[c[:, 1], c[:, 0]] > 0).mean())
+            here = res.capacity[c[:, 1], c[:, 0]]
+            on_food = float((here > 0).mean())
+            food_index = float(here.mean() / res.capacity.mean())
         row = {"env": args.env, "t": round(world.time, 1), **{k: (round(v, 4) if isinstance(v, float) else v) for k, v in st.items()},
                "local_order": round(m.get("local_order", 0.0), 4), "polarization": round(m["polarization"], 4),
-               "mean_speed": round(m["mean_speed"], 4), "on_food": round(on_food, 4),
+               "mean_speed": round(m["mean_speed"], 4), "on_food": round(on_food, 4), "food_index": round(food_index, 3),
                "resource_left": round(float(world.res.numpy().sum() / res.total), 4),
                **{k: round(v, 4) for k, v in group_stats(lab, 5, alive).items()},
                "realtime_factor": round(world.time / (time.perf_counter() - t0), 2)}

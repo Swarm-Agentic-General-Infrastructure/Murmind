@@ -8,11 +8,16 @@ of this runs on the GPU at the skill rate. Who is born, and with which traits, i
 elsewhere (see murmind.evolution), so the selection rule stays the user's choice.
 
 Agents sense resources only where they stand (FORAGE samples the cells around itself).
+
+The capacity may change during the run: give the field an `update(t, dt)` that returns the new
+capacity, and the world applies it `update_hz` times per second. `random_resources` is one such
+field, continuous in space and time, with a spatial scale, a time scale and a fixed total.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Callable
 
 import numpy as np
 import warp as wp
@@ -25,6 +30,9 @@ class ResourceField:
     cell: float
     regrow: float = 0.02  # per second, as a fraction of what is missing
     initial: np.ndarray | None = None  # (H, W) amount at the start; default full
+    update: Callable[[float, float], np.ndarray] | None = None  # (time, dt) -> new capacity (H, W)
+    update_hz: float = 1.0
+    scale: float | None = None  # amount FORAGE counts as plenty (slowing on food); default the largest capacity
 
     @property
     def total(self) -> float:
@@ -44,6 +52,47 @@ def uniform_resources(half_size: float, total: float, cell: float = 1.0, regrow:
     n = int(np.ceil(2 * half_size / cell))
     cap = np.full((n, n), total / (n * n), np.float32)
     return ResourceField(cap, (-half_size, -half_size), cell, regrow)
+
+
+def random_resources(half_size: float, total: float, length: float, period: float | None = None, cover: float = 0.25,
+                     contrast: float = 4.0, cell: float = 1.0, regrow: float = 0.02, update_hz: float = 1.0,
+                     seed: int = 0) -> ResourceField:
+    """A continuous random resource field with a fixed total.
+
+    z is a smooth Gaussian random field: `length` [m] is its smoothing scale (the size of rich and
+    poor areas) and `period` [s] how fast it changes (each Fourier mode is an Ornstein-Uhlenbeck
+    process with this correlation time; None keeps the field fixed). The capacity is a logistic
+    function of z, rich on a fraction `cover` of the area, with `contrast` setting how sharp the
+    edges are (0 gives a uniform field), and is scaled so that it always sums to `total`.
+    """
+    rng = np.random.default_rng(seed)
+    n = int(np.ceil(2 * half_size / cell))
+    m = 2 * n  # generated on a larger periodic grid and cropped, so rich areas do not wrap at the walls
+    k = 2 * np.pi * np.sqrt(np.fft.fftfreq(m, cell)[:, None] ** 2 + np.fft.rfftfreq(m, cell)[None, :] ** 2)
+    filt = np.exp(-0.5 * (k * length) ** 2)
+    filt[0, 0] = 0.0
+
+    def noise():
+        return rng.standard_normal(filt.shape) + 1j * rng.standard_normal(filt.shape)
+
+    state = {"a": noise()}
+
+    def capacity() -> np.ndarray:
+        z = np.fft.irfft2(state["a"] * filt, s=(m, m))[:n, :n]
+        z = (z - z.mean()) / max(z.std(), 1e-9)
+        c = 1.0 / (1.0 + np.exp(-contrast * (z - np.quantile(z, 1.0 - cover))))
+        return (c * (total / c.sum())).astype(np.float32)
+
+    def update(t: float, dt: float) -> np.ndarray:
+        rho = np.exp(-dt / period)
+        state["a"] = rho * state["a"] + np.sqrt(1.0 - rho * rho) * noise()
+        field.capacity = capacity()
+        return field.capacity
+
+    cap = capacity()
+    field = ResourceField(cap, (-half_size, -half_size), cell, regrow, update=update if period else None,
+                          update_hz=update_hz, scale=float(np.quantile(cap, 1.0 - cover / 2)))
+    return field
 
 
 def patchy_resources(half_size: float, total: float, patches: int = 8, radius: float = 8.0, cell: float = 1.0,

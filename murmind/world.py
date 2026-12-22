@@ -275,7 +275,7 @@ class World:
             self.res_cap = wp.array(cap.reshape(-1), dtype=float, device=d)
             self.demand = wp.zeros(cap.size, dtype=float, device=d)
             self.res_meta = (float(rf.origin[0]), float(rf.origin[1]), float(rf.cell), cap.shape[1], cap.shape[0])
-            self.res_scale = float(cap.max())
+            self.res_scale = float(cap.max() if rf.scale is None else rf.scale)
         self.rep = wp.zeros(1, dtype=wp.vec2, device=d)
         self.rep_meta = (0.0, 0.0, 1.0, 1)
         self._build_repulsion()
@@ -292,6 +292,8 @@ class World:
         self._graph_on = cfg.cuda_graph and wp.get_device(d).is_cuda
         self._graph = None
         self._graph_key = None
+        if rf is not None and rf.update is not None:
+            self.attach(_ResourceUpdater(self, rf))
 
     # ---- control -------------------------------------------------------------------------
     def set_skill(self, ids: np.ndarray | slice, skill: Skill, params) -> None:
@@ -454,6 +456,10 @@ class World:
         self.rep = wp.array(f.reshape(-1, 2), dtype=wp.vec2, device=self.cfg.device)
         self.rep_meta = (float(origin[0]), float(origin[1]), float(cell), f.shape[0])
 
+    def set_resource_capacity(self, capacity: np.ndarray) -> None:
+        """Change how much each resource cell can hold (the environment changes during the run)."""
+        self.res_cap.assign(np.asarray(capacity, np.float32).reshape(-1))
+
     def attach(self, observer) -> None:
         """Register an observer (e.g. a Recorder) whose `on_tick(world)` runs after every tick.
 
@@ -528,3 +534,15 @@ class World:
         return {"alive": self.alive.numpy().astype(bool), "pos": self.pos.numpy()[:, :2], "energy": self.energy.numpy(),
                 "eaten": self.eaten.numpy(), "age": self.age.numpy(), "skill": self.skill.numpy(),
                 "params": self.params.numpy().reshape(self.n, -1)}
+
+
+class _ResourceUpdater:
+    """Applies a time-varying resource field: calls `field.update(t, dt)` `update_hz` times per second."""
+
+    def __init__(self, world: World, field):
+        self.field = field
+        self.every = max(1, round(world.cfg.physics_hz / field.update_hz))
+
+    def on_tick(self, world: World) -> None:
+        if world.tick > 0 and world.tick % self.every == 0:
+            world.set_resource_capacity(self.field.update(world.time, self.every * world.dt))
