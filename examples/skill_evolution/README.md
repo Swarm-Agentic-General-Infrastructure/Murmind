@@ -44,5 +44,5 @@ A population's simulation advances by at most the declared latency per round tri
 ## Outputs
 
 - `generations.jsonl`, one line per generation: the task metric (`delivered`, `delivered_per_min`, ...), model decisions, wakes by event, invalid answers, the robots' scores, library sizes, how many libraries hold each learned skill (`library.frequency`), skills that spread, shrank, appeared or died out, operator counts, the parent of every slot, wall time and the latency model.
-- `skills.jsonl`, every learned skill when it first appeared: kind, definition, what it was built from (the steps of a composite, the base of a preset), generation, operator and the robot whose lineage proposed it. With `generations.jsonl` this is the skill tree.
+- `skills.jsonl`, every learned skill each time it entered the pool (a skill that died out and was found again appears again): kind, definition, what it was built from (the steps of a composite, the base of a preset), generation, operator and the robot whose lineage proposed it. With `generations.jsonl` this is the skill tree.
 - `summary.json`: the curve over generations, decisions, the final libraries and the server statistics; `run.json`: the settings. `--keep-logs` also writes each generation's decision log.

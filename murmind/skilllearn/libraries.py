@@ -39,8 +39,8 @@ are unregistered (`prune`).
 
 Records: `record()` writes one JSON line per generation (library frequencies across the population,
 skills that spread, shrank, appeared or died out, operator counts, the parents of every slot and
-the task metric); every skill that enters the pool is written to `tree_path` with what it was built
-from (steps or base skill), the generation, the operator and the agent, which is the skill tree.
+the task metric); every skill that enters the pool (again, after it died out) is written to `tree_path`
+with what it was built from (steps or base skill), the generation, the operator and the agent: the skill tree.
 """
 
 from __future__ import annotations
