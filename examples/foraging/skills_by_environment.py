@@ -152,18 +152,23 @@ def summarize(a) -> None:
         lib = SkillLibrary()
         rows = []
         taken = set(prev.entries) if prev else set()
-        if a.kind == "playbooks" and (P["summ"] / "candidates.jsonl").exists():  # names of this cycle's composites
+        other = P["summ"] / ("candidates.jsonl" if a.kind == "playbooks" else "candidates_playbooks.jsonl")
+        if other.exists():  # names of this cycle's other kind
             taken |= {json.loads(x)["proposal"]["name"] if "proposal" in json.loads(x) else json.loads(x)["name"]
-                      for x in open(P["summ"] / "candidates.jsonl")}
+                      for x in open(other)}
         for p in props + presets:
             if p.name in taken:
                 p.name = f"{p.name}_{'playbook' if p.kind == 'playbook' else a.cycle}"
             p.scene = {"distribution": d}
             p.tags = [d]
             kw = {"playbook": PlaybookRules(strict_locality=True)} if p.kind == "playbook" else {}
-            e = lib.add(p, bounds={"half_size": 25.0, "max_speed": 0.625}, **kw)
-            rows.append({"name": p.name, "kind": p.kind, "by": p.provenance.get("summarizer"), "status": e.status,
-                         "notes": e.notes, "definition": p.definition, "description": p.description})
+            try:
+                e = lib.add(p, bounds={"half_size": 25.0, "max_speed": 0.625}, **kw)
+                status, notes = e.status, e.notes
+            except Exception as err:  # the validator itself failed on this proposal: not a candidate
+                status, notes = "rejected", [f"validation failed: {type(err).__name__}: {err}"]
+            rows.append({"name": p.name, "kind": p.kind, "by": p.provenance.get("summarizer"), "status": status,
+                         "notes": notes, "definition": p.definition, "description": p.description})
             print(json.dumps({"distribution": d, **rows[-1]}), flush=True)
         dd = P["summ"]
         dd.mkdir(parents=True, exist_ok=True)
