@@ -1,7 +1,9 @@
 """Skill proposals and their validation before anything runs.
 
-A proposal is a candidate skill in one of four forms (design 11.10), from safest to riskiest:
+A proposal is a candidate skill in one of these forms (design 11.10), from safest to riskiest:
 
+    playbook   guidance for model controllers on when and how to use        {"instructions", "uses"}
+               the registered skills and messaging (no motion primitive; the body of an Agent Skills SKILL.md)
     preset     a registered skill with a named set of parameter values      {"base", "values", "expose"}
     composite  a sequence of registered skills (declarative)                {"steps", "params"}
     learned    a trained policy loaded as a skill executor                  (declared; not implemented yet)
@@ -10,12 +12,17 @@ A proposal is a candidate skill in one of four forms (design 11.10), from safest
 `validate` checks a proposal against the skill registry without registering it: format and
 parameter ranges, that composites only reference registered skills, locality (the skills it
 uses declare only local inputs, and no step names a fixed agent), and that it is not a duplicate
-or near-duplicate of a skill that is already there.
+or near-duplicate of a skill that is already there. Playbooks are checked for name and length
+limits, that every skill they use is registered and offered to models, by a locality heuristic on
+their text (patterns for global ids, absolute coordinates and global quantities; warnings by
+default), and against the text of existing playbooks.
 """
 
 from __future__ import annotations
 
+import difflib
 import math
+import re
 import time
 from dataclasses import dataclass, field
 
@@ -24,8 +31,8 @@ import numpy as np
 from murmind import skillkit
 from murmind.skillkit import Composite, Param, SkillError, SkillSpec
 
-KINDS = ("preset", "composite", "learned", "code")
-IMPLEMENTED = ("preset", "composite")
+KINDS = ("preset", "composite", "learned", "code", "playbook")
+IMPLEMENTED = ("preset", "composite", "playbook")
 
 
 @dataclass
@@ -57,9 +64,11 @@ class SkillProposal:
         if self.kind == "composite":
             params = {k: v if isinstance(v, Param) else Param(**v) for k, v in (d.get("params") or {}).items()}
             return skillkit.composite(self.name, [dict(s) for s in d["steps"]], params, self.description, tool, meta=meta)
+        if self.kind == "playbook":
+            return skillkit.playbook(self.name, self.description, d.get("instructions", ""), d.get("uses"), meta=meta)
         if self.kind in KINDS:
             raise NotImplementedError(f"{self.kind} skills are a declared future form (design 11.10); "
-                                      "presets and composites are implemented")
+                                      "presets, composites and playbooks are implemented")
         raise SkillError(f"unknown proposal kind {self.kind!r}; kinds: {', '.join(KINDS)}")
 
 
@@ -120,20 +129,25 @@ def _check_inputs(spec, allowed, errors: list) -> None:
 
 
 def validate(p: SkillProposal, near: float = 0.05, bounds: dict | None = None, local_inputs=LOCAL_INPUTS,
-             replace: bool = False) -> Check:
+             replace: bool = False, playbook: PlaybookRules | None = None, existing: list | None = None) -> Check:
     """Check a proposal against the registry. `near`: presets whose values differ from a registered preset of
     the same skill (or from the skill's defaults) by less than this, as a share of each parameter's range,
     are duplicates. `bounds`: half_size / max_speed to resolve bounds that depend on the body or arena.
-    `local_inputs`: input kinds or names a skill may use (None: all registered, which are local)."""
+    `local_inputs`: input kinds or names a skill may use (None: all registered, which are local).
+    `playbook`: the rules for playbooks (PlaybookRules); `existing`: more playbook proposals to compare
+    against besides the registered ones (e.g. a library's candidates)."""
     ctx = {"half_size": None, "max_speed": None, **(bounds or {})}
     errors, warnings = [], []
     if p.kind not in KINDS:
         return Check(False, [f"unknown kind {p.kind!r}; kinds: {', '.join(KINDS)}"])
     if p.kind not in IMPLEMENTED:
         return Check(False, [f"{p.kind} skills are not implemented yet (design 11.10)"])
+    if p.kind == "playbook":
+        nearest = _check_playbook(p, playbook or PlaybookRules(), replace, existing or [], errors, warnings)
+        return Check(not errors, errors, warnings, nearest)
     if not isinstance(p.name, str) or not skillkit._ident(p.name):
         errors.append(f"name {p.name!r} must be an identifier")
-    elif p.name in skillkit.REGISTRY and not replace:
+    elif (p.name in skillkit.REGISTRY and not replace) or p.name in skillkit.PLAYBOOKS:
         errors.append(f"a skill named '{p.name}' is already registered")
     if not isinstance(p.description, str) or not p.description.strip():
         errors.append("a description is needed (models read it)")
@@ -290,4 +304,119 @@ def _check_composite(p, d, ctx, local_inputs, errors, warnings):
                     errors.append(f"duplicate of composite '{s.name}' (same steps and arguments)")
     if len(seq) == 1:
         warnings.append("a one-step composite; a preset would do")
+    return nearest
+
+
+# ---- playbooks ----------------------------------------------------------------------------------
+PLAYBOOK_NAME = re.compile(r"^[a-z][a-z0-9]*(_[a-z0-9]+)*$")  # maps one to one onto Agent Skills names (_ <-> -)
+
+# Locality heuristic: text an agent could not act on with local information. Patterns are case-insensitive.
+LOCALITY_PATTERNS = {
+    "global id": [r"\b(?:agent|robot|drone|id)\s*(?:#|no\.?|number)?\s*\d+\b", r"\b(?:agent|robot)_\d+\b",
+                  r"\b(?:neighbor|seen|object):\d+\b"],
+    "absolute coordinates": [r"\(\s*-?\d+(?:\.\d+)?\s*,\s*-?\d+(?:\.\d+)?\s*\)", r"\b[xy]\s*[=:]\s*-?\d",
+                             r"\b(?:north|south|east|west)(?:ern)?\s+(?:edge|corner|wall|side)\b"],
+    "global quantity": [r"\b(?:whole|entire)\s+(?:swarm|population|arena|map)\b", r"\bglobal(?:ly)?\b",
+                        r"\btotal\s+(?:number|count)\s+of\s+(?:robots|agents)\b",
+                        r"\b(?:swarm|population)\s+size\b", r"\bevery\s+(?:robot|agent)\s+in\s+the\s+(?:swarm|arena|world)\b"],
+}
+
+
+@dataclass
+class PlaybookRules:
+    """How playbooks are checked. Limits follow the Agent Skills spec (name up to 64 characters, description up
+    to 1024); `max_instructions` is in characters. `locality`: {label: [regex]} flagged in the description and
+    instructions (warnings, or errors with strict_locality). Text similarity (difflib ratio of the normalized
+    description and instructions) to an existing playbook of at least `duplicate` is an error, of at least
+    `similar` a warning. `extra_uses`: names a playbook may use besides the skills offered to models
+    (messaging, memory, read_skill)."""
+
+    max_name: int = 64
+    max_description: int = 1024
+    max_instructions: int = 4000
+    locality: dict = field(default_factory=lambda: {k: list(v) for k, v in LOCALITY_PATTERNS.items()})
+    strict_locality: bool = False
+    duplicate: float = 0.9
+    similar: float = 0.7
+    extra_uses: tuple = ("send_message", "remember", "read_skill")
+
+
+def normalize_text(s: str) -> str:
+    return " ".join(re.findall(r"[a-z0-9]+", (s or "").lower()))
+
+
+def text_similarity(a: str, b: str) -> float:
+    """difflib ratio of the normalized texts, on words."""
+    wa, wb = normalize_text(a).split(), normalize_text(b).split()
+    return difflib.SequenceMatcher(None, wa, wb, autojunk=False).ratio() if wa or wb else 1.0
+
+
+def locality_flags(text: str, patterns: dict | None = None) -> list[tuple[str, str]]:
+    """(label, matched text) for every locality pattern found in the text."""
+    out = []
+    for label, pats in (LOCALITY_PATTERNS if patterns is None else patterns).items():
+        for pat in pats:
+            out += [(label, m.group(0)) for m in re.finditer(pat, text or "", re.I)]
+    return out
+
+
+def _check_playbook(p, rules: PlaybookRules, replace, existing, errors, warnings):
+    d = p.definition if isinstance(p.definition, dict) else {}
+    if not isinstance(p.name, str) or not PLAYBOOK_NAME.match(p.name):
+        errors.append(f"name {p.name!r} must be lowercase letters and digits in words joined by single underscores")
+    elif len(p.name) > rules.max_name:
+        errors.append(f"name is {len(p.name)} characters; at most {rules.max_name}")
+    elif p.name in skillkit.REGISTRY or any(s.tool == p.name for s in skillkit.REGISTRY.values()):
+        errors.append(f"'{p.name}' is the name of a skill")
+    elif p.name in skillkit.PLAYBOOKS and not replace:
+        errors.append(f"a playbook named '{p.name}' is already registered")
+    if not isinstance(p.description, str) or not p.description.strip():
+        errors.append("a description is needed (models choose playbooks by it)")
+    elif len(p.description) > rules.max_description:
+        errors.append(f"description is {len(p.description)} characters; at most {rules.max_description}")
+    extra = set(d) - {"instructions", "uses"}
+    if extra:
+        errors.append(f"unknown keys in playbook definition: {', '.join(sorted(extra))}")
+    text = d.get("instructions")
+    if not isinstance(text, str) or not text.strip():
+        errors.append("a playbook needs instructions (text)")
+        text = ""
+    elif len(text) > rules.max_instructions:
+        errors.append(f"instructions are {len(text)} characters; at most {rules.max_instructions}")
+    uses = d.get("uses", [])
+    if not isinstance(uses, list) or not all(isinstance(u, str) for u in uses):
+        errors.append("uses must be a list of skill names")
+        uses = []
+    offered = {s.tool for s in skillkit.tools()} | {s.name for s in skillkit.tools()}
+    for u in uses:
+        if u in rules.extra_uses or u in offered:
+            continue
+        if u in skillkit.REGISTRY:
+            errors.append(f"uses '{u}', which is not offered to models")
+        else:
+            errors.append(f"uses '{u}', which is not a registered skill")
+    known = offered | set(rules.extra_uses) | set(skillkit.PLAYBOOKS) | set(uses)
+    for m in sorted(set(re.findall(r"`([a-z_][a-z0-9_]*)`", text))):
+        if m not in known:
+            warnings.append(f"the instructions name `{m}`, which is not a registered skill or tool")
+    for m in sorted({t.tool for t in skillkit.tools() if t.tool and re.search(rf"\b{re.escape(t.tool)}\b", text)} - set(uses)):
+        warnings.append(f"the instructions name the skill '{m}', which is not listed in uses")
+    for label, hit in locality_flags(f"{p.description}\n{text}", rules.locality):
+        msg = f"locality: {label} {hit!r} (agents only see their own state, neighbors and messages)"
+        (errors if rules.strict_locality else warnings).append(msg)
+    me = f"{p.description}\n{text}"
+    others = [(q.name, f"{q.description}\n{q.instructions}") for q in skillkit.PLAYBOOKS.values() if q.name != p.name]
+    others += [(q.name, f"{q.description}\n{(q.definition or {}).get('instructions', '')}") for q in existing
+               if q.kind == "playbook" and q.name != p.name]
+    nearest = None
+    for name, other in others:
+        sim = text_similarity(me, other)
+        if nearest is None or sim > 1.0 - nearest[1]:
+            nearest = (name, round(1.0 - sim, 3))
+    if nearest is not None:
+        sim = 1.0 - nearest[1]
+        if sim >= rules.duplicate:
+            errors.append(f"near-duplicate of playbook '{nearest[0]}' (text similarity {sim:.2f})")
+        elif sim >= rules.similar:
+            warnings.append(f"similar to playbook '{nearest[0]}' (text similarity {sim:.2f})")
     return nearest

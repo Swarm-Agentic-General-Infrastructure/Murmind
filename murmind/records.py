@@ -10,7 +10,9 @@ Line types (rows without "type" are decisions; their first keys are the original
               id, obs (local observation), controller, kind, model, version, backend,
               latency, tokens [prompt, output], messages (chat input), images (count),
               adapter and base (a LoRA adapter served on a base model, if the backend says so),
-              logprobs (per output token, if the backend returned them)
+              logprobs (per output token, if the backend returned them),
+              playbooks (names offered, if any), playbook_text (names whose full text was in the input:
+              all offered in full mode, the ones read in progressive mode); decision.read_skill (asked to read)
     outcome   type "outcome", id (of the decision), agent, step (index in its plan, composite skills
               expanded), skill and args (as called), composite (the composite skill the step belongs
               to, if any), runs and params (the registered skill that ran and its kernel parameters),
@@ -73,6 +75,7 @@ class DecisionLog:
         self.next_id = 0
         self.seen_models: set = set()
         self.woke: dict[int, tuple] = {}  # agent -> (obs dict, ticket or None) of its latest wake
+        self.woke_playbooks: dict[int, tuple] = {}  # agent -> (offered, shown in full) of its latest wake
 
     def bind(self, cog) -> None:
         self.cog = cog
@@ -98,6 +101,12 @@ class DecisionLog:
         """An agent was woken and asked its controller; `out` is a Decision or a pending answer."""
         ticket = getattr(out, "ticket", None)
         self.woke[a] = (obs.to_dict() if self.observations else None, ticket)
+        pbs = getattr(obs, "playbooks", None)
+        if pbs:
+            shown = [p["name"] for p in pbs if "instructions" in p] + list(obs.playbook_text or {})
+            self.woke_playbooks[a] = ([p["name"] for p in pbs], shown)
+        else:
+            self.woke_playbooks.pop(a, None)
         src = ticket.source if ticket is not None and ticket.source else None
         if src is not None:
             key = tuple(src.get(k) for k in ("controller", "model", "version", "backend"))
@@ -113,12 +122,16 @@ class DecisionLog:
         if dec is not None:
             row["decision"] = {"skill_calls": [c.__dict__ for c in dec.skill_calls], "messages": [m.__dict__ for m in dec.messages],
                                "memory": dec.memory_update}
+            if getattr(dec, "read", None):
+                row["decision"]["read_skill"] = list(dec.read)
         rid = self.next_id
         self.next_id += 1
         obs, ticket = self.woke.get(a, (None, None))
         row["id"] = rid
         if self.observations:
             row["obs"] = obs
+        if a in self.woke_playbooks:
+            row["playbooks"], row["playbook_text"] = self.woke_playbooks[a]
         if ticket is not None:
             row.update(ticket.source or {})
             r = ticket.request

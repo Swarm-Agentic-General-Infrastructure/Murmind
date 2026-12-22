@@ -439,6 +439,8 @@ def cognition_state(cog, in_flight: str = "error") -> dict:
     for k in ("s_status", "s_count"):
         if hasattr(cog, k):
             d[k] = getattr(cog, k)
+    if getattr(cog, "offered_playbooks", None) or getattr(cog, "read", None):
+        d["playbooks"] = {"offered": cog.offered_playbooks, "read": cog.read}
     ch = cog.channel
     if ch is not None:
         d["channel"] = {"rng": ch.rng.bit_generator.state, "stats": ch.stats,
@@ -453,6 +455,8 @@ def cognition_state(cog, in_flight: str = "error") -> dict:
                     "plan": {a: [rid, step, [[_call_dict(c), comp] for c, comp in calls]] for a, (rid, step, calls) in log.plan.items()},
                     "woke": {a: [obs, tk.ref(t) if t is not None and (t.done or id(t) in live) else None]
                              for a, (obs, t) in log.woke.items()}}
+        if getattr(log, "woke_playbooks", None):
+            d["log"]["woke_playbooks"] = {a: [list(x), list(y)] for a, (x, y) in log.woke_playbooks.items()}
     d["tickets"] = tk.dump()
     return d
 
@@ -479,6 +483,9 @@ def load_cognition_state(cog, d: dict) -> None:
     for k in ("s_status", "s_count"):
         if k in d:
             setattr(cog, k, np.asarray(d[k]))
+    pb = d.get("playbooks") or {}
+    cog.offered_playbooks = {int(a): list(v) for a, v in pb.get("offered", {}).items()}
+    cog.read = {int(a): dict(v) for a, v in pb.get("read", {}).items()}
     cog._full = None
     cog.pending = {}
     for a, p in d["pending"].items():
@@ -514,3 +521,4 @@ def load_cognition_state(cog, d: dict) -> None:
         log.open_runs = {int(a): tuple(v) for a, v in L["open_runs"].items()}
         log.plan = {int(a): (rid, step, [(_call_obj(c), comp) for c, comp in calls]) for a, (rid, step, calls) in L["plan"].items()}
         log.woke = {int(a): (obs, tickets[t] if t is not None else None) for a, (obs, t) in L["woke"].items()}
+        log.woke_playbooks = {int(a): (x, y) for a, (x, y) in L.get("woke_playbooks", {}).items()}

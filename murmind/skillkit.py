@@ -25,6 +25,12 @@ skill id and parameters (types, ranges, clamping to the body's max speed, neighb
 must still be locally visible), and `skill_schemas` gives the tool descriptions (JSON schema).
 Parameter presets and composite skills (sequences of skill calls) can be registered at any time,
 also while a world runs; they need no compilation.
+
+Playbooks are a fourth kind of entry, kept apart from the skills (PLAYBOOKS): guidance in natural
+language for model controllers on when and how to use the skills and messaging, as in the body of
+an Agent Skills SKILL.md. A playbook adds no motion primitive and is not a tool; it reaches the
+model through its observation (murmind.cognition, offer=), in full or by name and description
+with the full text on request.
 """
 
 from __future__ import annotations
@@ -305,8 +311,41 @@ def composite(name: str, steps: list[Step | dict], params: dict | None = None, d
     return c
 
 
+@dataclass
+class Playbook:
+    """Guidance for model controllers: when and how to use the registered skills and messaging. `uses`: the
+    skills it refers to. Not a tool; offered to models through their observation."""
+
+    name: str
+    description: str
+    instructions: str
+    uses: list = field(default_factory=list)
+    meta: dict = field(default_factory=dict)
+    kind = "playbook"
+
+
+PLAYBOOKS: dict[str, Playbook] = {}  # registration order
+
+
+def playbook(name: str, description: str, instructions: str, uses: list | None = None, meta: dict | None = None) -> Playbook:
+    """Register a playbook (see the module docstring). Its name may not be that of a skill or tool."""
+    if name in REGISTRY or any(s.tool == name for s in REGISTRY.values()):
+        raise SkillError(f"'{name}' is a skill; a playbook needs another name")
+    pb = Playbook(name, description, instructions, list(uses or []), dict(meta or {}))
+    PLAYBOOKS[name] = pb
+    return pb
+
+
+def playbooks(names=None) -> list[Playbook]:
+    """Registered playbooks, in registration order (optionally only those named)."""
+    return [p for p in PLAYBOOKS.values() if names is None or p.name in names]
+
+
 def unregister(name: str) -> None:
-    """Remove a preset or composite (code skills stay, since agents may run them)."""
+    """Remove a preset, composite or playbook (code skills stay, since agents may run them)."""
+    if name in PLAYBOOKS:
+        del PLAYBOOKS[name]
+        return
     s = REGISTRY.get(name)
     if isinstance(s, SkillSpec) and s.base is None:
         raise SkillError(f"'{name}' is a code skill and cannot be removed")
@@ -621,6 +660,10 @@ def _p_dict(p: Param) -> dict:
 
 
 def to_dict(name: str) -> dict:
+    if name in PLAYBOOKS:
+        p = PLAYBOOKS[name]
+        return {"kind": "playbook", "name": p.name, "description": p.description, "instructions": p.instructions,
+                "uses": list(p.uses), "meta": p.meta}
     s = REGISTRY[name]
     if isinstance(s, Composite):
         return {"kind": "composite", "name": s.name, "description": s.description, "tool": s.tool, "meta": s.meta,
@@ -637,23 +680,28 @@ def from_dict(d: dict):
     if kind == "composite":
         d["params"] = {k: Param(**v) for k, v in d.get("params", {}).items()}
         return composite(**d)
+    if kind == "playbook":
+        return playbook(**d)
     return preset(**d)
 
 
 def save_library(path: str, names=None) -> None:
-    """Write presets and composites (with their meta: provenance, scene, evaluation) as JSON lines."""
+    """Write presets, composites and playbooks (with their meta: provenance, scene, evaluation) as JSON lines."""
     with open(path, "w") as f:
         for k, s in REGISTRY.items():
             if (names is None or k in names) and (isinstance(s, Composite) or s.base is not None):
                 f.write(json.dumps(to_dict(k)) + "\n")
+        for k in PLAYBOOKS:
+            if names is None or k in names:
+                f.write(json.dumps(to_dict(k)) + "\n")
 
 
 def load_library(path: str) -> list:
-    """Register the presets and composites of a library file (other line kinds, e.g. a skill library's
+    """Register the presets, composites and playbooks of a library file (other line kinds, e.g. a skill library's
     rejected or retired entries, are skipped)."""
     with open(path) as f:
         rows = [json.loads(line) for line in f if line.strip()]
-    return [from_dict(d) for d in rows if d.get("kind") in ("preset", "composite")]
+    return [from_dict(d) for d in rows if d.get("kind") in ("preset", "composite", "playbook")]
 
 
 from murmind import skills as _builtins  # noqa: E402,F401  (the built-in skills take their ids first)

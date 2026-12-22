@@ -7,7 +7,9 @@ A summarizer is any callable `summarize(evidence) -> list[SkillProposal]`. How t
                    successful calls) into named presets of the skill that ran them
     SequenceMiner  turns frequent successful sequences of skill calls into composite skills
     LLMSummarizer  formats the evidence into a prompt, asks a model through any ModelBackend
-                   (or a plain function), and parses proposals from its JSON answer
+                   (or a plain function), and parses proposals from its JSON answer; with
+                   mode="playbooks" it proposes playbooks (guidance on when and how to use the
+                   skills and messaging) from the evidence and the outcomes the user supplies
 """
 
 from __future__ import annotations
@@ -236,6 +238,44 @@ Experience (JSON):
 Answer with one JSON object {{"skills": [...]}} and nothing else."""
 
 
+PLAYBOOK_TEMPLATE = """You maintain the playbooks of a robot swarm. A playbook is guidance for the model that controls one robot:
+when to use which of its skills and messages, and how. It adds no new skill. A robot knows only its own state and position,
+its neighbors (by local handles that change between decisions), its sensors, its memory and messages from nearby robots.
+There are no global ids, no map and no global counts, so a playbook may only refer to what a robot can sense or remember.
+From the experience and outcomes below, propose up to {max_skills} playbooks that would improve the outcomes in this scene. Each is
+{{"kind": "playbook", "name": <lowercase words joined by underscores>, "description": <what it does and when to use it, one or two sentences>,
+ "definition": {{"instructions": <short numbered steps in plain language>, "uses": [<the skills and tools it refers to>]}}}}
+Skills the robot can call:
+{skills}
+Other tools: send_message (a short text to nearby robots), remember (facts kept in memory).
+Playbooks that exist already (do not repeat them):
+{playbooks}
+Experience (JSON):
+{evidence}
+Outcomes (JSON):
+{outcomes}
+Answer with one JSON object {{"skills": [...]}} and nothing else."""
+
+
+def playbook_schema(max_instructions: int = 4000) -> dict:
+    """PROPOSAL_SCHEMA for playbooks: `uses` limited to the skills offered to models and the messaging tools."""
+    uses = [s.tool for s in skillkit.tools() if not isinstance(s, skillkit.Composite)] + ["send_message", "remember"]
+    return {"type": "object", "properties": {"skills": {"type": "array", "items": {
+        "type": "object",
+        "properties": {"kind": {"const": "playbook"}, "name": {"type": "string", "pattern": "^[a-z][a-z0-9]*(_[a-z0-9]+)*$",
+                                                                "maxLength": 64},
+                       "description": {"type": "string", "maxLength": 1024}, "tags": {"type": "array", "items": {"type": "string"}},
+                       "definition": {"type": "object", "properties": {
+                           "instructions": {"type": "string", "maxLength": max_instructions},
+                           "uses": {"type": "array", "items": {"enum": uses}}}, "required": ["instructions", "uses"]}},
+        "required": ["kind", "name", "description", "definition"]}}},
+        "required": ["skills"]}
+
+
+def _playbook_catalog() -> str:
+    return "\n".join(f"- {p.name}: {p.description}" for p in skillkit.playbooks()) or "none"
+
+
 def _skill_catalog() -> str:
     lines = []
     for s in skillkit.REGISTRY.values():
@@ -248,23 +288,44 @@ def _skill_catalog() -> str:
 
 class LLMSummarizer:
     """Asks a model for proposals. `backend`: a ModelBackend (submit / drain, e.g. a mock Gateway, a RemoteGateway)
-    or a function prompt -> text. `template` (str.format with evidence, skills, max_skills) or a function
-    evidence -> prompt is the prompt, the user's choice. The answer is parsed as {"skills": [...]} and the
-    request carries PROPOSAL_SCHEMA for constrained decoding."""
+    or a function prompt -> text. `template` (str.format with evidence, skills, max_skills, and for playbooks
+    playbooks and outcomes) or a function evidence -> prompt is the prompt, the user's choice. The answer is
+    parsed as {"skills": [...]} and the request carries a JSON schema for constrained decoding ("auto":
+    PROPOSAL_SCHEMA, or playbook_schema() with mode="playbooks").
 
-    def __init__(self, backend, template: str | Callable[[Evidence], str] = TEMPLATE, max_skills: int = 3,
+    mode="playbooks" proposes playbooks (PLAYBOOK_TEMPLATE by default). `outcomes` (a dict, or a function
+    evidence -> dict) is outcome-oriented evidence for the prompt, e.g. episode metrics or A/B results; by
+    default the decision counts of the evidence (decisions, invalid answers, messages)."""
+
+    def __init__(self, backend, template: str | Callable[[Evidence], str] | None = None, max_skills: int = 3,
                  examples: int = 3, max_tokens: int = 1024, model: str | None = None, version: str | None = None,
-                 schema: dict | None = PROPOSAL_SCHEMA, name: str = "llm_summarizer"):
+                 schema: dict | None | str = "auto", name: str = "llm_summarizer", mode: str = "skills",
+                 outcomes: dict | Callable[[Evidence], dict] | None = None):
+        if mode not in ("skills", "playbooks"):
+            raise ValueError("mode must be 'skills' or 'playbooks'")
+        template = template if template is not None else (PLAYBOOK_TEMPLATE if mode == "playbooks" else TEMPLATE)
         self.backend, self.template, self.max_skills, self.examples = backend, template, max_skills, examples
-        self.max_tokens, self.model, self.version, self.schema, self.name = max_tokens, model, version, schema, name
+        self.max_tokens, self.model, self.version, self._schema, self.name = max_tokens, model, version, schema, name
+        self.mode, self.outcomes = mode, outcomes
         self.last_prompt: str | None = None
         self.last_answer: str | None = None
+
+    @property
+    def schema(self) -> dict | None:
+        if self._schema == "auto":
+            return playbook_schema() if self.mode == "playbooks" else PROPOSAL_SCHEMA
+        return self._schema
 
     def prompt(self, ev: Evidence) -> str:
         if callable(self.template):
             return self.template(ev)
+        extra = {}
+        if self.mode == "playbooks":
+            out = self.outcomes(ev) if callable(self.outcomes) else self.outcomes
+            extra = {"playbooks": _playbook_catalog(),
+                     "outcomes": json.dumps(out if out is not None else {"decisions": ev.decisions}, default=float)}
         return self.template.format(evidence=json.dumps(ev.summary(self.examples), default=float), skills=_skill_catalog(),
-                                    max_skills=self.max_skills)
+                                    max_skills=self.max_skills, **extra)
 
     def ask(self, prompt: str) -> str:
         if not hasattr(self.backend, "submit"):

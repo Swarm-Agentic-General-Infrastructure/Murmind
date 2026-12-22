@@ -25,6 +25,7 @@ class EventKind(IntEnum):
     HEARTBEAT = 7  # longest allowed gap between decisions
     START = 8
     SENSED = 9  # raised by an event source (a sensor or region, see Cognition.add_event_source); details in info
+    READ = 10  # the agent asked to read a playbook (read_skill); its text is in this observation
 
 
 @dataclass
@@ -70,6 +71,10 @@ class Observation:
     last_error: str | None = None
     sensors: dict | None = None  # sensor readings by sensor name, agent ids already mapped to local handles
     skills: list | None = None  # tool names offered for this decision (when Cognition has a retriever); None: all
+    # playbooks offered for this decision, ordered by name: {"name", "description"} and, when shown in full,
+    # "instructions". Not part of to_dict(): formatters place them (stable, ahead of the observation).
+    playbooks: list | None = None
+    playbook_text: dict | None = None  # name -> instructions of playbooks the agent asked to read (read_skill)
 
     def to_dict(self) -> dict:
         r = lambda v: [round(float(x), 2) for x in v]
@@ -105,16 +110,19 @@ class Decision:
     skill_calls: list[SkillCall] = field(default_factory=list)
     messages: list[OutgoingMessage] = field(default_factory=list)
     memory_update: dict | None = None
+    read: list[str] = field(default_factory=list)  # playbooks to read (their text comes in the next observation)
 
     @staticmethod
     def from_dict(d: dict) -> "Decision":
         calls = d.get("skill_calls")
+        read = d.get("read_skill") or []
         if calls is None and "skill" in d:  # a single call is also accepted
             calls = [d]
         return Decision(
             skill_calls=[SkillCall(c["skill"], dict(c.get("args", {})), c.get("timeout")) for c in calls or []],
             messages=[OutgoingMessage(m["text"], m.get("to")) for m in d.get("messages", [])],
             memory_update=d.get("memory"),
+            read=[read] if isinstance(read, str) else [str(x) for x in read],
         )
 
 

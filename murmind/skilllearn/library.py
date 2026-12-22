@@ -6,9 +6,11 @@ admitted (registered, offered to controllers), rejected (failed validation or ev
 retired (was admitted; removed for lack of use or for doing worse). A new proposal under a
 taken name becomes the next version of it.
 
-Saved as JSON lines in the format of `skillkit.save_library`: admitted skills are ordinary preset
-and composite lines, with the library's record under meta["library"], so `skillkit.load_library`
-registers them; the other entries are "library_entry" lines, which skillkit skips.
+Saved as JSON lines in the format of `skillkit.save_library`: admitted skills are ordinary preset,
+composite and playbook lines, with the library's record under meta["library"], so
+`skillkit.load_library` registers them; the other entries are "library_entry" lines, which skillkit
+skips. `export_skills` / `import_skills` write and read the same entries as Agent Skills folders
+(murmind.skilllearn.skillmd).
 """
 
 from __future__ import annotations
@@ -23,6 +25,11 @@ from murmind.skilllearn.evidence import Evidence
 from murmind.skilllearn.proposals import Check, SkillProposal, validate
 
 STATUSES = ("candidate", "admitted", "rejected", "retired")
+
+
+def registered_entry(name: str):
+    """The registered skill or playbook of that name, or None."""
+    return skillkit.PLAYBOOKS.get(name) or skillkit.REGISTRY.get(name)
 
 
 @dataclass
@@ -71,6 +78,9 @@ class SkillLibrary:
         """Add a proposal (validated here unless a Check is given); rejected ones are kept as rejected."""
         prev = self.current(proposal.name)
         replace = prev is not None and prev.status == "admitted"
+        if check is None and proposal.kind == "playbook":
+            validate_kw.setdefault("existing", [e.proposal for e in self if e.proposal.kind == "playbook"
+                                                and e.status in ("candidate", "admitted")])
         check = check if check is not None else validate(proposal, replace=replace, **validate_kw)
         e = Entry(proposal, (prev.version + 1) if prev else 1)
         e.status = "candidate" if check.ok else "rejected"
@@ -106,13 +116,22 @@ class SkillLibrary:
             return
         e.status = "retired"
         e.notes.append(f"retired: {reason}" if reason else "retired")
-        if name in skillkit.REGISTRY:
+        if registered_entry(name) is not None:
             skillkit.unregister(name)
 
     # ---- usage and retirement ---------------------------------------------------------------------
     def observe(self, ev: Evidence, time: float | None = None) -> None:
-        """Count calls, successes and failures of admitted skills in new evidence."""
+        """Count calls, successes and failures of admitted skills in new evidence. For a playbook, a call is a
+        decision whose model input held its full text, and the usage also counts how often it was offered and read."""
         for e in self.with_status("admitted"):
+            if e.proposal.kind == "playbook":
+                c = ev.playbooks.get(e.name)
+                if c is None:
+                    continue
+                for k, key in (("calls", "shown"), ("offered", "offered"), ("read", "read")):
+                    e.usage[k] = e.usage.get(k, 0) + c.get(key, 0)
+                e.usage["last_seen"] = time if time is not None else e.usage["last_seen"]
+                continue
             u = ev.usage.get(e.tool)
             if u is None:
                 continue
@@ -137,8 +156,8 @@ class SkillLibrary:
         with open(path, "w") as f:
             for versions in self.entries.values():
                 for e in versions:
-                    if e.status == "admitted" and e is versions[-1] and e.name in skillkit.REGISTRY:
-                        reg = skillkit.REGISTRY[e.name]
+                    if e.status == "admitted" and e is versions[-1] and registered_entry(e.name) is not None:
+                        reg = registered_entry(e.name)
                         reg.meta = {**reg.meta, "library": e.record()}
                         d = skillkit.to_dict(e.name)
                         d["meta"]["library"]["proposal"] = e.proposal.to_dict()
@@ -162,6 +181,44 @@ class SkillLibrary:
                 if register and e.status == "admitted":
                     prop.register(meta={"library": e.record()})
         return lib
+
+    def export_skills(self, path: str, kinds: tuple = ("playbook",), statuses: tuple | None = ("admitted", "candidate")
+                      ) -> list[str]:
+        """Write the current version of each skill of these kinds (all: KINDS) and statuses (None: all) as an Agent
+        Skills folder under `path` (murmind.skilllearn.skillmd); returns the folders."""
+        from pathlib import Path
+
+        from murmind.skilllearn.skillmd import export_entry
+
+        Path(path).mkdir(parents=True, exist_ok=True)
+        out = []
+        for e in self:
+            if e.proposal.kind in kinds and (statuses is None or e.status in statuses):
+                out.append(str(export_entry(e.proposal, e.record(), path)))
+        return out
+
+    def import_skills(self, path: str, keep_status: bool = True, **validate_kw) -> list[Entry]:
+        """Read Agent Skills folders (a folder of them, one folder, or a SKILL.md file), also hand-written ones.
+        Skills exported as admitted come back admitted and registered (with keep_status); every other skill is
+        added as a new proposal and validated (candidate or rejected)."""
+        from murmind.skilllearn.skillmd import read_entry, skill_folders
+
+        out = []
+        read = [read_entry(f) for f in skill_folders(path)]
+        read.sort(key=lambda x: not (keep_status and x[1] and x[1].get("status") == "admitted"))  # admitted first
+        for prop, rec, notes in read:
+            if keep_status and rec and rec.get("status") == "admitted":
+                e = Entry(prop, rec.get("version", 1), "admitted", rec.get("evals", []), rec.get("usage", {}),
+                          rec.get("notes", []) + notes)
+                if registered_entry(prop.name) is not None:
+                    skillkit.unregister(prop.name)
+                prop.register(meta={"library": e.record()})
+                self.entries.setdefault(prop.name, []).append(e)
+            else:
+                e = self.add(prop, **validate_kw)
+                e.notes += notes
+            out.append(e)
+        return out
 
     def table(self) -> list[dict]:
         """One row per skill (current version): status, version, scene, evaluations, usage."""

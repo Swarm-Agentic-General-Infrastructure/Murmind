@@ -19,6 +19,14 @@ never by global id), its inbox and its memory.
 Controllers are assigned per agent and can be switched while the world runs (`assign`); agents
 with different controllers and backends (rules, a mock model, remote models) run side by side.
 Decisions and their outcomes are recorded by a DecisionLog (murmind.records).
+
+Playbooks (murmind.skillkit.Playbook) reach model controllers through the observation, not as
+tools: the names that `offer` returns which are registered playbooks (without `offer`: every
+registered playbook) go into `obs.playbooks`, ordered by name. In "full" mode they carry their
+instructions; in "progressive" mode only name and description, and an agent that asks to read
+one (Decision.read, the read_skill tool) is woken again (READ) with its text in
+`obs.playbook_text`, kept for `playbook_keep` seconds. The mode is `CognitionConfig.playbooks`,
+or a controller's `playbook_mode` attribute.
 """
 
 from __future__ import annotations
@@ -53,6 +61,8 @@ class CognitionConfig:
     max_retries: int = 2  # invalid answers sent back to the model before giving up
     max_neighbors_in_obs: int = 8
     log_path: str | None = None  # JSON lines: decisions and their outcomes (murmind.records; replay and fine-tuning data)
+    playbooks: str = "full"  # offered playbooks: "full" (their text in the input) or "progressive" (read_skill on request)
+    playbook_keep: float = 0.0  # progressive: seconds a playbook's text stays in observations after a read (0: the next one)
 
 
 ID_KEYS = ("id", "sender", "agent", "target")
@@ -130,6 +140,10 @@ class Cognition:
         # None offers every registered tool
         self.offer = offer
         self.offered: dict[int, tuple] = {}  # agent -> (tool names offered, the skills their plans may run)
+        self.offered_playbooks: dict[int, list] = {}  # agent -> playbook names offered at its latest wake
+        self.read: dict[int, dict] = {}  # agent -> {playbook: time until which its text is shown}
+        if cfg.playbooks not in ("full", "progressive"):
+            raise ValueError("CognitionConfig.playbooks must be 'full' or 'progressive'")
 
         self.ev_kind = np.full(n, NO_EVENT, int)
         self.ev_info: dict[int, dict] = {}
@@ -328,7 +342,8 @@ class Cognition:
         if self.pending:
             busy[list(self.pending)] = True
         cand = ids[(self.ev_kind[ids] < NO_EVENT) & ~busy[ids]]
-        cool = (now - self.last_wake[cand] >= self.cfg.cooldown) | (self.ev_kind[cand] == EventKind.INVALID)
+        cool = (now - self.last_wake[cand] >= self.cfg.cooldown) | (self.ev_kind[cand] == EventKind.INVALID) \
+            | (self.ev_kind[cand] == EventKind.READ)
         cand = cand[cool]
         if not len(cand):
             return
@@ -340,9 +355,14 @@ class Cognition:
             self.ev_kind[a] = NO_EVENT
             obs, refs = self._observe(a, s, now)
             self.refs[a] = refs
+            pbs = list(skillkit.PLAYBOOKS)
             if self.offer is not None:
-                obs.skills = list(self.offer(a, obs, ev))
+                names = list(self.offer(a, obs, ev))
+                pbs = [n for n in names if n in skillkit.PLAYBOOKS]
+                obs.skills = [n for n in names if n not in skillkit.PLAYBOOKS] if pbs else names
                 self.offered[a] = (obs.skills, skillkit.with_steps(obs.skills))
+            if pbs or a in self.offered_playbooks:
+                self._offer_playbooks(a, obs, pbs, now)
             self.last_wake[a] = now
             self.count_at_wake[a] = self.s_count[a]
             if kind == EventKind.TIMEOUT:
@@ -357,6 +377,25 @@ class Cognition:
             else:
                 prompt = out.ticket.request.prompt if hasattr(out, "ticket") else None
                 self.pending[a] = (out, ev, refs, prompt)
+
+    def _offer_playbooks(self, a: int, obs: Observation, names: list, now: float) -> None:
+        if not names:
+            self.offered_playbooks.pop(a, None)
+            return
+        mode = getattr(self.controllers[self.ctrl[a]], "playbook_mode", None) or self.cfg.playbooks
+        pbs = sorted((skillkit.PLAYBOOKS[n] for n in dict.fromkeys(names)), key=lambda p: p.name)  # stable: prefix caching
+        full = mode == "full"
+        obs.playbooks = [{"name": p.name, "description": p.description, **({"instructions": p.instructions} if full else {})}
+                         for p in pbs]
+        self.offered_playbooks[a] = [p.name for p in pbs]
+        held = self.read.get(a)
+        if held and not full:
+            text = {n: skillkit.PLAYBOOKS[n].instructions for n in sorted(held) if n in skillkit.PLAYBOOKS and n in names}
+            obs.playbook_text = text or None
+        if held:
+            self.read[a] = {n: t for n, t in held.items() if t > now}
+            if not self.read[a]:
+                del self.read[a]
 
     def _observe(self, a: int, s: dict, now: float) -> tuple[Observation, dict]:
         cap_n = self.cfg.max_neighbors_in_obs
@@ -408,6 +447,14 @@ class Cognition:
         answer = ticket.text if ticket is not None else None
         w = self.world
         unchanged = True
+        read = getattr(dec, "read", None)
+        if read:
+            off = self.offered_playbooks.get(a, [])
+            bad = [n for n in read if n not in off]
+            if bad:
+                self._invalid(a, f"playbook '{bad[0]}' is not offered now; available: {', '.join(off) or 'none'}",
+                              ev, prompt, answer)
+                return
         if dec.skill_calls:
             try:  # validate the whole plan against what the agent sees now
                 if a in self.offered:
@@ -425,6 +472,11 @@ class Cognition:
             self._apply_call(a, calls[0], refs)
             self.plans[a] = [(c, refs) for c in calls[1:]]
         self.retries[a] = 0
+        if read:  # woken again with the text in the observation
+            held = self.read.setdefault(a, {})
+            for n in read:
+                held[n] = w.time + self.cfg.playbook_keep
+            self._raise(np.array([a]), EventKind.READ, {"read": list(dict.fromkeys(read))})
         self._adapt_heartbeat(a, ev, unchanged)
         if dec.memory_update:
             self.memory[a].update(dec.memory_update)

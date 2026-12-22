@@ -26,12 +26,22 @@ lib.save("skills.jsonl")                                # versions, provenance, 
 | Evaluate | A/B on your episodes or a bench task, several seeds, your metric; admission rule replaceable (default: better than baseline with confidence intervals apart, or by a margin). |
 | Library | Versions, provenance (sources, summarizer, model), scene, evaluations, usage; retirement of unused or failing skills; saved in the `skillkit` library format. |
 | Retrieve | Per decision, each model agent is offered the base tools plus the top-k library skills for its scene; schema, tools and validation follow that list. Off by default. |
+| Playbooks | Guidance for the model on when and how to use the skills and messages, as in an Agent Skills `SKILL.md` (no new skill). Checked for name, length, the skills it uses and a locality heuristic; offered in the observation, in full (in the system part, stable order) or by name and description with a `read_skill` tool (`CognitionConfig(playbooks="progressive")`); logged per decision; exported and imported as `SKILL.md` folders. |
+
+```python
+pbs = LLMSummarizer(backend, mode="playbooks", outcomes={"know_goal": 0.61})(ev)   # JSON-schema answer
+lib.add(p, playbook=PlaybookRules(strict_locality=True))                          # locality warnings become errors
+evaluate(pbs, make_episode, scenes, seeds, "know_goal")                           # baseline arm: no playbook
+cog = Cognition(..., cfg=CognitionConfig(playbooks="progressive"), offer=SceneRetriever(lib, scene, k_playbooks=1))
+lib.export_skills("skills/"); SkillLibrary().import_skills("skills/")             # one SKILL.md folder per playbook
+```
 
 ## Run
 
 ```bash
 python examples/skill_learning/skill_learning.py environments --genomes dev/runs/field/sweep --seeds 1 2 3
 python examples/skill_learning/skill_learning.py composite --seeds 1 2 3
+python examples/skill_learning/skill_learning.py playbook --seeds 1 2 3
 ```
 
 ## What you get
@@ -64,3 +74,12 @@ Model agents are then offered skills by scene. With the same library, the 100 mo
 | `go_to_then_flock` | mock LLM, from the evidence prompt | 0.15 / 0.13 | 4.18 ± 0.73 / 3.09 ± 0.18 | yes |
 
 Admission rule of this example: fewer decisions with confidence intervals apart, and the share at the goal no more than 0.05 lower. Driving to the goal and then flocking as one skill saves about a quarter of the model's decisions.
+
+**Playbook.** Same flock task, with the outcome that only 61% of the model agents end up knowing the goal and 0.07 messages are sent per decision. A mock LLM in playbook mode proposes two playbooks. `head_for_the_center` ("drive to (0, 0) and wait for the whole swarm") is rejected by the locality check. `relay_the_goal` (send the goal at every decision) is evaluated with the mock model, which follows it when it reads it (3 runs of 240 s):
+
+| Offered | Model agents knowing the goal (base / with) | at_goal | Messages per agent-minute | Decisions per agent-minute | Admitted |
+|---|---|---|---|---|---|
+| in full | 0.61 ± 0.05 / 0.74 ± 0.09 | 0.17 / 0.26 | 0.3 / 15.9 | 4.2 / 16.7 | no (CIs touch) |
+| progressive (`read_skill`) | 0.61 ± 0.05 / 0.72 ± 0.04 | 0.17 / 0.20 | 0.3 / 16.6 | 4.2 / 17.5 | yes |
+
+More agents learn the goal, at about four times the decisions, since every message wakes its receivers. The admitted playbook is offered by scene and exported as `skills/relay-the-goal/SKILL.md`.

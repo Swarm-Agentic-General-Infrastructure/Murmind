@@ -17,10 +17,17 @@ murmind.registry (kinds "backend", "formatter", "parser"), so that configuration
 
 Constrained decoding schemas and tool definitions are built from the skills offered to models
 (murmind.skillkit), so a newly registered skill, preset or composite shows up in them without further work.
+
+Playbooks (murmind.skillkit.Playbook) offered for a decision come in `obs.playbooks`, ordered by
+name. The formatters put them ahead of the changing part of the input (ChatFormatter: in the
+system message), so that a server's prefix cache keeps them: in full, or, in progressive mode,
+by name and description with a `read_skill` tool (JSON: a "read_skill" list) whose text comes
+back in the next observation (`obs.playbook_text`, placed after the observation).
 """
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import re
 from dataclasses import dataclass
@@ -32,7 +39,7 @@ from murmind.inference import ModelController, Request, Ticket, decision_schema,
 
 __all__ = ["ModelBackend", "ObservationFormatter", "DecisionParser", "ModelInput", "JsonFormatter", "TextFormatter",
            "ChatFormatter", "JsonParser", "ToolCallParser", "skill_schemas", "decision_schema", "skill_tools",
-           "register_backend", "make_backend", "ModelController"]
+           "register_backend", "make_backend", "ModelController", "render_playbooks", "READ_TOOL"]
 
 
 # ---- the three protocols -------------------------------------------------------------------
@@ -82,6 +89,21 @@ class DecisionParser(Protocol):
 
 
 # ---- formatters ----------------------------------------------------------------------------
+def render_playbooks(playbooks: list[dict] | None, text: dict | None = None) -> str:
+    """Markdown for offered playbooks (in full, or name and description with a note on read_skill), or for the
+    texts an agent read (`text`: name -> instructions)."""
+    if text:
+        return "\n\n".join(f"Playbook {k} (you asked to read it):\n{v}" for k, v in text.items())
+    if not playbooks:
+        return ""
+    out = ["Playbooks: guidance on when and how to use your skills and messages."]
+    for p in playbooks:
+        out.append(f"## {p['name']}\n{p['description']}" + (f"\n\n{p['instructions']}" if "instructions" in p else ""))
+    if any("instructions" not in p for p in playbooks):
+        out.append(f"To read a playbook, call {READ_TOOL} with its name; its text comes with your next observation.")
+    return "\n\n".join(out)
+
+
 class JsonFormatter:
     """The observation as one compact JSON object (same text as inference.default_prompt)."""
 
@@ -104,6 +126,8 @@ class TextFormatter:
         ev = event.to_dict()
         kind, _ = ev.pop("kind"), ev.pop("time")
         lines = [self.system] if self.system else []
+        if obs.playbooks:
+            lines.append(render_playbooks(obs.playbooks))
         lines.append(f"Time {o['time']} s. Woken by: {kind}" + (f" {json.dumps(ev)}" if ev else "") + ".")
         lines.append(f"You: type {s['type']}, position {s['position']}, heading {s['heading']}, speed {s['speed']} m/s, "
                      f"skill {s['skill']} ({s['status']}).")
@@ -120,6 +144,8 @@ class TextFormatter:
             lines.append(f"{name}: {json.dumps(readings)}")
         if "error" in o:
             lines.append(f"Your last answer was rejected: {o['error']}")
+        if obs.playbook_text:
+            lines.append(render_playbooks(None, obs.playbook_text))
         return "\n".join(lines)
 
 
@@ -136,8 +162,12 @@ class ChatFormatter:
         self.images = images
 
     def __call__(self, agent_id: int, event: Event, obs: Observation) -> ModelInput:
+        system = self.system
+        if system and obs.playbooks:  # in the system message, where a prefix cache keeps them
+            system = f"{system}\n\n{render_playbooks(obs.playbooks)}"
+            obs = dataclasses.replace(obs, playbooks=None)
         user = self.inner(agent_id, event, obs)
-        msgs = ([{"role": "system", "content": self.system}] if self.system else []) + [{"role": "user", "content": user}]
+        msgs = ([{"role": "system", "content": system}] if system else []) + [{"role": "user", "content": user}]
         return ModelInput(text=user, messages=msgs, images=self.images(agent_id, event, obs) if self.images else None)
 
 
@@ -151,10 +181,13 @@ def skill_schemas(names: list[str] | None = None, **bounds) -> list[dict]:
 
 MESSAGE_TOOL = "send_message"
 MEMORY_TOOL = "remember"
+READ_TOOL = "read_skill"
 
 
-def skill_tools(names: list[str] | None = None, messages: bool = True, memory: bool = True, **bounds) -> list[dict]:
-    """Tool definitions (OpenAI format): one tool per skill, plus sending a message and remembering facts."""
+def skill_tools(names: list[str] | None = None, messages: bool = True, memory: bool = True, readable: list | None = None,
+                **bounds) -> list[dict]:
+    """Tool definitions (OpenAI format): one tool per skill, plus sending a message and remembering facts, and
+    read_skill over the `readable` playbooks (progressive disclosure)."""
     tools = []
     for s in skill_schemas(names, **bounds):
         p = json.loads(json.dumps(s["parameters"]))
@@ -170,6 +203,11 @@ def skill_tools(names: list[str] | None = None, messages: bool = True, memory: b
         tools.append({"type": "function", "function": {
             "name": MEMORY_TOOL, "description": "Keep facts; they come back in your observation next time.",
             "parameters": {"type": "object"}}})
+    if readable:
+        tools.append({"type": "function", "function": {
+            "name": READ_TOOL, "description": "Read the full text of a playbook; it comes with your next observation.",
+            "parameters": {"type": "object", "properties": {"name": {"type": "string", "enum": list(readable)}},
+                           "required": ["name"]}}})
     return tools
 
 
@@ -197,20 +235,23 @@ class JsonParser:
     """
 
     def __init__(self, schema: bool | dict | None = None, skills: list[str] | None = None, strict_args: bool = False,
-                 **bounds):
+                 readable: list[str] | None = None, **bounds):
         self._fixed = None if schema is True else (schema or None)
-        self._live = _Offered(skills, lambda: decision_schema(skills, strict_args, **bounds)) if schema is True else None
+        self._live = _Offered(skills, lambda: decision_schema(skills, strict_args, readable=readable, **bounds)) \
+            if schema is True else None
         self._args = (schema, strict_args, bounds)
         self._restricted: dict = {}
 
-    def restrict(self, names: list[str]) -> JsonParser:
-        """The same parser with the schema over only these skills (a live schema only; a fixed one is kept)."""
+    def restrict(self, names: list[str] | None, readable: list[str] | None = None) -> JsonParser:
+        """The same parser with the schema over only these skills (None: all), and a read_skill list over the
+        `readable` playbooks (a live schema only; a fixed one is kept)."""
         if self._live is None:
             return self
-        key = tuple(names)
+        key = (tuple(names) if names is not None else None, tuple(readable)) if readable else tuple(names)
         if key not in self._restricted:
             schema, strict_args, bounds = self._args
-            self._restricted[key] = JsonParser(schema, list(names), strict_args, **bounds)
+            self._restricted[key] = JsonParser(schema, None if names is None else list(names), strict_args,
+                                               list(readable) if readable else None, **bounds)
         return self._restricted[key]
 
     @property
@@ -239,13 +280,20 @@ class ToolCallParser:
         self._bounds = bounds
         self._restricted: dict = {}
 
-    def restrict(self, names: list[str]) -> ToolCallParser:
-        """The same parser with tool definitions for only these skills (live tools only)."""
+    def restrict(self, names: list[str] | None, readable: list[str] | None = None) -> ToolCallParser:
+        """The same parser with tool definitions for only these skills (None: all), and read_skill over the
+        `readable` playbooks (live tools only)."""
         if self._live is None:
             return self
-        key = tuple(names)
+        key = (tuple(names) if names is not None else None, tuple(readable)) if readable else tuple(names)
         if key not in self._restricted:
-            self._restricted[key] = ToolCallParser(list(names), **self._bounds)
+            if readable:
+                n, r = None if names is None else list(names), list(readable)
+                p = ToolCallParser(n, tools=None, **self._bounds)
+                p._live = _Offered(n, lambda: skill_tools(n, readable=r, **self._bounds))
+                self._restricted[key] = p
+            else:
+                self._restricted[key] = ToolCallParser(list(names), **self._bounds)
         return self._restricted[key]
 
     @property
@@ -274,7 +322,7 @@ class ToolCallParser:
             raise ValueError(f"tool call is not valid JSON: {e.msg}") from None
 
     def __call__(self, text: str) -> Decision:
-        calls, messages, memory = [], [], None
+        calls, messages, memory, read = [], [], None, []
         for c in self._calls(text):
             args = c.get("arguments") or {}
             if isinstance(args, str):
@@ -288,11 +336,13 @@ class ToolCallParser:
                 messages.append({"text": str(args.get("text", "")), "to": args.get("to")})
             elif c["name"] == MEMORY_TOOL:
                 memory = {**(memory or {}), **args}
+            elif c["name"] == READ_TOOL:
+                read.append(str(args.get("name", "")))
             else:
                 args = dict(args)
                 timeout = args.pop("timeout", None)
                 calls.append({"skill": c["name"], "args": args, "timeout": timeout})
-        return Decision.from_dict({"skill_calls": calls, "messages": messages, "memory": memory})
+        return Decision.from_dict({"skill_calls": calls, "messages": messages, "memory": memory, "read_skill": read})
 
 
 # ---- registry ------------------------------------------------------------------------------

@@ -308,7 +308,10 @@ class ModelController:
             request = Request(agent_id, text, self.max_tokens, submit_time=event.time, model=self.model,
                               messages=messages, images=getattr(inp, "images", None))
         parse = self.parse
-        if getattr(obs, "skills", None) is not None and hasattr(parse, "restrict"):
+        readable = [p["name"] for p in getattr(obs, "playbooks", None) or [] if "instructions" not in p]
+        if readable and hasattr(parse, "restrict"):  # progressive playbooks: read_skill over those not shown in full
+            parse = parse.restrict(getattr(obs, "skills", None), readable=readable)
+        elif getattr(obs, "skills", None) is not None and hasattr(parse, "restrict"):
             parse = parse.restrict(obs.skills)  # only the skills offered for this decision
         request.schema = getattr(parse, "schema", None)
         request.tools = getattr(parse, "tools", None)
@@ -318,8 +321,15 @@ class ModelController:
 
 
 def default_prompt(agent_id: int, event: Event, obs: Observation, system: str = "") -> str:
-    """A compact JSON prompt: system text, the waking event and the local observation."""
-    return json.dumps({"system": system, "event": event.to_dict(), "observation": obs.to_dict()}, separators=(",", ":"))
+    """A compact JSON prompt: system text, the offered playbooks (if any; ahead of what changes), the waking event,
+    the local observation and the text of playbooks the agent asked to read (if any)."""
+    d = {"system": system}
+    if getattr(obs, "playbooks", None):
+        d["playbooks"] = obs.playbooks
+    d.update(event=event.to_dict(), observation=obs.to_dict())
+    if getattr(obs, "playbook_text", None):
+        d["playbook_text"] = obs.playbook_text
+    return json.dumps(d, separators=(",", ":"))
 
 
 @dataclass
@@ -677,7 +687,7 @@ registry.register("backend", "function", FunctionBackend, description="any block
 
 
 def decision_schema(names: list[str] | None = None, strict_args: bool = False, max_calls: int = 3, max_messages: int = 2,
-                    max_text: int = 120, **bounds) -> dict:
+                    max_text: int = 120, readable: list[str] | None = None, **bounds) -> dict:
     """JSON schema of a decision for constrained decoding, over the skills offered to models (murmind.skillkit).
 
     With strict_args, each skill call is checked against that skill's arguments (skillkit.call_schema;
@@ -692,7 +702,7 @@ def decision_schema(names: list[str] | None = None, strict_args: bool = False, m
         call = {"type": "object", "properties": {"skill": {"type": "string", "enum": [s.tool for s in skillkit.tools(names)]},
                                                  "args": {"type": "object"}, "timeout": {"type": "number"}},
                 "required": ["skill"]}
-    return {
+    d = {
         "type": "object",
         "properties": {
             "skill_calls": {"type": "array", "maxItems": max_calls, "items": call},
@@ -703,6 +713,9 @@ def decision_schema(names: list[str] | None = None, strict_args: bool = False, m
         },
         "required": ["skill_calls"],
     }
+    if readable:  # progressive playbooks: names whose text the model may ask for
+        d["properties"]["read_skill"] = {"type": "array", "maxItems": len(readable), "items": {"type": "string", "enum": list(readable)}}
+    return d
 
 
 def __getattr__(name):

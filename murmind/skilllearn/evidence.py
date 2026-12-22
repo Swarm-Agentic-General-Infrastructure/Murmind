@@ -8,6 +8,10 @@ Two kinds of experience are read into one `Evidence` set:
 - trait snapshots of an evolving population (the .npz files of examples/evolution, or a live
   Lifecycle): the parameter sets of a skill that survived selection in an environment.
 
+Decision counts (decisions, invalid answers, messages sent) and, when playbooks were offered,
+per playbook how often it was offered, shown in full and asked for (read_skill) are kept too, so
+that effects can be attributed to the playbooks that were in the model input.
+
 Each source carries a scene descriptor: the environment parameters of the run (a "meta" line of
 the log, or given by the caller). Observations are reduced to short situation summaries by a
 replaceable function; nothing global is added to them.
@@ -135,11 +139,14 @@ class Evidence:
     scene: dict = field(default_factory=dict)  # the scene the evidence comes from (merged sources: common keys)
     sources: list[str] = field(default_factory=list)
     models: list[dict] = field(default_factory=list)  # models that made the decisions
+    decisions: dict = field(default_factory=dict)  # counts: decisions, invalid, messages, read_requests
+    playbooks: dict = field(default_factory=dict)  # name -> {"offered", "shown", "read"} (decisions)
 
     def merge(self, other: Evidence) -> Evidence:
         out = Evidence(dict(self.usage), self.traces + other.traces, self.genomes + other.genomes,
                        _common(self.scene, other.scene) if self.sources else dict(other.scene),
-                       self.sources + other.sources, self.models + other.models)
+                       self.sources + other.sources, self.models + other.models, _add(self.decisions, other.decisions),
+                       {k: _add(self.playbooks.get(k, {}), other.playbooks.get(k, {})) for k in {**self.playbooks, **other.playbooks}})
         for k, u in other.usage.items():
             if k in out.usage:
                 a = out.usage[k]
@@ -158,7 +165,13 @@ class Evidence:
              "skills": [u.summary(examples) for u in sorted(self.usage.values(), key=lambda u: -u.calls)]}
         if self.genomes:
             d["populations"] = [_genome_summary(g) for g in self.genomes]
+        if self.playbooks:
+            d["playbooks"] = self.playbooks
         return d
+
+
+def _add(a: dict, b: dict) -> dict:
+    return {k: a.get(k, 0) + b.get(k, 0) for k in {**a, **b}}
 
 
 def _common(a: dict, b: dict) -> dict:
@@ -178,13 +191,14 @@ def from_log(path: str, scene: dict | None = None, success: Callable[[dict], boo
     """Evidence from a DecisionLog file. The scene is the log's "meta" line updated by `scene`.
     `success(outcome_row)` labels each execution (True, False or None for undecided)."""
     src = str(path)
-    meta, decisions, outcomes, models = {}, {}, [], []
+    meta, decisions, outcomes, models, counts, pbs = {}, {}, [], [], {}, {}
     with open(path) as f:
         for line in f:
             r = json.loads(line)
             t = r.get("type")
             if t is None and "id" in r:
                 decisions[r["id"]] = r
+                _count(r, counts, pbs)
             elif t == "outcome":
                 outcomes.append(r)
             elif t == "meta":
@@ -192,7 +206,7 @@ def from_log(path: str, scene: dict | None = None, success: Callable[[dict], boo
             elif t == "model":
                 models.append({k: r.get(k) for k in ("controller", "kind", "model", "version", "backend")})
     sc = {**meta.get("scene", {}), **(scene or {})}
-    ev = Evidence(scene=sc, sources=[src], models=models)
+    ev = Evidence(scene=sc, sources=[src], models=models, decisions=counts, playbooks=pbs)
     traces: dict[int, Trace] = {}
     comp_runs: dict[tuple, list] = {}
     for o in outcomes:
@@ -234,6 +248,18 @@ def from_log(path: str, scene: dict | None = None, success: Callable[[dict], boo
         tr.steps.sort(key=lambda s: s.t0)
     ev.traces = sorted(traces.values(), key=lambda t: t.agent)
     return ev
+
+
+def _count(r: dict, counts: dict, pbs: dict) -> None:
+    dec = r.get("decision") or {}
+    read = dec.get("read_skill") or []
+    for k, v in (("decisions", 1), ("invalid", 1 if r.get("error") else 0), ("messages", len(dec.get("messages") or [])),
+                 ("read_requests", len(read))):
+        counts[k] = counts.get(k, 0) + v
+    for key, names in (("offered", r.get("playbooks") or []), ("shown", r.get("playbook_text") or []), ("read", read)):
+        for n in names:
+            c = pbs.setdefault(n, {"offered": 0, "shown": 0, "read": 0})
+            c[key] += 1
 
 
 def from_genomes(path: str, skill: str = "forage", scene: dict | None = None, names: list[str] | None = None) -> Evidence:

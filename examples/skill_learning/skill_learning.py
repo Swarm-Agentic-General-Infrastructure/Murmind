@@ -1,6 +1,6 @@
 """Skills summarized from experience, checked, evaluated, kept and offered by scene.
 
-Two loops with murmind.skilllearn:
+Three loops with murmind.skilllearn:
 
 environments  Traits evolved where food stays put and where it moves every 60 s
               (examples/evolution, --env field) are summarized into one FORAGE preset per
@@ -14,9 +14,15 @@ composite     Model agents (mock) lead a flock to a goal while every decision an
               skill (and a mock LLM proposes one from a prompt), which is evaluated by A/B
               against the baseline skill set and admitted if it saves decisions without
               losing the goal.
+playbook      From the same kind of logs and their outcomes, a mock LLM proposes playbooks
+              (guidance on when to use the skills and messages, no new skill). They are
+              validated (one is rejected by the locality check), evaluated by A/B with the
+              playbook offered in full and progressively (read_skill), admitted, offered by
+              scene and exported as Agent Skills folders (SKILL.md).
 
     python examples/skill_learning/skill_learning.py environments --genomes dev/runs/field/sweep --seeds 1 2 3
     python examples/skill_learning/skill_learning.py composite --seeds 1 2 3
+    python examples/skill_learning/skill_learning.py playbook --seeds 1 2 3
 """
 
 from __future__ import annotations
@@ -34,8 +40,8 @@ from murmind.cognition import Cognition, CognitionConfig
 from murmind.inference import Gateway, MockBackend, ModelController, ServerModel, default_prompt
 from murmind.models import JsonParser
 from murmind.records import DecisionLog
-from murmind.skilllearn import (BetterThanBaseline, LLMSummarizer, PresetMiner, SceneRetriever, SequenceMiner, SkillLibrary,
-                                evaluate, run_arm, from_genomes, from_log)
+from murmind.skilllearn import (BetterThanBaseline, LLMSummarizer, PlaybookRules, PresetMiner, SceneRetriever, SequenceMiner,
+                                SkillLibrary, evaluate, run_arm, from_genomes, from_log)
 
 SCENES = {"fixed": {"food_size_m": 10, "food_change_s": 0}, "moving": {"food_size_m": 10, "food_change_s": 60}}
 
@@ -155,15 +161,41 @@ def environments(args) -> None:
 FLOCK = [1.0, 0.05, 0.05, 0.4, 0.5, 0.05, 2.0]
 
 
+RELAY = "each time you wake"  # the mock model's reading of a playbook: this phrase means "send the goal at every decision"
+
+
+def playbook_reaction(q: dict, base_answer: str) -> str:
+    """How the mock model follows playbooks. Shown in full (or read with read_skill), a playbook that says to pass
+    the goal on each time it wakes makes it send its goal at every decision, not only the first time and on
+    heartbeats; it remembers that it read it. Offered by name only, it asks to read the ones it has not read."""
+    mem = q["observation"]["memory"]
+    texts = [p.get("instructions", "") for p in q.get("playbooks", [])] + list((q.get("playbook_text") or {}).values())
+    d = json.loads(base_answer)
+    relay = mem.get("relay") or any(RELAY in t for t in texts)
+    unread = [p["name"] for p in q.get("playbooks", []) if "instructions" not in p and p["name"] not in mem.get("read", [])]
+    if unread:
+        d["read_skill"] = unread
+        d["memory"] = {**(d.get("memory") or {}), "read": mem.get("read", []) + unread}
+    if relay:
+        d["memory"] = {**(d.get("memory") or {}), "relay": True}
+        goal = (d.get("memory") or {}).get("goal") or mem.get("goal")
+        if goal is not None and not d.get("messages"):
+            d["messages"] = [{"text": f"goal {goal[0]:.1f} {goal[1]:.1f}"}]
+    return json.dumps(d)
+
+
 def informed_mock(goal_r: float, rng):
     """The informed-flock mock model; when it is offered a composite that starts with navigate_to, informed
-    agents call it with their goal instead of leading waypoint by waypoint."""
+    agents call it with their goal instead of leading waypoint by waypoint. It follows playbooks as in
+    `playbook_reaction`."""
     from murmind.bench.informed import mock_model
 
     base = mock_model(goal_r, rng, 0.0)
 
     def respond(prompt: str) -> str:
         q = json.loads(prompt)
+        if "playbooks" in q:
+            return playbook_reaction(q, base(prompt))
         o = q["observation"]
         goal = o["memory"].get("goal")
         comp = [skillkit.REGISTRY[s] for s in o.get("skills", []) if isinstance(skillkit.REGISTRY.get(s), skillkit.Composite)
@@ -201,19 +233,25 @@ def informed_episode(seconds: float, n: int = 500, models: int = 60, log_dir: st
             def progress(cog, k):  # outcome label only (observer side); never in the model input
                 return {"to_goal": -float(np.linalg.norm(cog._full_state()["pos"][k] - goal))}
             log = DecisionLog(os.path.join(log_dir, f"informed_s{seed}.jsonl"), metrics=progress, meta={"scene": scene})
-        cog = Cognition(world, [(ids, ctrl)], CognitionConfig(heartbeat=scene.get("heartbeat_s", 30.0)), gateway=gw,
+        playbooks = [s for s in skills if s in skillkit.PLAYBOOKS]  # the arm's playbook, if any, is offered
+        cog = Cognition(world, [(ids, ctrl)], CognitionConfig(heartbeat=scene.get("heartbeat_s", 30.0),
+                                                              playbooks=scene.get("playbooks", "full")), gateway=gw,
                         channel=LocalChannel(n, ChannelConfig(range=3.0, delay=0.2, drop=0.1), seed=seed),
                         max_speed=0.6, skill_defaults={"flock": FLOCK}, log=log,
-                        offer=lambda a, o, e: [s.tool for s in skillkit.tools()])
+                        offer=lambda a, o, e: [s.tool for s in skillkit.tools()] + playbooks)
         for i in ids[: int(0.3 * models)]:
             cog.memory[i]["goal"] = [float(goal[0]), float(goal[1])]
 
         def sample():
             d = np.linalg.norm(world.pos.numpy()[:, :2] - goal, axis=1)
-            return {"at_goal": float(np.mean(d < goal_r)), "decisions": cog.stats["decisions"]}
+            know = np.mean([cog.memory[i].get("goal") is not None for i in ids])
+            return {"at_goal": float(np.mean(d < goal_r)), "decisions": cog.stats["decisions"], "know_goal": float(know),
+                    "messages": cog.channel.stats["messages"]}
 
         def summarize(s):
-            return {"at_goal": s[-1]["at_goal"], "decisions_per_agent_min": s[-1]["decisions"] / models / (s[-1]["t"] / 60)}
+            per_min = models * s[-1]["t"] / 60
+            return {"at_goal": s[-1]["at_goal"], "decisions_per_agent_min": s[-1]["decisions"] / per_min,
+                    "know_goal": s[-1]["know_goal"], "messages_per_agent_min": s[-1]["messages"] / per_min}
 
         return Episode(world, seconds, sample, summarize, close=cog.close, info={"scene": scene})
 
@@ -293,17 +331,90 @@ def composite(args) -> None:
     lib.save(args.library)
 
 
+# ---- playbook: decision logs + outcomes -> playbooks -> A/B (full and progressive) -> library -> SKILL.md --------
+def mock_playbook_llm(prompt: str) -> str:
+    """Stands in for a model that reads the playbook prompt: when few model agents ended up knowing the goal and
+    few messages were sent per decision, it proposes passing the goal on at every decision; it also proposes a
+    playbook that names a place in world coordinates, which the locality check rejects."""
+    out = json.loads(prompt[prompt.index("Outcomes (JSON):") + 16: prompt.index("Answer with")])
+    if out["know_goal"] > 0.8 or out["messages_per_decision"] > 0.5:
+        return '{"skills": []}'
+    return json.dumps({"skills": [
+        {"kind": "playbook", "name": "relay_the_goal",
+         "description": "Pass the goal on to nearby robots whenever you know it. Use when you have a goal in memory or "
+                        "a neighbor told you one.",
+         "definition": {"uses": ["navigate_to", "flock", "send_message"], "instructions": (
+             f"1. If your memory holds a goal, or a message told you one, send it {RELAY}, with `send_message`, as the "
+             "text \"goal X Y\" with the numbers you know.\n"
+             "2. Keep leading towards it with `navigate_to` while you are far from it, and `flock` once you are there.\n"
+             "3. Robots that do not know the goal learn it only from you, so do not wait for a heartbeat to repeat it.")}},
+        {"kind": "playbook", "name": "head_for_the_center",
+         "description": "Gather the swarm in the middle of the arena.",
+         "definition": {"uses": ["navigate_to"], "instructions": "Drive to (0, 0) with `navigate_to` and wait there for the whole swarm."}}]})
+
+
+def playbook(args) -> None:
+    scene = {"task": "informed_flock", "n": 500, "heartbeat_s": 30.0}
+    logs = tempfile.mkdtemp()
+    make = informed_episode(args.seconds, log_dir=logs)
+    exp = run_arm(make, scene, [], args.seeds, lambda r: r["result"]["know_goal"], args.device, name="experience")
+    ev = None
+    for s in args.seeds:
+        e = from_log(os.path.join(logs, f"informed_s{s}.jsonl"), success=progressed)
+        ev = e if ev is None else ev.merge(e)
+    outcomes = {"know_goal": round(exp.mean, 3), "messages_per_decision": round(ev.decisions["messages"] / ev.decisions["decisions"], 3),
+                **ev.decisions}
+    print(json.dumps({"evidence": ev.decisions, "outcomes": outcomes}), flush=True)
+
+    lib = SkillLibrary()
+    llm = LLMSummarizer(Gateway(MockBackend(mock_playbook_llm)), mode="playbooks", outcomes=outcomes, model="mock-summarizer")
+    for p in llm(ev):
+        e = lib.add(p, playbook=PlaybookRules(strict_locality=True))
+        print(json.dumps({"proposal": p.name, "kind": p.kind, "status": e.status, "notes": e.notes}), flush=True)
+    cands = [e.proposal for e in lib.with_status("candidate")]
+    plain = informed_episode(args.seconds)
+    scenes = [{**scene, "playbooks": "full"}, {**scene, "playbooks": "progressive"}]
+    rows: dict = {}
+
+    def know_goal(r):  # the admission metric; the other numbers of each episode are kept for the report
+        rows.setdefault((r["task"], r["scene"]["playbooks"]), []).append(r["result"])
+        return r["result"]["know_goal"]
+
+    def mean(arm, mode, key):
+        return round(float(np.mean([x[key] for x in rows[(arm, mode)]])), 3)
+
+    for r in evaluate(cands, plain, scenes, args.seeds, know_goal, device=args.device):
+        lib.add_eval(r)
+        mode = r.scene["playbooks"]
+        print(json.dumps({"playbook": r.proposal, "offered": mode,
+                          "know_goal": [r.baseline.to_dict()["mean"], r.baseline.to_dict()["ci95"], r.candidate.to_dict()["mean"],
+                                        r.candidate.to_dict()["ci95"]],
+                          **{k: [mean("baseline", mode, k), mean(r.proposal, mode, k)]
+                             for k in ("at_goal", "messages_per_agent_min", "decisions_per_agent_min")},
+                          "admitted": r.admitted}), flush=True)
+    for e in list(lib):
+        lib.admit(e.name)
+    print(json.dumps({"library": lib.table()}), flush=True)
+    lib.save(args.library)
+    folders = lib.export_skills(args.skills_dir)
+    print(json.dumps({"exported": folders, "imported_back": [e.name for e in SkillLibrary().import_skills(args.skills_dir)]}),
+          flush=True)
+    retriever = SceneRetriever(lib, scene=scene, k=0, k_playbooks=1)
+    print(json.dumps({"offered_by_scene": retriever(0)[-1]}), flush=True)
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("part", choices=["environments", "composite"])
+    ap.add_argument("part", choices=["environments", "composite", "playbook"])
     ap.add_argument("--genomes", default="dev/runs/field/sweep", help="environments: folder with g_L10_T0.npz and g_L10_T60.npz")
     ap.add_argument("--minutes", type=float, default=15.0, help="environments: length of each evaluation episode")
     ap.add_argument("--seconds", type=float, default=240.0, help="composite: length of each episode")
     ap.add_argument("--seeds", type=int, nargs="+", default=[1, 2, 3])
     ap.add_argument("--library", default="skills.jsonl")
+    ap.add_argument("--skills-dir", default="skills", help="playbook: where the SKILL.md folders go")
     ap.add_argument("--device", default="cuda:0")
     args = ap.parse_args()
-    environments(args) if args.part == "environments" else composite(args)
+    {"environments": environments, "composite": composite, "playbook": playbook}[args.part](args)
 
 
 if __name__ == "__main__":

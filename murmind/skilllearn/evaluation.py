@@ -8,7 +8,9 @@ episodes come from a user-provided factory
 
 (`from_task` wraps a registered bench Task), and are run by the bench runner (murmind.bench.core.run).
 `skills` is the skill set of the arm: the factory decides what it means (which skills a model is
-offered, which preset a rule swarm runs). The user's metric is compared with mean and 95%
+offered, which preset a rule swarm runs). A playbook proposal works the same way: the baseline arm
+runs without it (not registered, so nothing offers it) and the other arm with it registered and in
+`skills`, with the same prompt otherwise. The user's metric is compared with mean and 95%
 confidence interval over the seeds, and an admission rule (replaceable) decides.
 """
 
@@ -93,7 +95,7 @@ class BetterThanBaseline:
 @contextlib.contextmanager
 def registered(proposal: SkillProposal):
     """The proposal is registered inside the block (and removed after, if it was not registered before)."""
-    had = proposal.name in skillkit.REGISTRY
+    had = proposal.name in skillkit.REGISTRY or proposal.name in skillkit.PLAYBOOKS
     if not had:
         proposal.register(meta={"trial": True})
     try:
@@ -105,8 +107,8 @@ def registered(proposal: SkillProposal):
 
 @contextlib.contextmanager
 def hidden(names):
-    """Presets and composites in `names` are unregistered inside the block and restored after."""
-    saved = [skillkit.to_dict(n) for n in names if n in skillkit.REGISTRY]
+    """Presets, composites and playbooks in `names` are unregistered inside the block and restored after."""
+    saved = [skillkit.to_dict(n) for n in names if n in skillkit.REGISTRY or n in skillkit.PLAYBOOKS]
     for d in saved:
         skillkit.unregister(d["name"])
     try:
