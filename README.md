@@ -6,7 +6,7 @@
   <img src="assets/warehouse.gif" width="32%" alt="warehouse">
 </p>
 
-*Left to right: 10,000 robots flocking at 11x real time on one GPU. Robots that know the goal (orange) lead the swarm there. News of a blocked aisle passes from robot to robot.*
+*Left to right: 10,000 robots flocking at 17x real time on one GPU. Robots that know the goal (orange) lead the swarm there. News of a blocked aisle passes from robot to robot.*
 
 **Large-scale agent-based simulator for embodied swarms with foundation-model-based controllers**
 
@@ -20,7 +20,7 @@ In Murmind, every robot is controlled by a foundation model. The model looks at 
 
 No swarm exists in a vacuum. In Murmind, the environment shapes what a swarm learns to do: put it in a different world, and different skills and behaviors emerge.
 
-Build, train and test your swarm in one place, from a handful of robots to tens of thousands.
+Build, train and test your swarm in one place, from a handful of robots to hundreds of thousands. On one A100 GPU, 10,000 flocking robots run at 17x real time and 200,000 at 5.7x.
 
 ## Open Source
 
