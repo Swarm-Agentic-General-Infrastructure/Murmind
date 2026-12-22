@@ -12,6 +12,15 @@ examples and never enter an input.
     write_jsonl(trajectories(recs, score=lambda steps: sum(default_score(r) for r in steps), top=0.2), "traj.jsonl")
 
     python -m murmind.dataset sft decisions.jsonl --out sft.jsonl --keep succeeded
+
+Formats for external trainers (`trl(rows)`, or `--format trl` on the command line): the rows above
+keep the model input as "messages"; TRL and most other trainers (verl, OpenRLHF) read
+conversational prompt-completion data instead, which also restricts the loss to the answer:
+
+    SFT          {"prompt": [system, user messages], "completion": [{"role": "assistant", "content": answer}]}
+    preferences  {"prompt": [...], "chosen": [{"role": "assistant", ...}], "rejected": [{"role": "assistant", ...}]}
+
+    datasets.load_dataset("json", data_files="sft_trl.jsonl")   # -> trl.SFTTrainer / trl.DPOTrainer
 """
 
 from __future__ import annotations
@@ -25,22 +34,27 @@ STATUS_SCORE = {"done": 1.0, "failed": -1.0, "timeout": 0.0, "replaced": 0.0}
 
 def load(path: str) -> list[dict]:
     """Decision records in log order, each with `outcomes` (its skill calls' results) and `system`."""
-    recs, by_id, systems, models = [], {}, {}, {}
     with open(path) as f:
-        for line in f:
-            r = json.loads(line)
-            t = r.get("type")
-            if t is None:
-                r["outcomes"] = []
-                recs.append(r)
-                if "id" in r:
-                    by_id[r["id"]] = r
-            elif t == "outcome" and r["id"] in by_id:
-                by_id[r["id"]]["outcomes"].append(r)
-            elif t == "model":
-                key = tuple(r.get(k) for k in ("controller", "model", "version", "backend"))
-                models[key] = r
-                systems[key] = r.get("system")
+        return join(json.loads(line) for line in f)
+
+
+def join(rows: Iterable[dict]) -> list[dict]:
+    """`load` for log rows already in memory (e.g. DecisionLog(None).rows)."""
+    recs, by_id, systems, models = [], {}, {}, {}
+    for r in rows:
+        r = dict(r)
+        t = r.get("type")
+        if t is None:
+            r["outcomes"] = []
+            recs.append(r)
+            if "id" in r:
+                by_id[r["id"]] = r
+        elif t == "outcome" and r["id"] in by_id:
+            by_id[r["id"]]["outcomes"].append(r)
+        elif t == "model":
+            key = tuple(r.get(k) for k in ("controller", "model", "version", "backend"))
+            models[key] = r
+            systems[key] = r.get("system")
     for r in recs:
         r["system"] = systems.get(tuple(r.get(k) for k in ("controller", "model", "version", "backend")))
     return recs
@@ -179,6 +193,22 @@ def write_jsonl(rows: Iterable[dict], path: str) -> int:
     return n
 
 
+def trl(rows: Iterable[dict]) -> list[dict]:
+    """SFT or preference rows (from `sft` / `preferences`) as conversational prompt-completion data for TRL.
+
+    The answer becomes an assistant message; `meta` and `margin` are kept as extra columns.
+    """
+    out = []
+    for r in rows:
+        if "chosen" in r:
+            x = {"prompt": r["messages"], "chosen": [{"role": "assistant", "content": r["chosen"]}],
+                 "rejected": [{"role": "assistant", "content": r["rejected"]}]}
+        else:
+            x = {"prompt": r["messages"][:-1], "completion": r["messages"][-1:]}
+        out.append({**x, **{k: r[k] for k in ("margin", "meta") if k in r}})
+    return out
+
+
 KEEP = {"all": is_model, "valid": valid, "succeeded": succeeded}
 
 
@@ -192,6 +222,8 @@ def main() -> None:
     ap.add_argument("--same-prompt", action="store_true", help="preferences: also pair answers to identical prompts")
     ap.add_argument("--top", type=float, default=None, help="trajectories: keep the best (count, or fraction if < 1)")
     ap.add_argument("--window", type=float, default=None, help="trajectories: split into windows of this many seconds")
+    ap.add_argument("--format", choices=["murmind", "trl"], default="murmind",
+                    help="trl: prompt / completion (SFT) or prompt / chosen / rejected (preferences) chat columns")
     a = ap.parse_args()
     recs = load(a.log)
     if a.kind == "sft":
@@ -200,6 +232,10 @@ def main() -> None:
         rows = preferences(recs, key=(lambda r: json.dumps(model_input(r))) if a.same_prompt else None)
     else:
         rows = trajectories(recs, top=a.top, window=a.window)
+    if a.format == "trl":
+        if a.kind == "trajectories":
+            ap.error("--format trl is for sft and preferences")
+        rows = trl(rows)
     print(f"{write_jsonl(rows, a.out)} rows -> {a.out}")
 
 

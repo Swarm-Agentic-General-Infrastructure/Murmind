@@ -8,7 +8,9 @@ Line types (rows without "type" are decisions; their first keys are the original
 
     decision  t, agent, event, prompt, answer, error, decision,
               id, obs (local observation), controller, kind, model, version, backend,
-              latency, tokens [prompt, output], messages (chat input), images (count)
+              latency, tokens [prompt, output], messages (chat input), images (count),
+              adapter and base (a LoRA adapter served on a base model, if the backend says so),
+              logprobs (per output token, if the backend returned them)
     outcome   type "outcome", id (of the decision), agent, step (index in its plan, composite skills
               expanded), skill and args (as called), composite (the composite skill the step belongs
               to, if any), runs and params (the registered skill that ran and its kernel parameters),
@@ -54,12 +56,14 @@ class DecisionLog:
     """Writes decision, outcome, model and switch records as JSON lines.
 
     observations=False leaves out the local observation (smaller logs; the prompt is kept).
+    path=None keeps the records in memory, in `rows` (e.g. for murmind.finetune).
     """
 
-    def __init__(self, path: str, metrics: Callable | None = None, observations: bool = True, outcomes: bool = True,
+    def __init__(self, path: str | None, metrics: Callable | None = None, observations: bool = True, outcomes: bool = True,
                  meta: dict | None = None):
         self.path = path
-        self.f = open(path, "a")
+        self.rows: list[dict] | None = None if path is not None else []
+        self.f = open(path, "a") if path is not None else None
         if meta is not None:  # run description, e.g. {"scene": {...}} (the scene descriptor for skill summarization)
             self.write({"type": "meta", **meta})
         self.metrics = metrics
@@ -84,7 +88,10 @@ class DecisionLog:
         self.seen_tick = cog.assign_tick.copy()
 
     def write(self, row: dict) -> None:
-        self.f.write(json.dumps(row, default=float) + "\n")
+        if self.rows is not None:
+            self.rows.append(json.loads(json.dumps(row, default=float)))
+        else:
+            self.f.write(json.dumps(row, default=float) + "\n")
 
     # ---- hooks called by Cognition -----------------------------------------------------------
     def woken(self, a: int, obs, out) -> None:
@@ -121,6 +128,8 @@ class DecisionLog:
                 row["messages"] = r.messages
             if r.images:
                 row["images"] = len(r.images)
+            if getattr(ticket, "logprobs", None) is not None:
+                row["logprobs"] = ticket.logprobs
         else:
             row.update(describe(cog.controllers[cog.ctrl[a]] if cog.ctrl[a] >= 0 else None))
         self.write(row)
@@ -208,10 +217,12 @@ class DecisionLog:
         self.open_id[a] = -1
 
     def close(self) -> None:
-        if self.f is None:
+        if self.f is None and (self.rows is None or self.cog is None):
             return
         if self.cog is not None and self.outcomes:
             for a in np.nonzero(self.open_id >= 0)[0]:
                 self._close(int(a), "unfinished")
-        self.f.close()
-        self.f = None
+        if self.f is not None:
+            self.f.close()
+            self.f = None
+        self.cog = None

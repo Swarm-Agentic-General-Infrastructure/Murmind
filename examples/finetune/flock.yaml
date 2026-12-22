@@ -1,0 +1,56 @@
+# Informed flock with a real model behind an OpenAI-compatible server (vLLM), for the fine-tuning example.
+# Model agents see goal_info (distance to the goal they remember, neighbors behind), as in
+# examples/informed_flock/informed_flock.py --backend remote. Set the server with
+#   --set backends.llm.servers=http://127.0.0.1:8000/v1
+# and add served LoRA adapters with backends.llm.adapters (see finetune_flock.py).
+name: informed_flock_llm
+seed: 0
+plugins: [flock_task.py]
+vars:
+  n: 2000
+  models: 100
+  informed: 0.3
+  density: 1.0
+  r0: ${sqrt(n / (pi * density))}
+  half: ${max(4.0 * r0, 40.0)}
+  goal: ${0.55 * half}
+  goal_r: ${0.15 * half}
+  flock: [1.0, 0.05, 0.05, 0.4, 0.5, 0.05, 2.0]
+world: {half_size: "${half}"}
+backends:
+  llm:
+    type: openai
+    servers: http://127.0.0.1:8000/v1
+    model: Qwen/Qwen3-8B
+    system: {call: "murmind.bench.informed:real_system", goal_r: "${goal_r}"}
+    json_schema: {ref: "murmind.inference:DECISION_SCHEMA"}
+    extra_body: {chat_template_kwargs: {enable_thinking: false}}
+  mock:
+    type: mock
+    respond: {call: "murmind.bench.informed:mock_model", goal_radius: "${goal_r}", p_invalid: 0.02}
+agents:
+  - name: swarm
+    count: ${n}
+    body: {radius: 0.15, mass: 1.0, k_nearest: 7, sense_radius: 3.0, turn_rate: 3.0}
+    placement: {shape: disc, center: ["${-goal}", "${-goal}"], radius: "${r0}"}
+    skill: {name: flock, params: "${flock}"}
+    subsets:
+      - name: models
+        count: ${models}
+        type_id: 1
+        controller: {type: model, backend: llm, formatter: goal_info, max_tokens: 320}
+        subsets:
+          - name: informed
+            count: ${round(informed * models)}
+            select: first
+            memory: {goal: ["${goal}", "${goal}"]}
+cognition:
+  mode: async
+  heartbeat: 10.0
+  channel: {range: 3.0, delay: 0.2, drop: 0.1}
+  max_speed: 0.6
+  skill_defaults: {flock: "${flock}"}
+duration: 120
+metrics:
+  every: 10.0
+  log: [{type: goal, target: ["${goal}", "${goal}"], radius: "${goal_r}"}, {type: cognition, memory_key: goal}]

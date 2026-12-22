@@ -7,6 +7,15 @@ Keep the simulation on its own GPU and the model servers on the others:
 prints the URLs as one comma-separated line, ready for `RemoteGateway` (or `--url` in the
 examples), and keeps the servers running until it is stopped. Arguments after `--` go to every
 server. The servers are vLLM; any OpenAI-compatible server works with the gateway, started by hand.
+
+Fine-tuned LoRA adapters are served next to the base model, each under its own model name:
+
+    python -m murmind.serve --model Qwen/Qwen3-8B --gpus 3 --lora forager-lora-v1=/path/to/adapter --max-lora-rank 32
+
+    RemoteGateway(urls, "Qwen/Qwen3-8B", adapters={"forager-lora-v1": "/path/to/adapter"})
+    cog.assign(ids, model="forager-lora-v1")   # these agents now ask the adapter
+
+`--runtime-lora` lets the gateway load more adapters into the running servers (RemoteGateway.load_adapter).
 """
 
 from __future__ import annotations
@@ -51,6 +60,11 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--log-dir", default="serve_logs")
     ap.add_argument("--urls-file", default=None, help="also write the URLs to this file")
     ap.add_argument("--timeout", type=float, default=900.0, help="seconds to wait for each server")
+    ap.add_argument("--lora", action="append", default=[], metavar="NAME=PATH",
+                    help="serve a LoRA adapter as model NAME (repeat for several)")
+    ap.add_argument("--max-lora-rank", type=int, default=None, help="largest adapter rank (vLLM default if not given)")
+    ap.add_argument("--max-loras", type=int, default=None, help="adapters in one batch (vLLM default if not given)")
+    ap.add_argument("--runtime-lora", action="store_true", help="allow loading adapters while the servers run")
     a = ap.parse_args(argv)
 
     gpus = [g.strip() for g in a.gpus.split(",") if g.strip()]
@@ -61,12 +75,22 @@ def main(argv: list[str] | None = None) -> None:
     logs = Path(a.log_dir)
     logs.mkdir(parents=True, exist_ok=True)
 
+    lora = []
+    if a.lora or a.runtime_lora:
+        bad = [x for x in a.lora if "=" not in x]
+        if bad:
+            ap.error(f"--lora takes NAME=PATH, got {bad[0]}")
+        lora = ["--enable-lora"] + (["--lora-modules", *a.lora] if a.lora else [])
+        lora += ["--max-lora-rank", str(a.max_lora_rank)] if a.max_lora_rank else []
+        lora += ["--max-loras", str(a.max_loras)] if a.max_loras else []
     procs, urls = [], []
     for r, g in enumerate(groups):
         port = a.port + r
         cmd = [a.vllm, "serve", a.model, "--host", a.host, "--port", str(port),
-               "--gpu-memory-utilization", str(a.gpu_memory_utilization), "--tensor-parallel-size", str(k), *extra]
+               "--gpu-memory-utilization", str(a.gpu_memory_utilization), "--tensor-parallel-size", str(k), *lora, *extra]
         env = {**os.environ, "CUDA_VISIBLE_DEVICES": ",".join(g)}
+        if a.runtime_lora:
+            env["VLLM_ALLOW_RUNTIME_LORA_UPDATING"] = "True"
         log = open(logs / f"replica{r}.log", "w")
         procs.append(subprocess.Popen(cmd, env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True))
         urls.append(f"http://{a.host}:{port}/v1")
@@ -93,6 +117,8 @@ def main(argv: list[str] | None = None) -> None:
     if a.urls_file:
         Path(a.urls_file).write_text(line + "\n")
     print(f"ready: {line}", flush=True)
+    if a.lora:
+        print(f"models: {a.model}, " + ", ".join(x.split("=", 1)[0] for x in a.lora), flush=True)
     while all(p.poll() is None for p in procs):
         time.sleep(5)
     print("a replica stopped; shutting down the others", flush=True)

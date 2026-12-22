@@ -195,11 +195,13 @@ class Cognition:
                 out.append(g)
         return out
 
-    def assign(self, ids, controller=None, model: str | None = None, pending: str = "drop", wake: bool = False) -> dict:
+    def assign(self, ids, controller=None, model: str | None = None, pending: str = "drop", wake: bool = False,
+               version: str | None = None) -> dict:
         """Give agents another controller, also while the world runs; returns the switch event.
 
         controller: the new controller, or None with `model` to keep each agent's controller and
-        ask another model of its backend (ModelController.with_model); None without `model`
+        ask another model of its backend (ModelController.with_model, labelled `version` in the records,
+        e.g. a LoRA adapter served by the same servers); None without `model`
         releases the agents (they keep running their current skill). pending: "drop" forgets
         answers still in flight for switched agents (they are woken again), "land" lets them
         arrive and apply. wake: wake every switched agent at once. The switch is written to the
@@ -214,7 +216,7 @@ class Cognition:
                 if self.ctrl[a] < 0:
                     raise ValueError(f"agent {a} has no controller to switch the model of")
                 groups.setdefault(int(self.ctrl[a]), []).append(int(a))
-            evs = [self.assign(g, self.controllers[k].with_model(model), pending=pending, wake=wake)
+            evs = [self.assign(g, self.controllers[k].with_model(model, version), pending=pending, wake=wake)
                    for k, g in groups.items()]
             return evs[0] if len(evs) == 1 else {"type": "controller", "switches": evs}
         if controller is None:

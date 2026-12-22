@@ -62,6 +62,7 @@ class Ticket:
         self.latency = 0.0  # server-side seconds from submission to answer
         self.finish_time = np.inf  # simulated time at which the answer is available
         self.source: dict | None = None  # which controller, model and backend asked (for decision records)
+        self.logprobs: list | None = None  # per output token, if the backend returned them
 
 
 @dataclass
@@ -277,10 +278,12 @@ class ModelController:
 
     @property
     def info(self) -> dict:
-        """Labels for decision records: controller, kind, model, version, backend."""
-        return {"controller": self.name or self.kind, "kind": self.kind,
-                "model": self.model or getattr(self.gateway, "model", None), "version": self.version,
+        """Labels for decision records: controller, kind, model, version, backend (and adapter, base for a LoRA adapter)."""
+        model = self.model or getattr(self.gateway, "model", None)
+        info = {"controller": self.name or self.kind, "kind": self.kind, "model": model, "version": self.version,
                 "backend": getattr(self.gateway, "name", type(self.gateway).__name__)}
+        describe = getattr(self.gateway, "describe_model", None)
+        return {**info, **describe(model)} if describe is not None else info
 
     def with_model(self, model: str, version: str | None = None) -> "ModelController":
         """The same controller asking another model (one copy per model, reused)."""
@@ -342,6 +345,7 @@ class Completion:
     text: str
     prompt_tokens: int | None = None
     output_tokens: int | None = None
+    logprobs: list | None = None  # log probability of each output token
 
 
 class ThreadedBackend:
@@ -383,6 +387,7 @@ class ThreadedBackend:
             t.output_tokens = int(c.output_tokens if c.output_tokens is not None else count_tokens(t.text))
             if c.prompt_tokens is not None:
                 t.request.prompt_tokens = int(c.prompt_tokens)
+            t.logprobs = c.logprobs
         except Exception:
             with self.lock:
                 self.stats.http_errors += 1
@@ -509,6 +514,14 @@ class RemoteGateway(ThreadedBackend):
     Requests may carry chat messages, images (sent as image_url parts of the last user message),
     a JSON schema (response_format) and tools. A tool-call answer is returned as the JSON text
     {"content": ..., "tool_calls": [{"name": ..., "arguments": ...}]}.
+
+    Fine-tuned models: `adapters` names LoRA adapters served next to the default model on the same
+    servers (vLLM with --enable-lora, see murmind.serve), as a list or a dict name -> path or label;
+    each becomes a model name of this gateway, so `cognition.assign(ids, model="forager-lora-v1")`
+    switches agents to it, and decision records label it with "adapter" and "base". `load_adapter`
+    adds one to running servers (vLLM with VLLM_ALLOW_RUNTIME_LORA_UPDATING=True). With `logprobs`,
+    the servers return the log probability of every output token, kept in the decision records
+    (for RL trainers that need the sampling policy's probabilities).
     """
 
     name = "openai"
@@ -516,7 +529,7 @@ class RemoteGateway(ThreadedBackend):
     def __init__(self, servers: str | list[str] | dict[str, list[str]], model: str | None = None, system: str = "",
                  max_concurrency: int = 256, time_scale: float = 1.0, temperature: float = 0.0,
                  json_schema: dict | None = None, extra_body: dict | None = None, request_timeout: float = 120.0,
-                 cooldown: float = 5.0):
+                 cooldown: float = 5.0, adapters: list[str] | dict[str, str] | None = None, logprobs: bool = False):
         if isinstance(servers, str):
             servers = [servers]
         if not isinstance(servers, dict):
@@ -535,6 +548,39 @@ class RemoteGateway(ThreadedBackend):
         self.extra_body = extra_body or {}
         self.request_timeout = request_timeout
         self.cooldown = cooldown
+        self.logprobs = logprobs
+        self.adapters: dict[str, dict] = {}
+        for name, label in (adapters.items() if isinstance(adapters, dict) else ((a, None) for a in adapters or [])):
+            self._add_adapter(name, label, self.model)
+
+    def _add_adapter(self, name: str, label: str | None, base: str) -> None:
+        if name not in self.servers:
+            self.servers[name] = [ServerStats(s.url, name) for s in self.servers[base]]
+        self.adapters[name] = {"adapter": label or name, "base": base}
+
+    def describe_model(self, model: str | None) -> dict:
+        """Extra labels of a model for decision records: {"adapter", "base"} for a LoRA adapter, else nothing."""
+        return dict(self.adapters[model]) if model in self.adapters else {}
+
+    def load_adapter(self, name: str, path: str, base: str | None = None) -> None:
+        """Load a LoRA adapter into the running servers of `base` (default model) and serve it as model `name`."""
+        import urllib.request
+
+        base = base or self.model
+        for s in self.servers[base]:
+            req = urllib.request.Request(s.url + "/load_lora_adapter", headers={"Content-Type": "application/json"},
+                                         data=json.dumps({"lora_name": name, "lora_path": path}).encode())
+            urllib.request.urlopen(req, timeout=self.request_timeout).close()
+        self._add_adapter(name, path, base)
+
+    def unload_adapter(self, name: str) -> None:
+        import urllib.request
+
+        for s in self.servers.pop(name, []):
+            req = urllib.request.Request(s.url + "/unload_lora_adapter", headers={"Content-Type": "application/json"},
+                                         data=json.dumps({"lora_name": name}).encode())
+            urllib.request.urlopen(req, timeout=self.request_timeout).close()
+        self.adapters.pop(name, None)
 
     def _pick(self, model: str, tried: set) -> ServerStats | None:
         import time
@@ -572,6 +618,8 @@ class RemoteGateway(ThreadedBackend):
             body["response_format"] = {"type": "json_schema", "json_schema": {"name": "decision", "schema": schema}}
         if r.tools:
             body["tools"] = r.tools
+        if self.logprobs:
+            body["logprobs"] = True
         req = urllib.request.Request(s.url + "/chat/completions", data=json.dumps(body).encode(),
                                      headers={"Content-Type": "application/json"})
         with urllib.request.urlopen(req, timeout=self.request_timeout) as resp:
@@ -604,7 +652,9 @@ class RemoteGateway(ThreadedBackend):
                          for c in msg["tool_calls"]]
                 text = json.dumps({"content": text, "tool_calls": calls})
             u = d.get("usage", {})
-            return Completion(text, u.get("prompt_tokens"), u.get("completion_tokens"))
+            lp = (d["choices"][0].get("logprobs") or {}).get("content") if self.logprobs else None
+            return Completion(text, u.get("prompt_tokens"), u.get("completion_tokens"),
+                              [round(float(x["logprob"]), 5) for x in lp] if lp else None)
         return Completion("", None, 0)
 
     def check(self, request: Request) -> None:
