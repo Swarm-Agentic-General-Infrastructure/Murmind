@@ -1,0 +1,54 @@
+# Informed minority leads a flock; model controllers behind the mock inference gateway
+# (examples/informed_flock/informed_flock.py --backend mock).
+#   murmind run examples/scenarios/informed_flock.yaml --set vars.models=0 --out runs/rules_only
+# For a real model, replace the backend with {type: openai, servers: [...], model: ...}.
+name: informed_flock
+description: Most agents flock by rule; a few are model-controlled and some of those know the goal.
+seed: 0
+vars:
+  n: 2000
+  models: 200
+  informed: 0.3
+  density: 1.0
+  r0: ${sqrt(n / (pi * density))}
+  half: ${max(4.0 * r0, 40.0)}
+  goal: ${0.55 * half}
+  goal_r: ${0.15 * half}
+  flock: [1.0, 0.05, 0.05, 0.4, 0.5, 0.05, 2.0]
+world: {half_size: "${half}"}
+backends:
+  mock:
+    type: mock
+    respond: {call: "murmind.bench.informed:mock_model", goal_radius: "${goal_r}", p_invalid: 0.02}   # gets the scenario rng
+    server: {call: "murmind.inference:ServerModel", replicas: 1}
+    time_scale: 1.0
+agents:
+  - name: swarm
+    count: ${n}
+    body: {radius: 0.15, mass: 1.0, k_nearest: 7, sense_radius: 3.0, turn_rate: 3.0}
+    placement: {shape: disc, center: ["${-goal}", "${-goal}"], radius: "${r0}"}
+    skill: {name: flock, params: "${flock}"}
+    subsets:
+      - name: models
+        count: ${models}
+        type_id: 1
+        controller: {type: model, backend: mock, formatter: {type: json, system_file: informed_system.txt}, max_tokens: 96}
+        subsets:
+          - name: informed
+            count: ${round(informed * models)}
+            select: first
+            memory: {goal: ["${goal}", "${goal}"]}
+cognition:
+  mode: async
+  heartbeat: 10.0
+  channel: {range: 3.0, delay: 0.2, drop: 0.1}
+  max_speed: 0.6
+  skill_defaults: {flock: "${flock}"}
+  log: true                          # decisions.jsonl
+duration: 300
+metrics:
+  every: 10.0
+  log: [{type: goal, target: ["${goal}", "${goal}"], radius: "${goal_r}"}, order, {type: cognition, memory_key: goal}]
+  summary: {at_goal: last, median_dist: last, memory_goal: last,
+            time_to_half_at_goal: {metric: at_goal, time_to: 0.5}}
+record: {fps: 10}

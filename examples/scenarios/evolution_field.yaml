@@ -1,0 +1,33 @@
+# Evolution in a continuous random resource field (examples/evolution/evolution.py --env field).
+#   murmind run examples/scenarios/evolution_field.yaml --set vars.length=30 --out runs/field30
+#   murmind sweep examples/scenarios/evolution_field.yaml --grid vars.length=3,10,30 --seeds 3 --out field.jsonl
+name: evolution_field
+description: Foragers with heritable FORAGE traits in a random resource field of a given length scale.
+seed: 0
+vars:
+  half: 50.0
+  n_max: 6000                        # room for agents; the population lives below it
+  n0: 2000                           # agents at the start
+  length: 10.0                       # size of rich and poor areas [m]
+  period: null                       # time scale of change [s]; null keeps the field fixed
+world: {half_size: "${half}"}
+environment:
+  resources: {type: random, total: 15000.0, length: "${length}", period: "${period}", cover: 0.25, contrast: 4.0,
+              regrow: 0.02}
+ecology: {}                          # energy with the default costs (ecology.EcologyConfig)
+lifecycle:
+  genome: {call: "murmind.evolution:forage_genome", sigma_scale: 0.05}   # mutation size
+  log: true                          # births.jsonl
+agents:
+  - name: foragers
+    count: ${n_max}
+    alive: ${n0}
+    body: {radius: 0.15, k_nearest: 7, sense_radius: 3.0}
+    skill: {name: forage, params: genome}   # random traits from the genome
+    placement: {shape: uniform, extent: 0.95}
+duration: 3600
+metrics:
+  every: 30.0
+  log: [lifecycle, order, food, groups]
+record: {fps: 2, fields: [pos, vel, yaw, alive, energy, params]}
+outputs: {state: true}

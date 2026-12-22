@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
+from murmind import registry
 from murmind.environment import Environment
 
 
@@ -127,3 +128,7 @@ def combine(*scenes: Scene) -> Scene:
     assert all(abs(s.half_size - h) < 1e-6 for s in scenes), "scenes must share the arena"
     boxes = np.concatenate([s.env.boxes for s in scenes]) if scenes else np.zeros((0, 4))
     return Scene(h, Environment(boxes=boxes), {"generator": "combine", "parts": [s.params for s in scenes]})
+
+
+for _f in (open_arena, pillars, wall_with_gaps):
+    registry.register("scene", _f.__name__, _f, description=(_f.__doc__ or "").split("\n")[0])

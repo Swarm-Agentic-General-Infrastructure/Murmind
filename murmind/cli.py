@@ -1,0 +1,130 @@
+"""Command line: run, sweep, validate and summarize scenario files; list the registered plugins.
+
+    murmind run scenario.yaml [--set k=v ...] [--out dir]
+    murmind sweep scenario.yaml --grid k=v1,v2 ... [--set k=v ...] --seeds 3 --out runs.jsonl
+    murmind summary runs.jsonl
+    murmind validate scenario.yaml [--set k=v ...]
+    murmind list [kind]
+    murmind schema
+
+Keys are dotted paths into the scenario file (vars.n, environment.resources.length, agents.flock.count).
+Values are read as JSON when they parse (3, 0.5, true, [1, 2]) and as text otherwise.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+
+def _pairs(items: list[str], many: bool) -> dict:
+    from murmind.scenario import ScenarioError, parse_value
+
+    out = {}
+    for it in items or []:
+        k, eq, v = it.partition("=")
+        if not eq:
+            raise ScenarioError(f"expected key=value, got {it!r}")
+        out[k] = [parse_value(x) for x in v.split(",")] if many else parse_value(v)
+    return out
+
+
+def _list(kind: str | None) -> None:
+    from importlib.metadata import entry_points
+
+    from murmind import bench, registry, scenario
+
+    scenario._builtins()
+    for k in registry.KINDS if kind is None else [kind]:
+        print(f"{k}:")
+        for e in registry.registry.entries(k):
+            desc = e.meta.get("description") or (getattr(e.obj, "__doc__", None) or "").strip().split("\n")[0]
+            print(f"  {e.name:22s} {desc[:90] if isinstance(desc, str) else ''}")
+    if kind is None:
+        print("task (murmind.bench):")
+        for t in bench.TASKS.values():
+            print(f"  {t.name:22s} {t.description[:90]}")
+        print(f"plugins (entry points {registry.GROUP!r}):")
+        for ep in entry_points(group=registry.GROUP):
+            print(f"  {ep.name:22s} {ep.value}")
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="murmind", description="Murmind scenarios: run, sweep, validate, summarize")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    r = sub.add_parser("run", help="run a scenario once")
+    r.add_argument("scenario")
+    r.add_argument("--set", nargs="*", default=[], metavar="K=V", help="overrides (dotted keys)")
+    r.add_argument("--out", default=None, help="output directory (metrics, result, recording, logs)")
+    r.add_argument("--device", default=None)
+    r.add_argument("--quiet", action="store_true")
+    s = sub.add_parser("sweep", help="run a grid of overrides with several seeds (resumable)")
+    s.add_argument("scenario")
+    s.add_argument("--grid", nargs="*", default=[], metavar="K=V1,V2", help="keys to vary")
+    s.add_argument("--set", nargs="*", default=[], metavar="K=V", help="fixed overrides")
+    s.add_argument("--seeds", type=int, default=3, help="seeds 0..S-1")
+    s.add_argument("--out", default=None, help="results as JSON lines; finished runs are skipped on restart")
+    s.add_argument("--device", default=None)
+    s.add_argument("--record-dir", default=None, help="also record every run (.mrec)")
+    m = sub.add_parser("summary", help="mean and 95%% interval per grid point")
+    m.add_argument("results")
+    m.add_argument("--by", default=None, help="keys to group by, comma-separated (default: the grid)")
+    m.add_argument("--metrics", default=None, help="comma-separated (default: all)")
+    v = sub.add_parser("validate", help="check a scenario without running it")
+    v.add_argument("scenario")
+    v.add_argument("--set", nargs="*", default=[], metavar="K=V")
+    li = sub.add_parser("list", help="registered skills, sensors, fields, backends, scenes, metrics, ... and plugins")
+    li.add_argument("kind", nargs="?", default=None)
+    sub.add_parser("schema", help="print the scenario schema reference (Markdown)")
+    a = ap.parse_args(argv)
+
+    from murmind import scenario
+    from murmind.scenario import ScenarioError
+
+    try:
+        if a.cmd == "run":
+            sc = scenario.load(a.scenario, _pairs(a.set, False))
+            r = sc.run(out=a.out, device=a.device, verbose=not a.quiet)
+            print(json.dumps({"scenario": sc.name, "seed": sc.spec.seed, **r["result"], "wall_s": r["wall_s"],
+                              "realtime_factor": r["realtime_factor"]}))
+        elif a.cmd == "sweep":
+            from murmind import bench
+
+            base, grid = _pairs(a.set, False), _pairs(a.grid, True)
+            sc = scenario.load(a.scenario, base)
+            for point in bench.grid_points(grid):  # every grid point must be a valid scenario before anything runs
+                sc.with_overrides(point)
+            device = a.device or sc.spec.world.get("device", "cuda:0")
+            rows = bench.sweep(sc.task([*base, *grid]), grid, list(range(a.seeds)), base=base, out=a.out, device=device,
+                               sample_every=sc.spec.metrics.every, record_dir=a.record_dir)
+            for row in bench.summarize(rows):
+                print(json.dumps(row))
+        elif a.cmd == "summary":
+            from murmind import bench
+
+            rows = [json.loads(x) for x in Path(a.results).read_text().splitlines() if x.strip()]
+            by = a.by.split(",") if a.by else None
+            ms = a.metrics.split(",") if a.metrics else None
+            for task in sorted({r["task"] for r in rows}):
+                for row in bench.summarize([r for r in rows if r["task"] == task], by, ms):
+                    print(json.dumps({"task": task, **row}))
+        elif a.cmd == "validate":
+            sc = scenario.load(a.scenario, _pairs(a.set, False))
+            s = sc.spec
+            n = sum(g.count for g in s.agents)
+            print(f"ok: {sc.name}: {n} agents in {len(s.agents)} group(s), {s.duration} s, "
+                  f"world half_size {s.world['half_size']}")
+        elif a.cmd == "list":
+            _list(a.kind)
+        else:
+            print(scenario.reference())
+    except (ScenarioError, FileNotFoundError) as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

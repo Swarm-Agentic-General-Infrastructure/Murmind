@@ -16,6 +16,8 @@ Kinds and what is registered under them:
     backend    a model backend factory, factory(**options) -> backend (murmind.inference)
     formatter  an observation formatter for model controllers (murmind.models)
     parser     a decision parser for model controllers (murmind.models)
+    scene      a scene generator, generator(half_size, ..., seed) -> Scene (murmind.scenes)
+    metric     an observer-side measurement for scenario runs, fn(run, **options) -> dict (murmind.scenario)
 
 Registering:
 
@@ -50,7 +52,8 @@ from dataclasses import dataclass, field
 from importlib.metadata import entry_points
 from typing import Any, Callable
 
-KINDS = ("attribute", "field", "extension", "skill", "sensor", "channel", "backend", "formatter", "parser")
+KINDS = ("attribute", "field", "extension", "skill", "sensor", "channel", "backend", "formatter", "parser", "scene",
+         "metric")
 GROUP = "murmind.plugins"
 
 

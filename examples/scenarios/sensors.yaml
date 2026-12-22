@@ -1,0 +1,36 @@
+# Pluggable sensors on a mixed swarm among pillars (examples/sensors/sensors.py).
+# The radio broadcast kernel and the readouts are Python: they live in a hook (sensors_hook.py).
+#   murmind run examples/scenarios/sensors.yaml --set hooks.0.out=sensors.npz
+name: sensors
+description: Legged robots with touch, odometry and a realistic neighbor sensor; wheeled ones with lidar and camera.
+seed: 0
+vars:
+  n: 400
+  half: 15.0
+world: {half_size: "${half}"}
+environment:
+  scene: {type: pillars, coverage: 0.08, size: 2.0}
+agents:
+  - name: robots
+    count: ${n}
+    type_id: 0                       # legged
+    body: {radius: 0.15, mass: 1.0, sense_radius: 3.0, k_nearest: 7}
+    placement: {shape: free}
+    # FLOCK: w_align, w_cohere, w_separate, sep_dist, speed, noise, w_wall, w_obstacle
+    skill: {name: flock, params: [1.0, 0.05, 0.3, 0.7, 0.5, 0.1, 2.0, 3.0]}
+    subsets:
+      - {name: wheeled, fraction: 0.25, type_id: 1, body: {radius: 0.25, mass: 3.0}}
+sensors:
+  - {type: contact, n_sectors: 8}
+  - {type: proprioception, vel_noise: 0.03, gyro_noise: 0.02, gyro_drift: 0.005, types: [0]}
+  - {type: neighbors, fov: "${radians(240)}", occlude_boxes: true, occlude_agents: true, range_noise: 0.05,
+     bearing_noise: 0.03, types: [0]}
+  - {type: lidar, n_beams: 32, max_range: 6.0, noise: {std: 0.01, rel: 0.01}, beam_dropout: 0.02, rate_hz: 10, types: [1]}
+  - {type: semantic_camera, k: 6, fov: "${radians(120)}", max_range: 8.0, rate_hz: 2, agents: [wheeled]}
+  - {type: range_bearing, dim: 4, k: 4, max_range: 3.0, loss: 0.1}
+hooks:
+  - {call: "sensors_hook.py:SensorsHook", out: null}
+duration: 30
+metrics:
+  every: 1.0
+  log: [order]
