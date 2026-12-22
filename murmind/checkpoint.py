@@ -612,7 +612,7 @@ def cognition_state(cog, in_flight: str = "error") -> dict:
                 d["fast"].append({"index": i, "waiting": [tk.ref(t) for t in g.waiting],
                                   "arrived": [tk.ref(t) for t in g.waiting if id(t) in arrived], "stats": asdict(g.stats),
                                   "latency": lat.state_dict() if hasattr(lat, "state_dict") else None})
-    for k in ("s_status", "s_count"):
+    for k in ("s_status", "s_count", "s_alive"):  # s_alive: who was alive at the last check (deaths since are buried)
         if hasattr(cog, k):
             d[k] = getattr(cog, k)
     if getattr(cog, "offered_playbooks", None) or getattr(cog, "read", None):
@@ -663,9 +663,11 @@ def load_cognition_state(cog, d: dict) -> None:
     cog.memory = [{} for _ in range(cog.world.n)]
     for a, m in d["memory"].items():
         cog.memory[int(a)] = m
-    for k in ("s_status", "s_count"):
+    for k in ("s_status", "s_count", "s_alive"):
         if k in d:
-            setattr(cog, k, np.asarray(d[k]))
+            setattr(cog, k, np.array(d[k]))
+        elif hasattr(cog, k):
+            delattr(cog, k)
     pb = d.get("playbooks") or {}
     cog.offered_playbooks = {int(a): list(v) for a, v in pb.get("offered", {}).items()}
     cog.read = {int(a): dict(v) for a, v in pb.get("read", {}).items()}
