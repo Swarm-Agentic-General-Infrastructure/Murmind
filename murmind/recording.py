@@ -19,6 +19,9 @@ Besides the built-in fields below, any agent attribute of the world (World.add_a
 recorded by its name; the attributes with `record=True` are recorded unless `fields` is given.
 World fields (murmind.fields) are recorded as snapshots with `maps=("resource",)`, every
 `map_every`-th frame, for heat maps in murmind.viz; `Recording.map_at(name, t)` reads them back.
+
+A world with objects (murmind.objects) also records OBJECT_FIELDS, arrays over the object slots
+(M = the capacity when the recording starts, "n_objects" in meta.json), in the same chunks.
 """
 
 from __future__ import annotations
@@ -45,6 +48,15 @@ FIELDS = {
     "energy": (np.float16, ()),
     "params": (np.float16, (8,)),  # per-agent skill parameters, e.g. the evolving traits
 }
+OBJECT_FIELDS = {
+    "obj_pos": (np.float32, (2,)),
+    "obj_angle": (np.float16, ()),  # wrapped to [-pi, pi]
+    "obj_alive": (np.int8, ()),
+    "obj_holders": (np.int8, ()),  # agents holding it
+    "obj_shape": (np.int8, ()),  # 0 disc, 1 box
+    "obj_size": (np.float16, (2,)),  # disc: (radius, radius); box: half extents
+    "obj_type": (np.int16, ()),
+}
 DEFAULT_FIELDS = ("pos", "vel", "yaw", "skill", "status")  # plus the attributes with record=True
 STATIC = ("radius", "mass", "type_id", "sense_radius", "k_nearest")
 
@@ -70,10 +82,11 @@ class Recorder:
 
     def __init__(self, world, path: str | Path, fps: float = 25.0, fields=None,
                  chunk_frames: int = 64, info: dict | None = None, extra: dict | None = None,
-                 maps=(), map_every: int = 1):
+                 maps=(), map_every: int = 1, objects: bool = True):
         """fields: built-in fields and attribute names; default DEFAULT_FIELDS and the attributes with record=True.
         extra: additional per-agent fields, name -> (callable returning an (N, ...) array, dtype).
-        maps: names of world fields to snapshot (float16) every `map_every` frames."""
+        maps: names of world fields to snapshot (float16) every `map_every` frames.
+        objects: record the world's objects, if it has any (add them, or reserve their capacity, before recording)."""
         attrs = getattr(world, "attr", {})
         if fields is None:
             fields = DEFAULT_FIELDS + tuple(k for k in attrs if attrs.specs[k].record and k not in DEFAULT_FIELDS)
@@ -82,7 +95,9 @@ class Recorder:
         self.world = world
         self.path = Path(path)
         self.extra = dict(extra or {})
-        self.fields = tuple(fields) + tuple(self.extra)
+        obj = getattr(world, "objects", None) if objects else None
+        self.n_objects = obj.n if obj is not None else 0
+        self.fields = tuple(fields) + tuple(self.extra) + (tuple(OBJECT_FIELDS) if obj is not None else ())
         self.every = max(1, round(world.cfg.physics_hz / fps))
         self.fps = world.cfg.physics_hz / self.every
         self.chunk_frames = chunk_frames
@@ -109,6 +124,8 @@ class Recorder:
             meta["maps"] = {m: {"origin": list(wf[m].grid.origin), "cell": wf[m].grid.cell, "shape": list(wf[m].shape),
                                 "every": self.map_every}
                             for m in self.maps}
+        if obj is not None:
+            meta["n_objects"] = self.n_objects
         self._zf.writestr("meta.json", json.dumps(meta, indent=1))
         for name in STATIC:
             a = getattr(world, name)
@@ -119,6 +136,8 @@ class Recorder:
     def _dtype(self, f):
         if f in self.extra:
             return self.extra[f][1]
+        if f in OBJECT_FIELDS:
+            return OBJECT_FIELDS[f][0]
         return FIELDS[f][0] if f in FIELDS else self.world.attr.specs[f].disk_dtype
 
     # Called by World.step after each physics tick.
@@ -138,6 +157,17 @@ class Recorder:
             "energy": lambda: w.attr["energy"].numpy() if "energy" in w.attr else np.zeros(w.n, np.float32),
             "params": lambda: w.params.numpy().reshape(w.n, -1)[:, :8],
         }
+        if self.n_objects:
+            o, m = w.objects, self.n_objects
+            get.update({
+                "obj_pos": lambda: o.pos.numpy()[:m, :2],
+                "obj_angle": lambda: (o.angle.numpy()[:m] + np.pi) % (2 * np.pi) - np.pi,
+                "obj_alive": lambda: o.alive.numpy()[:m],
+                "obj_holders": lambda: np.minimum(o.held_count.numpy()[:m], 127),
+                "obj_shape": lambda: o.shape.numpy()[:m],
+                "obj_size": lambda: o.size.numpy()[:m],
+                "obj_type": lambda: o.type_id.numpy()[:m],
+            })
         for f in self.fields:
             fn = self.extra[f][0] if f in self.extra else get.get(f) or w.attr[f].numpy
             self._buf[f].append(np.asarray(fn()).astype(self._dtype(f)))
@@ -221,6 +251,11 @@ class Recording:
     @property
     def n_agents(self) -> int:
         return self.meta["n_agents"]
+
+    @property
+    def n_objects(self) -> int:
+        """Object slots recorded (0 for a world without objects or an older recording)."""
+        return self.meta.get("n_objects", 0)
 
     @property
     def fps(self) -> float:

@@ -2,7 +2,9 @@
 
 The swarm becomes one `UsdGeom.PointInstancer`: one prototype per agent type, per-agent scale
 from the recorded radius, and time-sampled positions and orientations. Units are meters, Z up,
-one time code per recorded frame. The arena floor and walls are added as plain geometry.
+one time code per recorded frame. The arena floor and walls are added as plain geometry. Objects
+(murmind.objects), if recorded, are a second PointInstancer with a cylinder and a box prototype,
+time-sampled sizes, positions and orientations, and removed objects hidden.
 """
 
 from __future__ import annotations
@@ -50,9 +52,45 @@ def _prototype(stage, path: str, shape: str, height: float):
     return xf, [g, nose]
 
 
+def _objects(stage, rec: Recording, frames: np.ndarray, height: float) -> None:
+    from pxr import Gf, UsdGeom, Vt
+
+    inst = UsdGeom.PointInstancer.Define(stage, "/World/Objects")
+    disc = UsdGeom.Cylinder.Define(stage, "/World/Objects/Prototypes/disc")
+    disc.CreateRadiusAttr(1.0)
+    disc.CreateHeightAttr(1.0)
+    disc.CreateAxisAttr("Z")
+    UsdGeom.XformCommonAPI(disc).SetTranslate(Gf.Vec3d(0, 0, 0.5))
+    box = UsdGeom.Cube.Define(stage, "/World/Objects/Prototypes/box")
+    box.CreateSizeAttr(2.0)
+    UsdGeom.XformCommonAPI(box).SetScale(Gf.Vec3f(1.0, 1.0, 0.5))
+    UsdGeom.XformCommonAPI(box).SetTranslate(Gf.Vec3d(0, 0, 0.5))
+    for g in (disc, box):
+        g.CreateDisplayColorAttr([Gf.Vec3f(0.80, 0.62, 0.20)])
+    inst.CreatePrototypesRel().SetTargets([disc.GetPath(), box.GetPath()])
+    m = rec.n_objects
+    inst.CreateIdsAttr(Vt.Int64Array.FromNumpy(np.arange(m, dtype=np.int64)))
+    attrs = [inst.CreateProtoIndicesAttr(), inst.CreateScalesAttr(), inst.CreatePositionsAttr(),
+             inst.CreateOrientationsAttr(), inst.CreateInvisibleIdsAttr()]
+    p3 = np.zeros((m, 3), np.float32)
+    s3 = np.full((m, 3), height, np.float32)
+    q = np.zeros((m, 4), np.float16)
+    for code, i in enumerate(frames):
+        f = rec.frame(int(i))
+        p3[:, :2] = f["obj_pos"]
+        s3[:, :2] = f["obj_size"]
+        half = 0.5 * f["obj_angle"].astype(np.float32)
+        q[:, 2], q[:, 3] = np.sin(half), np.cos(half)
+        vals = [Vt.IntArray(f["obj_shape"].astype(int).tolist()), Vt.Vec3fArray.FromNumpy(s3), Vt.Vec3fArray.FromNumpy(p3),
+                Vt.QuathArray.FromNumpy(q), Vt.Int64Array.FromNumpy(np.flatnonzero(f["obj_alive"] == 0).astype(np.int64))]
+        for a, v in zip(attrs, vals):
+            a.Set(v, code)
+
+
 def to_usd(recording: str | Path | Recording, out: str | Path, stride: int = 1,
            prototypes: list[dict] | None = None, height_ratio: float = 1.0,
-           start: float | None = None, end: float | None = None, obstacle_height: float = 2.0) -> Path:
+           start: float | None = None, end: float | None = None, obstacle_height: float = 2.0,
+           object_height: float = 0.3) -> Path:
     """Write `out` (.usd/.usdc binary or .usda text).
 
     stride: keep every k-th frame. start, end: simulated time window to export.
@@ -159,6 +197,9 @@ def to_usd(recording: str | Path | Recording, out: str | Path, stride: int = 1,
             v3[:, :2] = f["vel"]
             vel_attr.Set(Vt.Vec3fArray.FromNumpy(v3), code)
         code += 1
+
+    if rec.n_objects:
+        _objects(stage, rec, frames, object_height)
 
     world.GetPrim().SetCustomDataByKey("murmind", {"n_agents": n, "fps": rec.fps, "half_size": h})
     stage.GetRootLayer().documentation = f"Murmind swarm recording: {n} agents, {code} frames at {fps:g} fps"

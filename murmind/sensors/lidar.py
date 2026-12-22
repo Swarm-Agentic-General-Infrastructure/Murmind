@@ -1,7 +1,7 @@
 """Range finder: a planar lidar (or a ring of proximity sensors) as N beams over a field of view.
 
-Each beam returns the distance from the agent's center to the first obstacle box, arena wall or
-other agent's body (a disc) along it, or `max_range` when nothing is hit. Beams are spread over
+Each beam returns the distance from the agent's center to the first obstacle box, arena wall,
+other agent's body (a disc) or object (murmind.objects) along it, or `max_range` when nothing is hit. Beams are spread over
 `fov` around the heading: the whole circle (beam 0 straight ahead, counterclockwise) or, for a
 narrower fov, from -fov/2 to +fov/2. Each beam is its own GPU thread: it looks up the boxes
 (through the box index) and the other agents (through the world's sensing grid) near its own
@@ -106,6 +106,18 @@ class Lidar(Sensor):
         return np.linspace(-self.fov / 2, self.fov / 2, self.n_beams) if self.n_beams > 1 else np.zeros(1)
 
     def ops(self, w) -> list:
+        return [*self._ops(w), *self._object_ops(w)]
+
+    def _object_ops(self, w) -> list:
+        if w.objects is None:
+            return []
+        from murmind.sensors.objects import lidar_objects
+
+        return [(lidar_objects, self.n * self.n_beams, [*self.args(), w.objects.view, w.pos, w.heading, self.n_beams,
+                                                         self.fov, self.max_range, self.noise.std, self.noise.rel,
+                                                         self.outputs["ranges"]])]
+
+    def _ops(self, w) -> list:
         return [(_scan, self.n * self.n_beams, [*self.args(), w.sense_grid.view, w.pos, w.heading, w.radius, w.max_radius,
                                  int(self.see_agents), box_index(w), w.cfg.half_size, self.n_beams,
                                  self.fov, self.max_range, self.noise.std, self.noise.rel, self.beam_dropout,

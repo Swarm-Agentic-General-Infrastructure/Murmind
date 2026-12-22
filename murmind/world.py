@@ -409,6 +409,7 @@ class World:
         self.sensors: dict = {}  # name -> murmind.sensors.Sensor
         self._contact_acc = wp.zeros(1, dtype=float, device=d)  # set by a contact sensor
         self._contact_sectors = 0
+        self.objects = None  # murmind.objects.Objects, made by the first add_objects
         if cfg.ecology is not None or env.resources is not None:
             self.use(ecology.Ecology(cfg.ecology, env.resources))
 
@@ -609,6 +610,7 @@ class World:
         return [(self.phys_grid, self.pos),
                 (contact_forces, self.n, [self.phys_grid.view, self.pos, self.vel, self.radius, self.mass, self.v_des, self.max_radius, c.k_contact, c.c_contact, c.k_drive, c.ground_damping, c.half_size, self.boxes, self.box_active, self.n_boxes, self.alive, self.force])] + \
             ([(contact_touch, self.n, [self.phys_grid.view, self.pos, self.vel, self.radius, self.mass, self.v_des, self.max_radius, c.k_contact, c.c_contact, c.k_drive, c.ground_damping, c.half_size, self.boxes, self.box_active, self.n_boxes, self.alive, self.force, self.heading, self._contact_acc, self._contact_sectors])] if self._contact_sectors else []) + \
+            (self.objects.physics_ops(self) if self.objects is not None else []) + \
                [(integrate, self.n, [self.pos, self.vel, self.force, self.mass, self.dt])] + \
             [op for ext in self._extensions if hasattr(ext, "physics_ops") for op in ext.physics_ops(self)] + \
             [op for s in self.sensors.values() for op in s.stage_ops(self, "physics")]
@@ -708,6 +710,28 @@ class World:
         else:
             self.add_field("obstacle_repulsion", grid, values, dtype=wp.vec2,
                            description="push away from the nearest active obstacle, 1 at its surface, 0 beyond the margin")
+
+    def add_objects(self, pos, shape="disc", radius=0.2, size=None, mass=1.0, friction=0.5, damping=1.0, angle=0.0,
+                    fixed=False, type_id=0, config=None) -> np.ndarray:
+        """Add objects that agents can push, grasp and carry (murmind.objects); returns their indices.
+
+        pos (M, 2); shape "disc" (radius) or "box" (size: half extents (hx, hy)); mass [kg]; friction: Coulomb
+        coefficient against the ground; damping: viscous [1/s]; angle [rad]; fixed objects do not move. Every
+        argument may be one value or one per object. config: murmind.objects.ObjectConfig, used by the first call.
+        """
+        from murmind import manipulation  # noqa: F401  (registers the manipulation skills)
+        from murmind.objects import Objects
+
+        if self.objects is None:
+            self.objects = Objects(self, config)
+        ids = self.objects.add(pos, shape, radius, size, mass, friction, damping, angle, fixed, type_id)
+        self.events.append({"time": self.time, "type": "objects_added", "ids": ids.tolist()})
+        return ids
+
+    def remove_objects(self, ids) -> None:
+        """Remove objects (their holders let go); their slots are reused by later add_objects."""
+        self.objects.remove(ids)
+        self.events.append({"time": self.time, "type": "objects_removed", "ids": np.asarray(ids).tolist()})
 
     def set_resource_capacity(self, capacity: np.ndarray) -> None:
         """Change how much each resource cell can hold (the environment changes during the run)."""

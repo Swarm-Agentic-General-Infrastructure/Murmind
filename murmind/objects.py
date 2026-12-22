@@ -1,0 +1,612 @@
+"""Objects: passive bodies that agents push, grasp and carry (manipulation skills, design 4.2).
+
+Objects are a second kind of body next to the agents: discs or oriented boxes with their own
+mass, ground friction and type, stored per object on the GPU (structure of arrays, like the
+agents). They are added and removed during a run:
+
+    ids = world.add_objects(pos, shape="box", size=(0.4, 0.25), mass=3.0, friction=0.5)
+    world.objects.state()        # positions, angles, holders, ... (observer side)
+    world.remove_objects(ids[:2])
+
+Physics (2.5D, penalty contacts with the world's k_contact and c_contact, every physics tick):
+contacts agent-object, object-object, object-wall and object-obstacle box, found through a hash
+grid over the objects and the world's agent grid. A box collides through its corners (corner of
+one body inside the other) and through its closest point to a disc. The ground acts on an
+object by Coulomb friction (static below `v_static`, force `friction * mass * gravity`, and a
+torque from the same force at the radius of gyration) plus viscous `damping`. An agent pushes
+with its drive force, at most `mass * k_drive * speed` when it stalls, so an object whose static
+friction exceeds that needs several agents.
+
+Grasping: an agent holds at most one object, by a stiff damped spring (`k_grip`, `c_grip`) from
+its center to the point of the object where it grasped (kept in the object's frame), so several
+holders carry one object together and its rotation follows their forces. A grip lets go when it
+is stretched beyond `break_dist`, or when the object is removed or the agent dies. Every force
+between an agent and an object is computed twice, once by each side, from the same state with
+the same function, so the results are reproducible (no atomics) and the forces equal and opposite.
+
+All of this runs only when the world has objects; a world without objects runs the same kernels
+as before and gives the same results. Skills reach the objects through the input "objects" (an
+ObjectsView); the built-in manipulation skills are grasp, release, push, carry_to and carry_with.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import numpy as np
+import warp as wp
+
+from murmind.grid import Grid, GridView, grid_bucket, grid_coord, grid_end
+from murmind.sensors.contact import touch
+
+DISC = 0
+BOX = 1
+SHAPES = {"disc": DISC, "box": BOX}
+
+
+@dataclass
+class ObjectConfig:
+    capacity: int = 64  # object slots allocated at first; doubles when full (the captured graph is redone)
+    gravity: float = 9.81
+    k_grip: float = 2000.0  # grip spring [N/m]
+    c_grip: float = 60.0  # grip damping [N s/m]
+    reach: float = 0.1  # largest gap between an agent's body and an object's surface for a grasp [m]
+    break_dist: float = 0.2  # a grip lets go when stretched this far [m]
+    v_static: float = 0.01  # below this speed [m/s] (or a tenth of it in rad/s) static friction can hold an object
+
+
+@wp.struct
+class ObjectsView:
+    """What skills and sensors see of the objects (input "objects"). Per object: arrays of length `n`
+    (the capacity); per agent: `held` (object index or -1) and `grip` (grasp point in the object's frame)."""
+
+    pos: wp.array(dtype=wp.vec3)
+    vel: wp.array(dtype=wp.vec3)
+    angle: wp.array(dtype=float)
+    omega: wp.array(dtype=float)
+    shape: wp.array(dtype=int)
+    size: wp.array(dtype=wp.vec2)  # disc: (radius, radius); box: half extents
+    bound: wp.array(dtype=float)  # radius of the smallest disc around the object
+    alive: wp.array(dtype=int)
+    type_id: wp.array(dtype=int)
+    held_count: wp.array(dtype=int)  # agents holding it (updated every physics tick)
+    held: wp.array(dtype=int)
+    grip: wp.array(dtype=wp.vec3)
+    radius: wp.array(dtype=float)  # agents' body radius
+    grid: GridView
+    n: int
+    max_bound: float
+    reach: float
+
+
+# ---- geometry ---------------------------------------------------------------------------------
+@wp.func
+def rotate(a: float, v: wp.vec3):
+    c = wp.cos(a)
+    s = wp.sin(a)
+    return wp.vec3(c * v[0] - s * v[1], s * v[0] + c * v[1], 0.0)
+
+
+@wp.func
+def cross2(r: wp.vec3, f: wp.vec3):
+    return r[0] * f[1] - r[1] * f[0]
+
+
+@wp.func
+def sgn(x: float):
+    if x < 0.0:
+        return -1.0
+    return 1.0
+
+
+@wp.func
+def corner_sign(c: int, axis: int):
+    """+1 or -1: the side of corner c (0..3) of a box along an axis."""
+    b = c % 2
+    if axis == 1:
+        b = c // 2
+    return float(1 - 2 * b)
+
+
+@wp.func
+def point_velocity(v: wp.vec3, w: float, r: wp.vec3):
+    return wp.vec3(v[0] - w * r[1], v[1] + w * r[0], 0.0)
+
+
+@wp.func
+def closest_on_body(q: wp.vec3, shape: int, p: wp.vec3, ang: float, size: wp.vec2):
+    """Closest surface point of a body to q, the outward normal there and the signed distance of q
+    (negative inside), as (point, normal, distance)."""
+    if shape == 0:
+        d = q - p
+        dist = wp.length(d)
+        n = wp.vec3(1.0, 0.0, 0.0)
+        if dist > 1.0e-9:
+            n = d / dist
+        return p + n * size[0], n, dist - size[0]
+    l = rotate(-ang, q - p)
+    hx = size[0]
+    hy = size[1]
+    cx = wp.clamp(l[0], -hx, hx)
+    cy = wp.clamp(l[1], -hy, hy)
+    dx = l[0] - cx
+    dy = l[1] - cy
+    out = wp.sqrt(dx * dx + dy * dy)
+    if out > 1.0e-9:
+        n = rotate(ang, wp.vec3(dx / out, dy / out, 0.0))
+        return p + rotate(ang, wp.vec3(cx, cy, 0.0)), n, out
+    # inside: leave through the nearest face
+    ex = hx - wp.abs(l[0])
+    ey = hy - wp.abs(l[1])
+    nl = wp.vec3(0.0, sgn(l[1]), 0.0)
+    pl = wp.vec3(l[0], sgn(l[1]) * hy, 0.0)
+    pen = ey
+    if ex < ey:
+        nl = wp.vec3(sgn(l[0]), 0.0, 0.0)
+        pl = wp.vec3(sgn(l[0]) * hx, l[1], 0.0)
+        pen = ex
+    return p + rotate(ang, pl), rotate(ang, nl), -pen
+
+
+@wp.func
+def body_bound(shape: int, size: wp.vec2):
+    if shape == 0:
+        return size[0]
+    return wp.sqrt(size[0] * size[0] + size[1] * size[1])
+
+
+@wp.func
+def disc_on_body(c: wp.vec3, vc: wp.vec3, r: float, shape: int, p: wp.vec3, v: wp.vec3, w: float, ang: float,
+                 size: wp.vec2, k: float, damp: float):
+    """Contact force on a disc (center c, velocity vc, radius r) from a body, and the contact point."""
+    pt, n, sd = closest_on_body(c, shape, p, ang, size)
+    pen = r - sd
+    f = wp.vec3(0.0, 0.0, 0.0)
+    if pen > 0.0:
+        fn = k * pen - damp * wp.dot(vc - point_velocity(v, w, pt - p), n)
+        if fn > 0.0:
+            f = n * fn
+    return f, pt
+
+
+@wp.func
+def corners_in(pa: wp.vec3, va: wp.vec3, wa: float, anga: float, sa: wp.vec2,
+               shapeb: int, pb: wp.vec3, vb: wp.vec3, wb: float, angb: float, sb: wp.vec2, k: float, damp: float):
+    """Force (xy) and torque (z) on box a from its corners inside body b."""
+    out = wp.vec3(0.0, 0.0, 0.0)
+    for c in range(4):
+        r = rotate(anga, wp.vec3(corner_sign(c, 0) * sa[0], corner_sign(c, 1) * sa[1], 0.0))
+        q = pa + r
+        pt, n, sd = closest_on_body(q, shapeb, pb, angb, sb)
+        if sd < 0.0:
+            fn = -k * sd - damp * wp.dot(point_velocity(va, wa, r) - point_velocity(vb, wb, q - pb), n)
+            if fn > 0.0:
+                out = out + wp.vec3(n[0] * fn, n[1] * fn, cross2(r, n * fn))
+    return out
+
+
+@wp.func
+def pair_force(pa: wp.vec3, va: wp.vec3, wa: float, anga: float, shapea: int, sa: wp.vec2,
+               pb: wp.vec3, vb: wp.vec3, wb: float, angb: float, shapeb: int, sb: wp.vec2, k: float, damp: float):
+    """Contact of body a with body b: force on a (xy) and torque on a (z). Discs have size (r, r), boxes their half
+    extents. Swapping a and b gives the opposite force, computed the same way."""
+    out = wp.vec3(0.0, 0.0, 0.0)
+    d = pb - pa
+    reach = body_bound(shapea, sa) + body_bound(shapeb, sb)
+    if d[0] * d[0] + d[1] * d[1] >= reach * reach:
+        return out
+    if shapea == 0:
+        f, pt = disc_on_body(pa, va, sa[0], shapeb, pb, vb, wb, angb, sb, k, damp)
+        out = wp.vec3(f[0], f[1], 0.0)
+    elif shapeb == 0:
+        f, pt = disc_on_body(pb, vb, sb[0], shapea, pa, va, wa, anga, sa, k, damp)
+        out = wp.vec3(-f[0], -f[1], cross2(pt - pa, -f))
+    else:
+        out = corners_in(pa, va, wa, anga, sa, shapeb, pb, vb, wb, angb, sb, k, damp)
+        # b's corners inside a: minus b's force, with its lever about a's center
+        for c in range(4):
+            r = rotate(angb, wp.vec3(corner_sign(c, 0) * sb[0], corner_sign(c, 1) * sb[1], 0.0))
+            q = pb + r
+            pt, n, sd = closest_on_body(q, shapea, pa, anga, sa)
+            if sd < 0.0:
+                fn = -k * sd - damp * wp.dot(point_velocity(vb, wb, r) - point_velocity(va, wa, q - pa), n)
+                if fn > 0.0:
+                    out = out + wp.vec3(-n[0] * fn, -n[1] * fn, cross2(q - pa, -n * fn))
+    return out
+
+
+@wp.func
+def grip_force(pa: wp.vec3, va: wp.vec3, po: wp.vec3, vo: wp.vec3, ang: float, w: float, anchor: wp.vec3,
+               k: float, damp: float):
+    """Spring force on a holding agent toward its grasp point (anchor in the object's frame); returns (force, lever)."""
+    r = rotate(ang, anchor)
+    d = po + r - pa
+    f = k * d + damp * (point_velocity(vo, w, r) - va)
+    return wp.vec3(f[0], f[1], 0.0), r
+
+
+# ---- kernels ----------------------------------------------------------------------------------
+@wp.kernel
+def agent_object_forces(agrid: GridView, pos: wp.array(dtype=wp.vec3), vel: wp.array(dtype=wp.vec3),
+                        radius: wp.array(dtype=float), alive: wp.array(dtype=int), force: wp.array(dtype=wp.vec3),
+                        ob: ObjectsView, k_contact: float, c_contact: float, k_grip: float, c_grip: float,
+                        break_dist: float, heading: wp.array(dtype=wp.vec3), touch_acc: wp.array(dtype=float),
+                        n_sectors: int):
+    """Adds to each agent's force its contacts with objects and the pull of its grip."""
+    i = wp.tid()
+    if alive[i] == 0:
+        ob.held[i] = -1
+        return
+    p = pos[i]
+    v = vel[i]
+    ri = radius[i]
+    sz = wp.vec2(ri, ri)
+    f = wp.vec3(0.0, 0.0, 0.0)
+    g = ob.grid
+    rq = ri + ob.max_bound
+    x0 = grid_coord((p[0] - rq) * g.inv)
+    x1 = grid_end(x0, grid_coord((p[0] + rq) * g.inv), g.dim)
+    y0 = grid_coord((p[1] - rq) * g.inv)
+    y1 = grid_end(y0, grid_coord((p[1] + rq) * g.inv), g.dim)
+    for cy in range(y0, y1 + 1):
+        for cx in range(x0, x1 + 1):
+            bk = grid_bucket(cx, cy, g.dim)
+            for s in range(g.starts[bk], g.ends[bk]):
+                j = g.ids[s]
+                if ob.alive[j] != 0:
+                    c = pair_force(p, v, 0.0, 0.0, 0, sz, ob.pos[j], ob.vel[j], ob.omega[j], ob.angle[j], ob.shape[j],
+                                   ob.size[j], k_contact, c_contact)
+                    fc = wp.vec3(c[0], c[1], 0.0)
+                    f = f + fc
+                    if n_sectors > 0:
+                        fl = wp.length(fc)
+                        if fl > 0.0:
+                            touch(touch_acc, i, n_sectors, heading[i], fc / fl, fl)
+    o = ob.held[i]
+    if o >= 0:
+        if ob.alive[o] == 0:
+            ob.held[i] = -1
+        else:
+            fg, r = grip_force(p, v, ob.pos[o], ob.vel[o], ob.angle[o], ob.omega[o], ob.grip[i], k_grip, c_grip)
+            if wp.length(ob.pos[o] + r - p) > break_dist:
+                ob.held[i] = -1
+            else:
+                f = f + fg
+    force[i] = force[i] + f
+
+
+LANES = wp.constant(8)  # threads per object for the agents around it
+
+
+@wp.kernel
+def object_agent_part(ob: ObjectsView, agrid: GridView, apos: wp.array(dtype=wp.vec3), avel: wp.array(dtype=wp.vec3),
+                      aradius: wp.array(dtype=float), aalive: wp.array(dtype=int), max_aradius: float, k_contact: float,
+                      c_contact: float, k_grip: float, c_grip: float, break_dist: float,
+                      part: wp.array(dtype=wp.vec3), part_holders: wp.array(dtype=int)):
+    """Force and torque on an object from the agents around it (contacts and grips), split over LANES threads per
+    object, each over every LANES-th grid cell; object_forces adds the parts up in a fixed order."""
+    tid = wp.tid()
+    o = tid // LANES
+    lane = tid - o * LANES
+    out = wp.vec3(0.0, 0.0, 0.0)
+    holders = int(0)
+    if ob.alive[o] != 0:
+        p = ob.pos[o]
+        v = ob.vel[o]
+        w = ob.omega[o]
+        ang = ob.angle[o]
+        shp = ob.shape[o]
+        sz = ob.size[o]
+        rq = ob.bound[o] + max_aradius + break_dist  # a holder is at most break_dist beyond the surface
+        x0 = grid_coord((p[0] - rq) * agrid.inv)
+        x1 = grid_end(x0, grid_coord((p[0] + rq) * agrid.inv), agrid.dim)
+        y0 = grid_coord((p[1] - rq) * agrid.inv)
+        y1 = grid_end(y0, grid_coord((p[1] + rq) * agrid.inv), agrid.dim)
+        nx = x1 - x0 + 1
+        for c in range(lane, nx * (y1 - y0 + 1), LANES):
+            cy = y0 + c // nx
+            cx = x0 + c - (c // nx) * nx
+            bk = grid_bucket(cx, cy, agrid.dim)
+            for s in range(agrid.starts[bk], agrid.ends[bk]):
+                j = agrid.ids[s]
+                if aalive[j] != 0:
+                    ra = aradius[j]
+                    out = out + pair_force(p, v, w, ang, shp, sz, apos[j], avel[j], 0.0, 0.0, 0, wp.vec2(ra, ra),
+                                           k_contact, c_contact)
+                    if ob.held[j] == o:
+                        fg, r = grip_force(apos[j], avel[j], p, v, ang, w, ob.grip[j], k_grip, c_grip)
+                        out = out + wp.vec3(-fg[0], -fg[1], cross2(r, -fg))
+                        holders += 1
+    part[tid] = out
+    part_holders[tid] = holders
+
+
+@wp.kernel
+def object_forces(ob: ObjectsView, part: wp.array(dtype=wp.vec3), part_holders: wp.array(dtype=int), k_contact: float,
+                  c_contact: float, half_size: float, boxes: wp.array(dtype=wp.vec4), box_active: wp.array(dtype=int),
+                  n_boxes: int, oforce: wp.array(dtype=wp.vec3)):
+    """Force (xy) and torque (z) on each object: the agents' part, other objects, obstacle boxes and walls."""
+    o = wp.tid()
+    if ob.alive[o] == 0:
+        oforce[o] = wp.vec3(0.0, 0.0, 0.0)
+        ob.held_count[o] = 0
+        return
+    p = ob.pos[o]
+    v = ob.vel[o]
+    w = ob.omega[o]
+    ang = ob.angle[o]
+    shp = ob.shape[o]
+    sz = ob.size[o]
+    bd = ob.bound[o]
+    out = wp.vec3(0.0, 0.0, 0.0)
+    holders = int(0)
+    for k in range(LANES):
+        out = out + part[o * LANES + k]
+        holders += part_holders[o * LANES + k]
+    ob.held_count[o] = holders
+    # other objects
+    g = ob.grid
+    rq = bd + ob.max_bound
+    x0 = grid_coord((p[0] - rq) * g.inv)
+    x1 = grid_end(x0, grid_coord((p[0] + rq) * g.inv), g.dim)
+    y0 = grid_coord((p[1] - rq) * g.inv)
+    y1 = grid_end(y0, grid_coord((p[1] + rq) * g.inv), g.dim)
+    for cy in range(y0, y1 + 1):
+        for cx in range(x0, x1 + 1):
+            bk = grid_bucket(cx, cy, g.dim)
+            for s in range(g.starts[bk], g.ends[bk]):
+                j = g.ids[s]
+                if j != o and ob.alive[j] != 0:
+                    out = out + pair_force(p, v, w, ang, shp, sz, ob.pos[j], ob.vel[j], ob.omega[j], ob.angle[j],
+                                           ob.shape[j], ob.size[j], k_contact, c_contact)
+    # obstacle boxes (static)
+    zero = wp.vec3(0.0, 0.0, 0.0)
+    for b in range(n_boxes):
+        if box_active[b] != 0:
+            bx = boxes[b]
+            c = wp.vec3(0.5 * (bx[0] + bx[2]), 0.5 * (bx[1] + bx[3]), 0.0)
+            out = out + pair_force(p, v, w, ang, shp, sz, c, zero, 0.0, 0.0, 1,
+                                   wp.vec2(0.5 * (bx[2] - bx[0]), 0.5 * (bx[3] - bx[1])), k_contact, c_contact)
+    # walls
+    n_pts = 1
+    if shp == 1:
+        n_pts = 4
+    for c in range(n_pts):
+        r = wp.vec3(0.0, 0.0, 0.0)
+        rad = sz[0]
+        if shp == 1:
+            r = rotate(ang, wp.vec3(corner_sign(c, 0) * sz[0], corner_sign(c, 1) * sz[1], 0.0))
+            rad = 0.0
+        q = p + r
+        vq = point_velocity(v, w, r)
+        for a in range(2):
+            lo = q[a] - rad + half_size
+            hi = half_size - (q[a] + rad)
+            fw = wp.vec3(0.0, 0.0, 0.0)
+            if lo < 0.0:
+                fw[a] = wp.max(-k_contact * lo - c_contact * wp.min(vq[a], 0.0), 0.0)
+            if hi < 0.0:
+                fw[a] = -wp.max(-k_contact * hi + c_contact * wp.max(vq[a], 0.0), 0.0)
+            out = out + wp.vec3(fw[0], fw[1], cross2(r, fw))
+    oforce[o] = out
+
+
+@wp.kernel
+def object_integrate(ob: ObjectsView, mass: wp.array(dtype=float), inertia: wp.array(dtype=float),
+                     friction: wp.array(dtype=float), damping: wp.array(dtype=float), fixed: wp.array(dtype=int),
+                     oforce: wp.array(dtype=wp.vec3), gravity: float, v_static: float, dt: float):
+    """Ground friction (Coulomb, static below v_static, plus viscous damping) and a semi-implicit Euler step."""
+    o = wp.tid()
+    if ob.alive[o] == 0 or fixed[o] != 0:
+        ob.vel[o] = wp.vec3(0.0, 0.0, 0.0)
+        ob.omega[o] = 0.0
+        return
+    m = mass[o]
+    I = inertia[o]
+    fr = friction[o] * m * gravity
+    tr = fr * wp.sqrt(I / m)
+    v = ob.vel[o]
+    w = ob.omega[o]
+    t = oforce[o]
+    f = wp.vec3(t[0], t[1], 0.0) - damping[o] * m * v
+    tau = t[2] - damping[o] * I * w
+    speed = wp.length(v)
+    vn = v
+    if speed < v_static:
+        fl = wp.length(f)
+        if fl <= fr:
+            vn = wp.vec3(0.0, 0.0, 0.0)
+        else:
+            vn = v + (f - f * (fr / fl)) * (dt / m)
+    else:
+        vn = v + (f - v * (fr / speed)) * (dt / m)
+        if wp.dot(vn, v) < 0.0:
+            vn = wp.vec3(0.0, 0.0, 0.0)  # friction stops a body, it does not reverse it
+    wn = w
+    if wp.abs(w) < 0.1 * v_static:
+        if wp.abs(tau) <= tr:
+            wn = 0.0
+        else:
+            wn = w + (tau - sgn(tau) * tr) * (dt / I)
+    else:
+        wn = w + (tau - sgn(w) * tr) * (dt / I)
+        if wn * w < 0.0:
+            wn = 0.0
+    ob.vel[o] = vn
+    ob.omega[o] = wn
+    ob.pos[o] = ob.pos[o] + vn * dt
+    ob.angle[o] = ob.angle[o] + wn * dt
+
+
+# ---- host side ----------------------------------------------------------------------------------
+def _col(v, n: int, dtype, width: int | None = None) -> np.ndarray:
+    a = np.asarray(v, dtype)
+    shape = (n,) if width is None else (n, width)
+    return np.broadcast_to(a, shape).copy()
+
+
+class Objects:
+    """The objects of a world: per-object arrays on the GPU (with free slots) and the agents' grips."""
+
+    ARRAYS = (("pos", wp.vec3), ("vel", wp.vec3), ("angle", float), ("omega", float), ("shape", int), ("size", wp.vec2),
+              ("bound", float), ("mass", float), ("inertia", float), ("friction", float), ("damping", float),
+              ("fixed", int), ("alive", int), ("type_id", int), ("held_count", int), ("born", float),
+              ("force", wp.vec3))
+
+    def __init__(self, world, cfg: ObjectConfig | None = None):
+        self.world, self.cfg = world, cfg or ObjectConfig()
+        self.device = d = world.cfg.device
+        self.n = 0
+        self.held = wp.full(world.n, -1, dtype=int, device=d)
+        self.grip = wp.zeros(world.n, dtype=wp.vec3, device=d)
+        self._alloc(max(1, self.cfg.capacity))
+
+    # ---- storage ------------------------------------------------------------------------
+    def _alloc(self, cap: int) -> None:
+        old = {k: getattr(self, k).numpy() for k, _ in self.ARRAYS} if self.n else {}
+        for k, t in self.ARRAYS:
+            a = wp.zeros(cap, dtype=t, device=self.device)
+            if k in old:
+                h = a.numpy()
+                h[: self.n] = old[k]
+                a.assign(h)
+            setattr(self, k, a)
+        self.n = cap
+        self._part = wp.zeros(cap * LANES, dtype=wp.vec3, device=self.device)
+        self._part_holders = wp.zeros(cap * LANES, dtype=int, device=self.device)
+        self._grid_cell = None
+        self._view = None
+
+    def _ensure_grid(self) -> None:
+        bound = self.bound.numpy()[self.alive.numpy() != 0]
+        mb = float(bound.max()) if len(bound) else 0.1
+        if self._grid_cell is None or mb > self.max_bound:
+            self.max_bound = mb
+            self._grid_cell = 2.0 * mb
+            self.grid = Grid(self.n, self._grid_cell, self.world.cfg.half_size, self.device)
+            self._view = None
+        self.grid.build(self.pos)
+
+    @property
+    def view(self) -> ObjectsView:
+        if self._view is None:
+            v = ObjectsView()
+            for k in ("pos", "vel", "angle", "omega", "shape", "size", "bound", "alive", "type_id", "held_count"):
+                setattr(v, k, getattr(self, k))
+            v.held, v.grip, v.radius, v.grid, v.n = self.held, self.grip, self.world.radius, self.grid.view, self.n
+            v.max_bound, v.reach = self.max_bound, self.cfg.reach
+            self._view = v
+        return self._view
+
+    def add(self, pos, shape="disc", radius=0.2, size=None, mass=1.0, friction=0.5, damping=1.0, angle=0.0,
+            fixed=False, type_id=0) -> np.ndarray:
+        pos = np.asarray(pos, np.float32).reshape(-1, 2)
+        k = len(pos)
+        if k == 0:
+            return np.zeros(0, np.int64)
+        alive = self.alive.numpy()
+        free = np.flatnonzero(alive == 0)
+        if len(free) < k:
+            cap = self.n
+            while cap - int(alive.sum()) < k:
+                cap *= 2
+            self._alloc(cap)
+            free = np.flatnonzero(self.alive.numpy() == 0)
+        ids = free[:k]
+        shp = _col([SHAPES[s] if isinstance(s, str) else int(s) for s in np.atleast_1d(shape)] if not isinstance(shape, str)
+                   else SHAPES[shape], k, np.int32)
+        if size is None:
+            sz = np.repeat(_col(radius, k, np.float32)[:, None], 2, 1)
+        else:
+            sz = _col(size, k, np.float32, 2)
+            disc = shp == DISC
+            sz[disc, 1] = sz[disc, 0]
+        m = _col(mass, k, np.float32)
+        inertia = np.where(shp == DISC, 0.5 * m * sz[:, 0] ** 2, m * (sz[:, 0] ** 2 + sz[:, 1] ** 2) / 3.0)
+        bound = np.where(shp == DISC, sz[:, 0], np.hypot(sz[:, 0], sz[:, 1]))
+        p3 = np.zeros((k, 3), np.float32)
+        p3[:, :2] = pos
+        cols = {"pos": p3, "vel": np.zeros((k, 3), np.float32), "angle": _col(angle, k, np.float32),
+                "omega": np.zeros(k, np.float32), "shape": shp, "size": sz, "bound": bound.astype(np.float32),
+                "mass": m, "inertia": inertia.astype(np.float32), "friction": _col(friction, k, np.float32),
+                "damping": _col(damping, k, np.float32), "fixed": _col(fixed, k, np.int32),
+                "alive": np.ones(k, np.int32), "type_id": _col(type_id, k, np.int32),
+                "held_count": np.zeros(k, np.int32), "born": np.full(k, self.world.time, np.float32),
+                "force": np.zeros((k, 3), np.float32)}
+        for key, v in cols.items():
+            a = getattr(self, key)
+            h = a.numpy()
+            h[ids] = v
+            a.assign(h)
+        self._ensure_grid()
+        return ids
+
+    def remove(self, ids) -> None:
+        a = self.alive.numpy()
+        a[np.asarray(ids)] = 0
+        self.alive.assign(a)
+        h = self.held.numpy()
+        h[np.isin(h, np.asarray(ids))] = -1
+        self.held.assign(h)
+
+    def release(self, agents) -> None:
+        """Make agents let go (observer side; skills use `release`)."""
+        h = self.held.numpy()
+        h[np.asarray(agents)] = -1
+        self.held.assign(h)
+
+    # ---- physics ------------------------------------------------------------------------
+    def physics_ops(self, w) -> list:
+        """Run after the agents' contact forces and before their integration (see World._physics_ops). The grid is
+        rebuilt after the step, so it holds the current positions for the next tick and for the sensors."""
+        c, oc = w.cfg, self.cfg
+        ob = self.view
+        return [(agent_object_forces, w.n, [w.phys_grid.view, w.pos, w.vel, w.radius, w.alive, w.force, ob, c.k_contact,
+                                            c.c_contact, oc.k_grip, oc.c_grip, oc.break_dist, w.heading,
+                                            w._contact_acc, w._contact_sectors]),
+                (object_agent_part, self.n * LANES, [ob, w.phys_grid.view, w.pos, w.vel, w.radius, w.alive, w.max_radius,
+                                                     c.k_contact, c.c_contact, oc.k_grip, oc.c_grip, oc.break_dist,
+                                                     self._part, self._part_holders]),
+                (object_forces, self.n, [ob, self._part, self._part_holders, c.k_contact, c.c_contact, c.half_size,
+                                         w.boxes, w.box_active, w.n_boxes, self.force]),
+                (object_integrate, self.n, [ob, self.mass, self.inertia, self.friction, self.damping, self.fixed,
+                                            self.force, oc.gravity, oc.v_static, w.dt]),
+                (self.grid, self.pos)]
+
+    # ---- observer side ------------------------------------------------------------------
+    def inside(self, center, radius: float) -> np.ndarray:
+        """Indices of the objects whose center lies within `radius` of `center` (e.g. delivered to a nest)."""
+        alive = self.alive.numpy() != 0
+        d = np.linalg.norm(self.pos.numpy()[:, :2] - np.asarray(center, np.float32), axis=1)
+        return np.flatnonzero(alive & (d < radius))
+
+    @property
+    def count(self) -> int:
+        return int(self.alive.numpy().sum())
+
+    def state(self) -> dict[str, np.ndarray]:
+        """Per-object state over all slots (observer side); `alive` marks the slots in use."""
+        return {"alive": self.alive.numpy().astype(bool), "pos": self.pos.numpy()[:, :2], "vel": self.vel.numpy()[:, :2],
+                "angle": self.angle.numpy(), "shape": self.shape.numpy(), "size": self.size.numpy(),
+                "mass": self.mass.numpy(), "type_id": self.type_id.numpy(), "held_count": self.held_count.numpy(),
+                "born": self.born.numpy()}
+
+
+def empty_view(world) -> ObjectsView:
+    """A view with no objects (n = 0), for skills on a world without objects (they then fail)."""
+    v = world.__dict__.get("_objects_empty")
+    if v is None:
+        d, n = world.cfg.device, world.n
+        v = ObjectsView()
+        v.pos, v.vel = wp.zeros(1, dtype=wp.vec3, device=d), wp.zeros(1, dtype=wp.vec3, device=d)
+        v.angle, v.omega, v.bound = (wp.zeros(1, dtype=float, device=d) for _ in range(3))
+        v.shape, v.alive, v.type_id, v.held_count = (wp.zeros(1, dtype=int, device=d) for _ in range(4))
+        v.size = wp.zeros(1, dtype=wp.vec2, device=d)
+        v.held = wp.full(n, -1, dtype=int, device=d)
+        v.grip = wp.zeros(n, dtype=wp.vec3, device=d)
+        v.radius = world.radius
+        grid = Grid(1, 1.0, 1.0, d)
+        v.grid, v.n, v.max_bound, v.reach = grid.view, 0, 0.0, 0.0
+        world._objects_empty = v
+        world._objects_empty_grid = grid
+    return v

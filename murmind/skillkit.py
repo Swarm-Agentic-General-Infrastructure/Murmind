@@ -87,7 +87,8 @@ class SkillError(ValueError):
 class Param:
     """One skill parameter. Bounds and default may name the agent's context: "half_size", "-half_size",
     "max_speed" or "<number>*max_speed". kind: "float", "int", "speed" (clamped to the body's max speed)
-    or "neighbor" (a model gives a local handle such as "neighbor:0"; the kernel gets the agent id)."""
+    "neighbor" (a model gives a local handle such as "neighbor:0"; the kernel gets the agent id) or "object" (a handle
+    such as "object:0" from what the agent senses; the kernel gets the object index, see murmind.objects)."""
 
     low: float | str = -math.inf
     high: float | str = math.inf
@@ -98,7 +99,7 @@ class Param:
 
     @property
     def integer(self) -> bool:
-        return self.kind in ("int", "neighbor")
+        return self.kind in ("int", "neighbor", "object")
 
 
 @dataclass
@@ -477,6 +478,16 @@ def _target(args: dict, ctx, key: str) -> int:
     return j
 
 
+def _object(args: dict, ctx, key: str) -> int:
+    ref = args.get(key)
+    if not isinstance(ref, str) or not ref.startswith("object:") or ref not in ctx.refs:
+        raise SkillError(f"'{key}' must be one of the object handles you see, e.g. 'object:0'")
+    seen = getattr(ctx, "visible_objects", None)
+    if seen is not None and ctx.refs[ref] not in seen:
+        raise SkillError(f"{ref} is no longer visible")
+    return ctx.refs[ref]
+
+
 def _overrides(spec, ctx) -> dict:
     """Per-run defaults (Cognition's skill_defaults): a dict by parameter name, or a list in declaration order."""
     d = getattr(ctx, "defaults", None) or {}
@@ -512,6 +523,8 @@ def validate_call(name: str, args: dict | None, ctx, names=None) -> tuple[int, l
             out.append(float(_resolve(d, ctx)) if d is not None else 0.0)
         elif p.kind == "neighbor":
             out.append(_target(args, ctx, k))
+        elif p.kind == "object":
+            out.append(_object(args, ctx, k))
         else:
             v = _num(args, k, _resolve(d, ctx), _resolve(p.low, ctx), _resolve(p.high, ctx))
             if p.kind == "speed":
@@ -545,7 +558,7 @@ def expand_calls(calls: list, make_call: Callable) -> list:
             continue
         args = c.args if isinstance(c.args, dict) else {}
         num = lambda x, inf: x if isinstance(x, (int, float)) else inf  # noqa: E731
-        vals = {k: args.get(k, p.default) if p.kind == "neighbor" else
+        vals = {k: args.get(k, p.default) if p.kind in ("neighbor", "object") else
                 _num(args, k, num(p.default, None), num(p.low, -np.inf), num(p.high, np.inf)) for k, p in s.params.items()}
         for st in s.steps:
             a = {k: vals[v[1:]] if isinstance(v, str) and v.startswith("$") else v for k, v in st.args.items()}
@@ -557,6 +570,8 @@ def expand_calls(calls: list, make_call: Callable) -> list:
 def _param_schema(p: Param, ctx) -> dict:
     if p.kind == "neighbor":
         return {"type": "string", "pattern": "^neighbor:[0-9]+$", "description": p.doc or "a neighbor handle"}
+    if p.kind == "object":
+        return {"type": "string", "pattern": "^object:[0-9]+$", "description": p.doc or "an object handle"}
     d = {"type": "integer" if p.kind == "int" else "number"}
     for key, v in (("minimum", p.low), ("maximum", p.high), ("default", p.default)):
         try:

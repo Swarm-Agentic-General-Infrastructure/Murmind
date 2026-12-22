@@ -1,6 +1,7 @@
 """Semantic camera: the list of things an agent can see, for a foundation model's observation (O2).
 
-Entities are other agents (with their type) and obstacle boxes (at their nearest point). An
+Entities are other agents (with their type), obstacle boxes (at their nearest point) and objects
+(murmind.objects, at their nearest point, with their type). An
 entity is listed if it is within `max_range`, inside the field of view and, if enabled, not
 hidden behind a box or another agent's body. The list holds the `k` nearest visible entities,
 nearest first, with range and bearing (body frame, counterclockwise) that can carry noise.
@@ -19,6 +20,7 @@ from murmind.sensors.geometry import (BoxIndex, agents_block, body_bearing, box_
 
 AGENT = 0
 BOX = 1
+OBJECT = 2
 
 
 @wp.func
@@ -138,8 +140,8 @@ def _look(count: wp.array(dtype=int), every: int, mounted: wp.array(dtype=int), 
 
 
 class SemanticCamera(Sensor):
-    """Outputs per slot (k): `kind` (-1 empty, 0 agent, 1 box), `id` (agent id or box index), `type`
-    (agent type_id, -1 for boxes), `range` [m], `bearing` [rad]; and `count`."""
+    """Outputs per slot (k): `kind` (-1 empty, 0 agent, 1 box, 2 object), `id` (agent id, box or object index), `type`
+    (agent or object type_id, -1 for boxes), `range` [m], `bearing` [rad]; and `count`."""
 
     def __init__(self, k: int = 8, fov: float = 2.0944, max_range: float = 8.0, see_boxes: bool = True,
                  occlude_boxes: bool = True, occlude_agents: bool = True, range_noise: float = 0.0,
@@ -161,6 +163,21 @@ class SemanticCamera(Sensor):
         self._type = wp.array(np.asarray(world.type_id, np.int32), dtype=int, device=self.device)
 
     def ops(self, w) -> list:
+        return [*self._ops(w), *self._object_ops(w)]
+
+    def _object_ops(self, w) -> list:
+        if w.objects is None:
+            return []
+        from murmind.sensors.objects import camera_objects
+
+        o = self.outputs
+        return [(camera_objects, self.n, [*self.args(), w.objects.view, w.sense_grid.view, w.pos, w.heading, w.radius,
+                                          w.max_radius, box_index(w), self.k, self.fov, self.max_range,
+                                          int(self.occlude_boxes), int(self.occlude_agents), self.range_noise,
+                                          self.bearing_noise, self._dist, o["kind"], o["id"], o["type"], o["range"],
+                                          o["bearing"], o["count"]])]
+
+    def _ops(self, w) -> list:
         o = self.outputs
         return [(_look, self.n, [*self.args(), w.sense_grid.view, w.pos, w.heading, w.radius, w.max_radius, self._type,
                                  box_index(w), self.k, self.fov, self.max_range,
@@ -175,11 +192,14 @@ class SemanticCamera(Sensor):
         out = []
         for m in range(int(self.read("count")[i])):
             kind = int(self.read("kind")[i, m])
-            e = {"kind": "agent" if kind == AGENT else "obstacle", "range": round(float(self.read("range")[i, m]), 2),
+            e = {"kind": ("agent", "obstacle", "object")[kind], "range": round(float(self.read("range")[i, m]), 2),
                  "bearing_deg": round(float(np.degrees(self.read("bearing")[i, m])), 1)}
             if kind == AGENT:
                 t = int(self.read("type")[i, m])
                 e["id"] = int(self.read("id")[i, m])
                 e["type"] = (type_names or {}).get(t, t)
+            elif kind == OBJECT:
+                e["object"] = int(self.read("id")[i, m])
+                e["type"] = int(self.read("type")[i, m])
             out.append(e)
         return out

@@ -56,6 +56,7 @@ class CognitionConfig:
 
 
 ID_KEYS = ("id", "sender", "agent", "target")
+OBJECT_KEYS = ("object",)  # object indices in readings (murmind.objects), shown as "object:k"
 GLOBAL_KEYS = ("pos", "position", "xy")
 
 
@@ -64,12 +65,20 @@ def localize(readings: list[dict], refs: dict) -> list[dict]:
 
     An agent the agent already knows as a neighbor keeps its handle ("neighbor:k"); any other gets
     a new handle "seen:k", added to `refs` for this decision. Skills that need a neighbor still
-    check it against the current neighbor list.
+    check it against the current neighbor list. Objects become handles "object:k".
     """
-    seen = {v: k for k, v in refs.items()}
+    seen = {v: k for k, v in refs.items() if not k.startswith("object:")}
+    objs = {v: k for k, v in refs.items() if k.startswith("object:")}
     out = []
     for r in readings:
         r = {k: v for k, v in r.items() if k not in GLOBAL_KEYS}
+        for k in OBJECT_KEYS:
+            if k in r and isinstance(r[k], (int, np.integer)) and r[k] >= 0:
+                o = int(r[k])
+                if o not in objs:
+                    objs[o] = f"object:{len(objs)}"
+                    refs[objs[o]] = o
+                r[k] = objs[o]
         for k in ID_KEYS:
             if k in r and isinstance(r[k], (int, np.integer)) and r[k] >= 0:
                 j = int(r[k])

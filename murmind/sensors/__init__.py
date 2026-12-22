@@ -25,5 +25,21 @@ for _name, _cls in (("contact", Contact), ("lidar", Lidar), ("neighbors", Neighb
     registry.register("sensor", _name, _cls, description=(_cls.__doc__ or "").split("\n")[0])
 registry.register("channel", "range_bearing", RangeBearing, description="skill-level local broadcast with range and bearing")
 
-__all__ = ["Contact", "GaussianNoise", "Lidar", "Neighbors", "Proprioception", "RangeBearing", "SemanticCamera",
+registry.register("sensor", "objects", lambda **kw: _object_sensor()(**kw),
+                  description="nearest objects: range, bearing, size, type, holders (murmind.objects)")
+
+
+def _object_sensor():
+    from murmind.sensors.objects import ObjectSensor  # loaded on use: it needs murmind.objects
+
+    return ObjectSensor
+
+
+def __getattr__(name):
+    if name == "ObjectSensor":
+        return _object_sensor()
+    raise AttributeError(f"module 'murmind.sensors' has no attribute {name!r}")
+
+
+__all__ = ["ObjectSensor", "Contact", "GaussianNoise", "Lidar", "Neighbors", "Proprioception", "RangeBearing", "SemanticCamera",
            "Sensor", "SensorLog", "sensor_start"]

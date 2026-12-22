@@ -10,5 +10,6 @@ or from the command line: python -m murmind.bench --help
 
 from murmind.bench.core import TASKS, Episode, Task, get_task, grid_points, register, run, summarize, sweep
 from murmind.bench import tasks as _tasks  # noqa: F401  (registers the built-in tasks)
+from murmind.bench import transport as _transport  # noqa: F401
 
 __all__ = ["TASKS", "Episode", "Task", "get_task", "grid_points", "register", "run", "summarize", "sweep"]
