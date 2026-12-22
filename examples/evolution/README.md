@@ -30,6 +30,6 @@ After 24 simulated hours (mean of 3 seeds):
 
 Each environment selects its own traits. With the two evolved populations mixed 50/50 and mutation off, the uniform-evolved line takes over the uniform environment within 10 minutes and the patch-evolved line takes over the patchy one within 20 minutes, in all seeds.
 
-Speed: one run is about 7x real time on one A100 40GB (about 3,000 agents with births and deaths).
+Speed: one run is about 10x real time on one A100 40GB (about 3,000 agents with births and deaths).
 
 ![evolution](figures/evolution.png)
