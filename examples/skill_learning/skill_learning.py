@@ -47,8 +47,8 @@ def name_preset(spec, values, scene, info):
         return "settle_and_aggregate", ("Forage slowly and stay close to others where there is food: "
                                         f"speed {values['speed']:.2f}, cohesion {values['cohere']:.2f}, alignment {values['align']:.2f}.")
     if values["align"] > 0.5 and values["speed"] > 0.3:
-        return "travel_in_formation", ("Forage on the move, aligned with neighbors, following the food gradient: "
-                                       f"speed {values['speed']:.2f}, alignment {values['align']:.2f}, cohesion {values['cohere']:.2f}.")
+        return "travel_with_the_food", ("Forage on the move, fast and spread out, following the food as it shifts: "
+                                        f"speed {values['speed']:.2f}, alignment {values['align']:.2f}, cohesion {values['cohere']:.2f}.")
     return f"forage_{len(values)}", "Forage with evolved traits."
 
 
