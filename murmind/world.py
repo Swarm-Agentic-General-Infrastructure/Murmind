@@ -759,6 +759,38 @@ class World:
         """Observer-side collective metrics (global view, never fed to agents)."""
         return self.metrics.compute(self.pos, self.vel, self.nbr, self.nbr_count, self.cfg.neighbor_capacity, self.alive)
 
+    # ---- checkpoints (murmind.checkpoint) ------------------------------------------------
+    def save(self, path, extra: dict | None = None, in_flight: str = "error") -> None:
+        """Write everything that decides the future of this world to `path` (.mckpt)."""
+        from murmind import checkpoint
+
+        checkpoint.save(self, path, extra, in_flight)
+
+    def snapshot(self, extra: dict | None = None, in_flight: str = "error") -> bytes:
+        """The same as save(), in memory."""
+        from murmind import checkpoint
+
+        return checkpoint.snapshot(self, extra, in_flight)
+
+    def restore(self, src, extra: dict | None = None, strict: bool = True, seed: int | None = None) -> dict:
+        """Restore a checkpoint (path or bytes) into this world, built by the same code; with `seed`, fork it."""
+        from murmind import checkpoint
+
+        return checkpoint.restore(self, src, extra, strict, seed)
+
+    def reseed(self, seed: int) -> None:
+        """Switch to another random stream from here on (skill and sensor noise, and extensions,
+        observers and field updates that have `reseed(seed)`), e.g. to fork a restored checkpoint."""
+        self.cfg.seed = int(seed)
+        for s in self.sensors.values():
+            s.reseed(self.cfg.seed)
+        for f in self.fields.values():
+            if hasattr(f.update, "reseed"):
+                f.update.reseed(self.cfg.seed)
+        for o in [*self._extensions, *self._observers]:
+            if hasattr(o, "reseed"):
+                o.reseed(self.cfg.seed)
+
     # ---- population ----------------------------------------------------------------------
     @property
     def n_alive(self) -> int:

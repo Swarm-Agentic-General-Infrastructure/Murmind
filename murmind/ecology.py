@@ -99,6 +99,18 @@ def random_resources(half_size: float, total: float, length: float, period: floa
         field.capacity = capacity()
         return field.capacity
 
+    def state_dict() -> dict:  # for checkpoints (murmind.checkpoint)
+        return {"a": state["a"], "rng": rng.bit_generator.state}
+
+    def load_state_dict(d: dict) -> None:
+        state["a"] = np.asarray(d["a"])
+        rng.bit_generator.state = d["rng"]
+        field.capacity = capacity()
+
+    def reseed(s: int) -> None:
+        rng.bit_generator.state = np.random.default_rng([seed, s]).bit_generator.state
+
+    update.state_dict, update.load_state_dict, update.reseed = state_dict, load_state_dict, reseed
     cap = capacity()
     field = ResourceField(cap, (-half_size, -half_size), cell, regrow, update=update if period else None,
                           update_hz=update_hz, scale=float(np.quantile(cap, 1.0 - cover / 2)))

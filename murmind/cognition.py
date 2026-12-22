@@ -459,6 +459,21 @@ class Cognition:
         self.world.set_skills(ids, sk, pr)
         self._updates = {}
 
+    # ---- checkpoints (murmind.checkpoint) --------------------------------------------------
+    def state_dict(self, in_flight: str = "error") -> dict:
+        from murmind.checkpoint import cognition_state
+
+        return cognition_state(self, in_flight)
+
+    def load_state_dict(self, d: dict) -> None:
+        from murmind.checkpoint import load_cognition_state
+
+        load_cognition_state(self, d)
+
+    def reseed(self, seed: int) -> None:
+        if self.channel is not None:
+            self.channel.rng = np.random.default_rng(seed)
+
     # ---- recording ------------------------------------------------------------------------
     def _write_log(self, a, ev, prompt, answer, dec, err) -> None:
         if self.log is not None:

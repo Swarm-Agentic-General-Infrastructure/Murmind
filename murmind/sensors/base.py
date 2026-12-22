@@ -125,7 +125,7 @@ class Sensor:
         self.every = max(1, round(base_hz / self.rate_hz)) if self.rate_hz else 1
         self.rate = base_hz / self.every
         self.dt = self.every / base_hz  # seconds between updates
-        self.seed = (c.seed * 1_000_003 + zlib.crc32(self.name.encode()) * 7919) % (1 << 30)
+        self.reseed(c.seed)
         self.count = wp.zeros(1, dtype=int, device=self.device)
         self.mounted = wp.array(mask.astype(np.int32), dtype=int, device=self.device)
         self.valid = wp.zeros(self.n, dtype=int, device=self.device)
@@ -133,6 +133,10 @@ class Sensor:
         for k, (dt, shape) in self.spec.items():
             self.outputs[k] = wp.zeros((self.n, *shape), dtype=_DTYPES.get(dt, dt), device=self.device)
         self.setup(world)
+
+    def reseed(self, seed: int) -> None:
+        """The noise stream of this sensor under world seed `seed`."""
+        self.seed = (seed * 1_000_003 + zlib.crc32(self.name.encode()) * 7919) % (1 << 30)
 
     def args(self) -> list:
         return [self.count, self.every, self.mounted, self.world.alive, self.seed, self.dropout, self.valid]

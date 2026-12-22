@@ -127,6 +127,19 @@ class Lifecycle:
             alive[slots] = True
         self._was_alive = alive
 
+    # ---- checkpoints (murmind.checkpoint) ----------------------------------------------------
+    def state_dict(self) -> dict:
+        return {"rng": self.rng.bit_generator.state, "births": self.births, "deaths_seen": self.deaths_seen,
+                "was_alive": self._was_alive}
+
+    def load_state_dict(self, d: dict) -> None:
+        self.rng.bit_generator.state = d["rng"]
+        self.births, self.deaths_seen = int(d["births"]), int(d["deaths_seen"])
+        self._was_alive = np.asarray(d["was_alive"], bool)
+
+    def reseed(self, seed: int) -> None:
+        self.rng = np.random.default_rng([self.seed, seed])
+
     @property
     def generation(self) -> np.ndarray:
         """Number of ancestors of each agent slot (a copy of the world's "generation" attribute)."""

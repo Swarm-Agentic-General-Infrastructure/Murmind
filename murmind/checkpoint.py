@@ -1,0 +1,516 @@
+"""Checkpoints: save everything that decides a world's future, restore it, and fork from it.
+
+A checkpoint holds state, not code. The world is rebuilt by the same code that built it (the same
+agents, sensors, extensions, fields, observers and skills, in the same order), and the checkpoint
+is then restored into it in place:
+
+    world.save("t600.mckpt")                  # or blob = world.snapshot()
+    ...                                       # later, possibly in another process:
+    world = build()                           # the same construction code
+    world.restore("t600.mckpt")               # tick, GPU state, host state; the run goes on as if never stopped
+
+Running 2T ticks in one go, or T ticks, save, restore in a fresh process and T more, gives bitwise
+identical states, metrics and recordings. Forking: restore the same checkpoint several times with
+a different seed each (`world.restore(src, seed=s)`, which calls `world.reseed(s)`), for
+counterfactual experiments and fast resets in reinforcement learning.
+
+What is saved
+- Every GPU array the world owns, found by walking it: the core state (position, velocity,
+  heading, desired velocity, skill, parameters, status, neighbor lists, alive, obstacles, the
+  device tick counter, spatial grids), the attributes, the fields (also writable ones, with their
+  grid), the sensors (outputs, valid flags, update counters, internal state such as odometry,
+  gyro bias and radio delay lines) and the arrays of extensions (e.g. the ecology's demand).
+- Host state: tick, last sensing tick, skills in use, obstacle switches, events, the seed; the
+  state of time-varying fields (`update.state_dict`, e.g. the Ornstein-Uhlenbeck modes and random
+  generator of `random_resources`); the presets and composite skills registered at run time (code
+  skills must be registered by the rebuilding code; their names and ids are checked).
+- Any extension or observer with `state_dict()` / `load_state_dict(d)` (Lifecycle: its random
+  generator, birth counts; Cognition: event and wake bookkeeping, memory, plans, the local channel,
+  the decision log, and requests in flight at a mock gateway).
+- `extra`: user objects whose state matters, name -> numpy Generator or an object with
+  state_dict / load_state_dict (e.g. the random generator a mock model draws from).
+
+Model requests in flight: a mock gateway is a deterministic simulation, so its queue and the
+answers it has computed are saved and the run continues bitwise. A backend that talks to a real
+server (RemoteGateway, FunctionBackend) cannot be saved; with requests in flight `in_flight="error"`
+(default) refuses to save, `in_flight="drop"` forgets them and wakes those agents again after the
+restore (the run then differs from an uninterrupted one).
+
+Not saved: recorders and logs (outputs; attach new ones after restoring), compiled kernels and
+CUDA graphs (rebuilt), and Python callables (prompts, reproduction rules, field updates).
+
+File format (`.mckpt`, a zip): meta.json (format, version, tick, world config, the host state as
+JSON with references to arrays) and arrays/<path>.npy (compressed).
+"""
+
+from __future__ import annotations
+
+import inspect
+import io
+import json
+import zipfile
+from dataclasses import asdict
+from pathlib import Path
+
+import numpy as np
+import warp as wp
+
+FORMAT = "murmind-checkpoint"
+VERSION = 1
+
+
+class CheckpointError(RuntimeError):
+    pass
+
+
+# ---- encoding: JSON with numpy arrays on the side ----------------------------------------------
+class _Encoder:
+    def __init__(self, arrays: dict):
+        self.arrays = arrays
+
+    def __call__(self, x, path: str):
+        if isinstance(x, wp.array):
+            x = x.numpy()
+        if isinstance(x, np.ndarray):
+            self.arrays[path] = np.ascontiguousarray(x)
+            return {"__array__": path}
+        if isinstance(x, np.generic):
+            return x.item()
+        if isinstance(x, dict):
+            if all(isinstance(k, str) for k in x):
+                return {k: self(v, f"{path}/{k}") for k, v in x.items()}
+            return {"__items__": [[self(k, path), self(v, f"{path}/{i}")] for i, (k, v) in enumerate(x.items())]}
+        if isinstance(x, (list, tuple)):
+            return [self(v, f"{path}/{i}") for i, v in enumerate(x)]
+        if x is None or isinstance(x, (bool, int, float, str)):
+            return x
+        raise CheckpointError(f"cannot save {type(x).__name__} at {path}")
+
+
+def _decode(x, arrays):
+    if isinstance(x, dict):
+        if "__array__" in x:
+            return arrays[x["__array__"]]
+        if "__items__" in x:
+            return {_decode(k, arrays): _decode(v, arrays) for k, v in x["__items__"]}
+        return {k: _decode(v, arrays) for k, v in x.items()}
+    if isinstance(x, list):
+        return [_decode(v, arrays) for v in x]
+    return x
+
+
+def rng_state(rng: np.random.Generator) -> dict:
+    return rng.bit_generator.state
+
+
+def set_rng_state(rng: np.random.Generator, state: dict) -> None:
+    rng.bit_generator.state = state
+
+
+# ---- finding the GPU arrays ---------------------------------------------------------------------
+_WORLD_SKIP = ("attr", "fields", "sensors", "_extensions", "_observers", "env", "cfg", "metrics")
+
+
+def _walk(obj, prefix: str, out: dict, seen: tuple, depth: int = 0, skip=()) -> None:
+    """Every wp.array reachable from obj through attributes, dicts, lists and murmind objects."""
+    if id(obj) in seen[0] or depth > 3:
+        return
+    seen[0].add(id(obj))
+    for k, v in vars(obj).items():
+        if k in skip:
+            continue
+        _visit(v, f"{prefix}/{k}", out, seen, depth)
+
+
+def _visit(v, path: str, out: dict, seen: tuple, depth: int) -> None:
+    if isinstance(v, wp.array):
+        if v.ptr is not None and v.ptr not in seen[1]:  # an array shared by several owners is saved once
+            seen[1].add(v.ptr)
+            out[path] = v
+    elif isinstance(v, dict):
+        for k, x in v.items():
+            if isinstance(k, (str, int)):
+                _visit(x, f"{path}/{k}", out, seen, depth)
+    elif isinstance(v, (list, tuple)):
+        for i, x in enumerate(v):
+            _visit(x, f"{path}/{i}", out, seen, depth)
+    elif type(v).__module__.startswith("murmind") and hasattr(v, "__dict__") and not isinstance(v, type):
+        _walk(v, path, out, seen, depth + 1)
+
+
+def _stateful(objs) -> list[tuple[str, object]]:
+    """Objects with state_dict, keyed by position among them and class name."""
+    out = [o for o in objs if hasattr(o, "state_dict") and hasattr(o, "load_state_dict")]
+    return [(f"{i}:{type(o).__name__}", o) for i, o in enumerate(out)]
+
+
+def gpu_arrays(world) -> dict[str, wp.array]:
+    """path -> array for every GPU array the world, its attributes, fields, sensors and extensions own."""
+    out: dict[str, wp.array] = {}
+    seen = (set(), set())  # objects visited, array addresses saved
+    for name, a in world.attr.items():
+        _visit(a, f"attr/{name}", out, seen, 0)
+    for name, f in world.fields.items():
+        _visit(f.data, f"field/{name}", out, seen, 0)
+    _walk(world, "world", out, seen, skip=_WORLD_SKIP)
+    for name, s in world.sensors.items():
+        _walk(s, f"sensor/{name}", out, seen, skip=("world",))
+    for i, ext in enumerate(world._extensions):
+        _walk(ext, f"ext/{i}:{type(ext).__name__}", out, seen)
+    return out
+
+
+def _call(fn, **opts):
+    params = inspect.signature(fn).parameters
+    return fn(**{k: v for k, v in opts.items() if k in params})
+
+
+# ---- saving -----------------------------------------------------------------------------------
+def state(world, extra: dict | None = None, in_flight: str = "error") -> tuple[dict, dict[str, np.ndarray]]:
+    """(meta, arrays) describing everything that decides the world's future."""
+    from murmind import skillkit
+
+    if in_flight not in ("error", "drop"):
+        raise ValueError("in_flight must be 'error' or 'drop'")
+    world.sync()
+    arrays: dict[str, np.ndarray] = {}
+    enc = _Encoder(arrays)
+    gpu = {}
+    for path, a in gpu_arrays(world).items():
+        arrays["gpu/" + path] = a.numpy()
+        gpu[path] = {"shape": list(a.shape), "dtype": getattr(a.dtype, "__name__", str(a.dtype))}
+    host = {
+        "tick": world.tick, "last_sense_tick": world.last_sense_tick, "seed": world.cfg.seed,
+        "skills_in_use": [int(s) for s in world.skills_in_use], "events": enc(world.events, "host/events"),
+        "env_active": enc(np.asarray(world.env.active), "host/env_active"), "res_scale": world.res_scale,
+        "fields": {}, "extensions": {}, "observers": {}, "extra": {},
+    }
+    for name, f in world.fields.items():
+        d = {"origin": list(map(float, f.grid.origin)), "cell": float(f.grid.cell), "shape": list(f.grid.shape)}
+        if f.update is not None and hasattr(f.update, "state_dict"):
+            d["update"] = enc(f.update.state_dict(), f"host/field/{name}")
+        host["fields"][name] = d
+    opts = {"in_flight": in_flight}
+    for key, ext in _stateful(world._extensions):
+        host["extensions"][key] = enc(_call(ext.state_dict, **opts), f"host/ext/{key}")
+    for key, o in _stateful(world._observers):
+        host["observers"][key] = enc(_call(o.state_dict, **opts), f"host/obs/{key}")
+    for name, o in (extra or {}).items():
+        s = rng_state(o) if isinstance(o, np.random.Generator) else o.state_dict()
+        host["extra"][name] = enc(s, f"host/extra/{name}")
+    skills = []
+    for name, s in skillkit.REGISTRY.items():
+        if isinstance(s, skillkit.Composite) or s.base is not None:
+            skills.append({"name": name, "kind": s.kind, "def": enc(skillkit.to_dict(name), f"host/skill/{name}")})
+        else:
+            skills.append({"name": name, "kind": "code", "id": s.id})
+    meta = {"format": FORMAT, "version": VERSION, "n_agents": world.n, "tick": world.tick, "time": world.time,
+            "world": asdict(world.cfg), "gpu": gpu, "host": host, "skills": skills}
+    return meta, arrays
+
+
+def _npy(a: np.ndarray) -> bytes:
+    buf = io.BytesIO()
+    np.save(buf, a, allow_pickle=False)
+    return buf.getvalue()
+
+
+def _write(meta: dict, arrays: dict, f) -> None:
+    with zipfile.ZipFile(f, "w", zipfile.ZIP_DEFLATED, compresslevel=1) as zf:
+        zf.writestr("meta.json", json.dumps(meta, default=float))
+        for k, a in arrays.items():
+            zf.writestr(f"arrays/{k}.npy", _npy(a))
+
+
+def save(world, path: str | Path, extra: dict | None = None, in_flight: str = "error") -> None:
+    meta, arrays = state(world, extra, in_flight)
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    with open(tmp, "wb") as f:
+        _write(meta, arrays, f)
+    tmp.replace(path)
+
+
+def snapshot(world, extra: dict | None = None, in_flight: str = "error") -> bytes:
+    buf = io.BytesIO()
+    _write(*state(world, extra, in_flight), buf)
+    return buf.getvalue()
+
+
+def read(src) -> tuple[dict, dict[str, np.ndarray]]:
+    """(meta, arrays) of a checkpoint file, bytes, or an in-memory (meta, arrays) pair."""
+    if isinstance(src, tuple):
+        return src
+    f = io.BytesIO(src) if isinstance(src, (bytes, bytearray)) else open(src, "rb")
+    with f, zipfile.ZipFile(f) as zf:
+        meta = json.loads(zf.read("meta.json"))
+        if meta.get("format") != FORMAT:
+            raise CheckpointError("not a Murmind checkpoint")
+        if meta["version"] > VERSION:
+            raise CheckpointError(f"checkpoint version {meta['version']} is newer than this reader ({VERSION})")
+        arrays = {}
+        for n in zf.namelist():
+            if n.startswith("arrays/") and n.endswith(".npy"):
+                arrays[n[len("arrays/"):-len(".npy")]] = np.load(io.BytesIO(zf.read(n)), allow_pickle=False)
+    return meta, arrays
+
+
+# ---- restoring --------------------------------------------------------------------------------
+def _set_path(world, path: str, a: np.ndarray, old: wp.array) -> None:
+    """Replace a world-level array whose shape changed (e.g. parameter rows widened by a new skill)."""
+    kind, _, name = path.partition("/")
+    if kind != "world" or "/" in name:
+        raise CheckpointError(f"{path}: shape {tuple(old.shape)} in this world, {a.shape} in the checkpoint")
+    setattr(world, name, wp.array(a, dtype=old.dtype, device=old.device))
+
+
+def restore(world, src, extra: dict | None = None, strict: bool = True, seed: int | None = None) -> dict:
+    """Restore a checkpoint (path, bytes or (meta, arrays)) into a world built the same way; returns its meta."""
+    from murmind import skillkit
+
+    meta, arrays = read(src)
+    if meta["n_agents"] != world.n:
+        raise CheckpointError(f"checkpoint has {meta['n_agents']} agents, this world {world.n}")
+    host = meta["host"]
+    world.sync()
+    # skills: run-time presets and composites come back; code skills must already be registered
+    for s in meta["skills"]:
+        if s["kind"] == "code":
+            cur = skillkit.REGISTRY.get(s["name"])
+            if cur is None or getattr(cur, "id", None) != s["id"]:
+                raise CheckpointError(f"code skill {s['name']!r} (id {s['id']}) is not registered with that id; "
+                                      "register the same skills in the same order before restoring")
+        else:
+            d = _decode(s["def"], arrays)
+            if s["name"] not in skillkit.REGISTRY or skillkit.to_dict(s["name"]) != d:
+                skillkit.from_dict(d)
+    # obstacles first: the repulsion field may change shape
+    active = np.asarray(_decode(host["env_active"], arrays), bool)
+    if world.n_boxes and not np.array_equal(active, world.env.active):
+        world.env.active[:] = active
+        world._build_repulsion()
+    for name, d in host["fields"].items():
+        f = world.fields.get(name)
+        if f is None:
+            if strict:
+                raise CheckpointError(f"field {name!r} is not in this world")
+            continue
+        if list(f.grid.shape) != d["shape"] or list(map(float, f.grid.origin)) != d["origin"] or float(f.grid.cell) != d["cell"]:
+            from murmind.fields import FieldGrid
+
+            f.replace(FieldGrid(tuple(d["origin"]), d["cell"], tuple(d["shape"])), arrays[f"gpu/field/{name}"])
+    # GPU arrays, copied in place (CUDA graphs that use them stay valid)
+    cur = gpu_arrays(world)
+    saved = set(meta["gpu"])
+    if strict and (saved != set(cur)):
+        raise CheckpointError(f"this world is built differently: missing here {sorted(saved - set(cur))}, "
+                              f"not in the checkpoint {sorted(set(cur) - saved)}")
+    for path in saved & set(cur):
+        a, dst = arrays["gpu/" + path], cur[path]
+        if tuple(dst.shape) + tuple(getattr(dst.dtype, "_shape_", ())) != a.shape:
+            _set_path(world, path, a, dst)
+        else:
+            dst.assign(a)
+    world.tick = int(host["tick"])
+    world.last_sense_tick = int(host["last_sense_tick"])
+    world.skills_in_use = list(host["skills_in_use"])
+    world.events[:] = _decode(host["events"], arrays)
+    world.res_scale = host["res_scale"]
+    world.cfg.seed = host["seed"]
+    world._tick_dev_value = None  # the device tick is reloaded before the next graph launch
+    for s in world.sensors.values():
+        s._cache.clear()
+    for name, d in host["fields"].items():
+        f = world.fields.get(name)
+        if f is not None and "update" in d:
+            f.update.load_state_dict(_decode(d["update"], arrays))
+    for group, objs in (("extensions", world._extensions), ("observers", world._observers)):
+        have = dict(_stateful(objs))
+        for key, d in host[group].items():
+            if key not in have:
+                if strict:
+                    raise CheckpointError(f"{group[:-1]} {key} is not in this world")
+                continue
+            have[key].load_state_dict(_decode(d, arrays))
+    for name, d in host["extra"].items():
+        o = (extra or {}).get(name)
+        if o is None:
+            if strict:
+                raise CheckpointError(f"the checkpoint has extra state {name!r}; pass it in `extra`")
+            continue
+        (set_rng_state(o, _decode(d, arrays)) if isinstance(o, np.random.Generator) else o.load_state_dict(_decode(d, arrays)))
+    world.sync()
+    if seed is not None:
+        world.reseed(seed)
+    return meta
+
+
+def fork(build, src, seeds, extra=None):
+    """Worlds started from the same checkpoint with different seeds: `build()` makes a fresh world each time."""
+    for s in seeds:
+        w = build()
+        restore(w, src, extra, seed=s)
+        yield w
+
+
+# ---- cognitive layer --------------------------------------------------------------------------
+# Cognition, its local channel, its decision log and mock gateways keep their state on the host;
+# requests in flight are tickets shared by several of them, saved once in a table.
+_COG_ARRAYS = ("ctrl", "ev_kind", "last_wake", "assign_tick", "reported", "deadline", "next_on_timeout", "count_at_wake",
+               "retries", "hb", "max_speed")
+_COG_DICTS = ("ev_info", "errors", "refs", "stats")
+
+
+def _call_dict(c) -> dict:
+    from murmind.cognition import _Step
+
+    return {"skill": c.skill, "args": c.args, "timeout": c.timeout, "on_timeout": getattr(c, "on_timeout", None),
+            "step": isinstance(c, _Step)}
+
+
+def _call_obj(d: dict):
+    from murmind.agents import SkillCall
+    from murmind.cognition import _Step
+
+    return _Step(d["skill"], d["args"], d["timeout"], d["on_timeout"]) if d["step"] else SkillCall(d["skill"], d["args"], d["timeout"])
+
+
+class _Tickets:
+    def __init__(self):
+        self.index: dict[int, int] = {}
+        self.rows: list = []
+
+    def ref(self, t) -> int | None:
+        if t is None:
+            return None
+        if id(t) not in self.index:
+            self.index[id(t)] = len(self.rows)
+            self.rows.append(t)
+        return self.index[id(t)]
+
+    def dump(self) -> list[dict]:
+        return [{"request": asdict(t.request), "done": t.done, "text": t.text, "output_tokens": t.output_tokens,
+                 "latency": t.latency, "finish_time": t.finish_time, "source": t.source} for t in self.rows]
+
+    @staticmethod
+    def load(rows: list[dict]) -> list:
+        from murmind.inference import Request, Ticket
+
+        out = []
+        for d in rows:
+            t = Ticket(Request(**d["request"]))
+            t.done, t.text, t.output_tokens = d["done"], d["text"], d["output_tokens"]
+            t.latency, t.finish_time, t.source = d["latency"], d["finish_time"], d["source"]
+            out.append(t)
+        return out
+
+
+def _saveable(g) -> bool:
+    from murmind.inference import Gateway
+
+    return isinstance(g, Gateway)
+
+
+def cognition_state(cog, in_flight: str = "error") -> dict:
+    tk = _Tickets()
+    gws = [g for g in cog._backends if _saveable(g)]
+    held = {id(t) for g in gws for t in [*g.queue, *g.in_flight]}
+    pending, dropped = {}, []
+    for a, (p, ev, refs, prompt) in cog.pending.items():
+        t = p.ticket
+        if not (t.done or id(t) in held):
+            if in_flight == "error":
+                raise CheckpointError(f"agent {a} waits for a model answer from a backend whose requests cannot be saved "
+                                      "(save when none are in flight, or with in_flight='drop')")
+            dropped.append(int(a))
+            continue
+        pending[a] = {"ticket": tk.ref(t), "event": [int(ev.kind), ev.time, ev.info], "refs": refs, "prompt": prompt}
+    d = {k: getattr(cog, k) for k in _COG_ARRAYS + _COG_DICTS}
+    d.update({
+        "n_controllers": len(cog.controllers), "pending": pending, "dropped": dropped,
+        "current": {a: [s, list(p)] for a, (s, p) in cog.current.items()},
+        "updates": {a: [s, list(p)] for a, (s, p) in cog._updates.items()},
+        "plans": {a: [[_call_dict(c), r] for c, r in v] for a, v in cog.plans.items()},
+        "memory": {a: m for a, m in enumerate(cog.memory) if m},
+        "gateways": [{"index": i, "queue": [tk.ref(t) for t in g.queue], "in_flight": [tk.ref(t) for t in g.in_flight],
+                      "free_at": g.free_at, "stats": asdict(g.stats)} for i, g in enumerate(cog._backends) if _saveable(g)],
+    })
+    for k in ("s_status", "s_count"):
+        if hasattr(cog, k):
+            d[k] = getattr(cog, k)
+    ch = cog.channel
+    if ch is not None:
+        d["channel"] = {"rng": ch.rng.bit_generator.state, "stats": ch.stats,
+                        "in_transit": [asdict(m) for m in ch.in_transit],
+                        "inbox": {a: [asdict(m) for m in box] for a, box in enumerate(ch.inbox) if box}}
+    log = cog.log
+    if log is not None and hasattr(log, "open_id"):
+        live = {id(t) for t in tk.rows} | held
+        d["log"] = {"next_id": log.next_id, "seen_models": [list(k) for k in log.seen_models],
+                    **{k: getattr(log, k) for k in ("open_id", "open_step", "open_tick", "open_t0", "open_deadline", "seen_tick")},
+                    "open_start": log.open_start, "open_runs": {a: list(v) for a, v in log.open_runs.items()},
+                    "plan": {a: [rid, step, [[_call_dict(c), comp] for c, comp in calls]] for a, (rid, step, calls) in log.plan.items()},
+                    "woke": {a: [obs, tk.ref(t) if t is not None and (t.done or id(t) in live) else None]
+                             for a, (obs, t) in log.woke.items()}}
+    d["tickets"] = tk.dump()
+    return d
+
+
+def load_cognition_state(cog, d: dict) -> None:
+    from murmind.agents import Event, EventKind
+    from murmind.comm import _Mail
+    from murmind.inference import GatewayStats, PendingDecision
+
+    if d["n_controllers"] != len(cog.controllers):
+        raise CheckpointError(f"checkpoint has {d['n_controllers']} controllers, this Cognition {len(cog.controllers)}")
+    tickets = _Tickets.load(d["tickets"])
+    for k in _COG_ARRAYS:
+        setattr(cog, k, np.array(d[k], dtype=getattr(cog, k).dtype))
+    for k in _COG_DICTS:
+        setattr(cog, k, d[k])
+    cog.ids = np.nonzero(cog.ctrl >= 0)[0]
+    cog.current = {int(a): (int(s), list(p)) for a, (s, p) in d["current"].items()}
+    cog._updates = {int(a): (int(s), list(p)) for a, (s, p) in d["updates"].items()}
+    cog.plans = {int(a): [(_call_obj(c), r) for c, r in v] for a, v in d["plans"].items()}
+    cog.memory = [{} for _ in range(cog.world.n)]
+    for a, m in d["memory"].items():
+        cog.memory[int(a)] = m
+    for k in ("s_status", "s_count"):
+        if k in d:
+            setattr(cog, k, np.asarray(d[k]))
+    cog._full = None
+    cog.pending = {}
+    for a, p in d["pending"].items():
+        a = int(a)
+        kind, t, info = p["event"]
+        parse = cog.controllers[cog.ctrl[a]].parse
+        cog.pending[a] = (PendingDecision(tickets[p["ticket"]], parse), Event(EventKind(kind), t, info), p["refs"], p["prompt"])
+    if d["dropped"]:
+        cog._raise(np.array(d["dropped"], int), EventKind.START, {"reason": "restored"})
+    for gd in d["gateways"]:
+        g = cog._backends[gd["index"]]
+        g.queue = [tickets[i] for i in gd["queue"]]
+        g.in_flight = [tickets[i] for i in gd["in_flight"]]
+        g.free_at = np.array(gd["free_at"], float)
+        g.stats = GatewayStats(**gd["stats"])
+    ch = cog.channel
+    if ch is not None and "channel" in d:
+        c = d["channel"]
+        ch.rng.bit_generator.state = c["rng"]
+        ch.stats = c["stats"]
+        ch.in_transit = [_Mail(**m) for m in c["in_transit"]]
+        ch.inbox = [[] for _ in range(len(ch.inbox))]
+        for a, box in c["inbox"].items():
+            ch.inbox[int(a)] = [_Mail(**m) for m in box]
+    log = cog.log
+    if log is not None and "log" in d:
+        L = d["log"]
+        log.next_id = L["next_id"]
+        log.seen_models = {tuple(k) for k in L["seen_models"]}
+        for k in ("open_id", "open_step", "open_tick", "open_t0", "open_deadline", "seen_tick"):
+            setattr(log, k, np.array(L[k], dtype=getattr(log, k).dtype))
+        log.open_start = {int(a): v for a, v in L["open_start"].items()}
+        log.open_runs = {int(a): tuple(v) for a, v in L["open_runs"].items()}
+        log.plan = {int(a): (rid, step, [(_call_obj(c), comp) for c, comp in calls]) for a, (rid, step, calls) in L["plan"].items()}
+        log.woke = {int(a): (obs, tickets[t] if t is not None else None) for a, (obs, t) in L["woke"].items()}
