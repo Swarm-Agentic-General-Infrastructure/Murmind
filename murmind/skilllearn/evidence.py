@@ -192,21 +192,31 @@ def from_log(path: str, scene: dict | None = None, success: Callable[[dict], boo
              situation: Callable[[dict], dict] | None = default_situation) -> Evidence:
     """Evidence from a DecisionLog file. The scene is the log's "meta" line updated by `scene`.
     `success(outcome_row)` labels each execution (True, False or None for undecided)."""
-    src = str(path)
-    meta, decisions, outcomes, models, counts, pbs = {}, {}, [], [], {}, {}
     with open(path) as f:
-        for line in f:
-            r = json.loads(line)
-            t = r.get("type")
-            if t is None and "id" in r:
-                decisions[r["id"]] = r
-                _count(r, counts, pbs)
-            elif t == "outcome":
-                outcomes.append(r)
-            elif t == "meta":
-                meta.update({k: v for k, v in r.items() if k != "type"})
-            elif t == "model":
-                models.append({k: r.get(k) for k in ("controller", "kind", "model", "version", "backend")})
+        return from_rows((json.loads(line) for line in f), str(path), scene, success, situation)
+
+
+def from_rows(rows, source: str = "rows", scene: dict | None = None,
+              success: Callable[[dict], bool | None] = default_success,
+              situation: Callable[[dict], dict] | None = default_situation, agents=None) -> Evidence:
+    """Evidence from decision records in memory (DecisionLog(None).rows, or parsed lines of a log file), as from_log.
+    `agents`: only the decisions and outcomes of these agents (e.g. one lineage's own experience)."""
+    src = source
+    keep = None if agents is None else {int(a) for a in agents}
+    meta, decisions, outcomes, models, counts, pbs = {}, {}, [], [], {}, {}
+    for r in rows:
+        if keep is not None and "agent" in r and r.get("type") in (None, "outcome") and r["agent"] not in keep:
+            continue
+        t = r.get("type")
+        if t is None and "id" in r:
+            decisions[r["id"]] = r
+            _count(r, counts, pbs)
+        elif t == "outcome":
+            outcomes.append(r)
+        elif t == "meta":
+            meta.update({k: v for k, v in r.items() if k != "type"})
+        elif t == "model":
+            models.append({k: r.get(k) for k in ("controller", "kind", "model", "version", "backend")})
     sc = {**meta.get("scene", {}), **(scene or {})}
     ev = Evidence(scene=sc, sources=[src], models=models, decisions=counts, playbooks=pbs)
     traces: dict[int, Trace] = {}

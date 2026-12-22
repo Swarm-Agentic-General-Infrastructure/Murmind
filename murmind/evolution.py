@@ -9,7 +9,9 @@ mutation and halves the energy. Energy and generation are agent attributes (Worl
 reproduces from its own energy, at its own position.
 
 The traits are the agent's skill parameters (8 numbers, see Skill). A Genome names them and
-gives their bounds and mutation sizes. Each birth is logged (time, child, parent, generation),
+gives their bounds and mutation sizes. Other heritable properties follow births through
+`on_birth` callbacks (children, parents); murmind.skilllearn.SkillLibraries passes each agent's
+skill library on this way. Each birth is logged (time, child, parent, generation),
 so lineages can be rebuilt, and `stats()` summarizes the traits of the living.
 
 For evolution by generations instead (run, score every agent, breed the next population
@@ -83,6 +85,9 @@ class Lifecycle:
     reproduce: Callable | None = None  # (parent params, parent energy, rng) -> (child params, child energy, parent energy)
     log_path: str | None = None  # births as JSON lines
     seed: int = 0
+    # called after each round of births with (children, parents) slot arrays, e.g. to pass on other heritable
+    # properties such as a skill library (murmind.skilllearn.SkillLibraries.attach)
+    on_birth: list = field(default_factory=list)
     births: int = field(init=False, default=0)
     deaths_seen: int = field(init=False, default=0)
 
@@ -125,6 +130,8 @@ class Lifecycle:
                 for c, p_, g in zip(slots, parents, gen):
                     self._log.write(json.dumps({"t": round(w.time, 2), "child": int(c), "parent": int(p_), "gen": int(g)}) + "\n")
             alive[slots] = True
+            for fn in self.on_birth:
+                fn(slots, parents)
         self._was_alive = alive
 
     # ---- checkpoints (murmind.checkpoint) ----------------------------------------------------

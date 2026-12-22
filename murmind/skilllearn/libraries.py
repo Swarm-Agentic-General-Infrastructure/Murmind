@@ -1,0 +1,499 @@
+"""Skill libraries that evolve inside a run: every agent carries its own library, and its offspring inherit it.
+
+An agent's library is the list of learned skills (presets, composites, nested composites, playbooks)
+it is offered besides the base skills; it is a heritable per-agent property, like the traits of
+murmind.evolution. Selection acts on the libraries through the agents that carry them: an agent
+that does well has more offspring, and they start with its library. Nothing is evaluated apart
+from the run itself.
+
+    libs = SkillLibraries(n, base=["explore", "search", "pick_up", "bring_home", "go_to_site"])
+    cog = Cognition(world, controllers, offer=libs.offer)     # base skills, then the agent's own
+    ... run a generation (an episode, or a window of a longer run) with a DecisionLog ...
+    libs.observe(log.rows)                                    # each lineage's own decisions and outcomes
+    libs.record(metric={...})                                 # frequencies, spread, extinction, the task metric
+    libs.next_generation(scores)                              # select parents, inherit, vary
+
+Two ways to select, both in murmind.evolution's terms:
+
+- local, inside one continuing world: `libs.attach(lifecycle)` makes every birth of a Lifecycle
+  (energy-based local reproduction) copy the parent's library to the child and apply the variation
+  operators to the child's copy;
+- generation by generation (the alternative murmind.evolution describes): `next_generation(scores)`
+  picks a parent for every slot with a selection rule (default `Tournament`) from the agents' own
+  scores, e.g. their own deliveries, and the next episode starts with the inherited libraries.
+
+Variation operators run on a child's library, each with its own probability; each is replaceable
+and any callable `op(libs, agent, rng) -> [event dicts]` can be added:
+
+    Summarize  a summarizer (SequenceMiner, PresetMiner, LLMSummarizer, chain(...)) on the lineage's
+               own recent evidence; the proposals are validated (validate) and the first new one joins
+    Chain      a composite of two skills the lineage already has, in an order it used them (nested
+               composites: SequenceMiner treats a composite call as one unit)
+    Forget     drops learned skills the lineage has not called for `after` generations
+
+Proposals are registered once, globally (skillkit's registry is global), and are offered only to
+the agents whose library holds them. A proposal with the same definition as a registered skill
+joins the library under the existing name. Libraries hold at most `max_skills` learned skills (the
+one unused longest goes first). Skills no library holds any more, and that no held composite runs,
+are unregistered (`prune`).
+
+Records: `record()` writes one JSON line per generation (library frequencies across the population,
+skills that spread, shrank, appeared or died out, operator counts, the parents of every slot and
+the task metric); every skill that enters the pool is written to `tree_path` with what it was built
+from (steps or base skill), the generation, the operator and the agent, which is the skill tree.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from collections import Counter
+from typing import Callable
+
+import numpy as np
+
+from murmind import skillkit
+from murmind.skilllearn.evidence import Evidence, default_success, from_rows
+from murmind.skilllearn.proposals import SkillProposal, validate
+from murmind.skilllearn.summarizers import PresetMiner, SequenceMiner, _units, chain
+
+
+# ---- selection --------------------------------------------------------------------------------------
+class Tournament:
+    """Each slot's parent is the best of `k` agents drawn at random (scores tied: the first drawn)."""
+
+    def __init__(self, k: int = 3):
+        self.k = k
+
+    def __call__(self, scores: np.ndarray, rng: np.random.Generator, alive: np.ndarray | None = None) -> np.ndarray:
+        pool = np.flatnonzero(alive) if alive is not None else np.arange(len(scores))
+        draw = pool[rng.integers(len(pool), size=(len(scores), self.k))]
+        return draw[np.arange(len(scores)), np.argmax(scores[draw], 1)]
+
+    def describe(self) -> dict:
+        return {"rule": "tournament", "k": self.k}
+
+
+class Truncation:
+    """Parents drawn uniformly from the best `share` of the agents."""
+
+    def __init__(self, share: float = 0.5):
+        self.share = share
+
+    def __call__(self, scores: np.ndarray, rng: np.random.Generator, alive: np.ndarray | None = None) -> np.ndarray:
+        pool = np.flatnonzero(alive) if alive is not None else np.arange(len(scores))
+        best = pool[np.argsort(-scores[pool], kind="stable")][: max(1, int(round(self.share * len(pool))))]
+        return best[rng.integers(len(best), size=len(scores))]
+
+    def describe(self) -> dict:
+        return {"rule": "truncation", "share": self.share}
+
+
+# ---- variation operators ----------------------------------------------------------------------------
+def short_namer(max_len: int = 40):
+    """SequenceMiner namer: "a_then_b" while it fits in max_len characters, else the first skill and the step count."""
+
+    def namer(seq, steps, params, info):
+        name = "_then_".join(seq)
+        if len(name) > max_len:
+            name = f"{seq[0][: max_len - 12]}_and_{len(seq) - 1}_more"
+        desc = "Run " + ", then ".join(seq) + "."
+        return name, desc
+
+    return namer
+
+
+def preset_namer(max_len: int = 40):
+    """PresetMiner namer: the base skill and the values that differ from its defaults ("search_mu3_step0p3")."""
+    from murmind.skilllearn.summarizers import describe_values
+
+    def namer(spec, values, scene, info):
+        diff = [(k, v) for k, v in values.items() if spec.params[k].model and spec.params[k].kind != "speed"
+                and not (isinstance(spec.params[k].default, (int, float)) and abs(v - spec.params[k].default) < 1e-6)]
+        tag = "_".join(f"{k}{v:g}".replace(".", "p").replace("-", "m") for k, v in diff)
+        name = f"{spec.name}_{tag}" if tag else f"{spec.name}_preset"
+        if len(name) > max_len:
+            name = name[:max_len].rstrip("_")
+        shown = {k: v for k, v in values.items() if spec.params[k].model and spec.params[k].kind != "speed"}
+        return name, f"{spec.description} Preset: {describe_values(spec, shown)}."
+
+    return namer
+
+
+class Summarize:
+    """With probability `p`, summarize the lineage's own recent evidence and add the first new proposal(s)."""
+
+    name = "summarize"
+
+    def __init__(self, summarizer: Callable[[Evidence], list] | None = None, p: float = 0.1, per_call: int = 1,
+                 name: str | None = None):
+        self.summarizer = summarizer or chain(
+            SequenceMiner(lengths=(2, 3), min_support=3, min_success=0.5, top=3, namer=short_namer()),
+            PresetMiner(min_calls=3, namer=preset_namer()))
+        self.p, self.per_call = p, per_call
+        self.name = name or self.name
+        self.calls = 0
+
+    def __call__(self, libs: "SkillLibraries", agent: int, rng: np.random.Generator) -> list[dict]:
+        if rng.random() >= self.p:
+            return []
+        ev = libs.evidence(agent)
+        if ev is None or not ev.traces:
+            return []
+        self.calls += 1
+        try:
+            props = self.summarizer(ev)
+        except ValueError:  # e.g. a model answer without proposals
+            return [{"op": self.name, "agent": agent, "error": "no proposals"}]
+        out = []
+        for p in props:
+            name = libs.adopt(p, agent, self.name)
+            if name is not None and libs.add(agent, name):
+                out.append({"op": self.name, "agent": agent, "added": name})
+                if len(out) >= self.per_call:
+                    break
+        return out
+
+
+class Chain:
+    """With probability `p`, a composite of two skills the lineage has, in an order it used them: a transition
+    A -> B drawn from its recent traces in proportion to how often it occurred (a composite call is one unit),
+    built like SequenceMiner builds composites. `learned_only`: one of A, B must be a learned skill."""
+
+    name = "chain"
+
+    def __init__(self, p: float = 0.1, learned_only: bool = False, max_len: int = 40):
+        self.p, self.learned_only = p, learned_only
+        # arguments stay parameters of the composite (rtol < 0): the chain fixes the order, the caller the values
+        self.miner = SequenceMiner(lengths=(2,), min_support=1, min_success=0.0, rtol=-1.0, namer=short_namer(max_len))
+
+    def __call__(self, libs: "SkillLibraries", agent: int, rng: np.random.Generator) -> list[dict]:
+        if rng.random() >= self.p:
+            return []
+        ev = libs.evidence(agent)
+        if ev is None:
+            return []
+        have = set(libs.offer(agent))
+        own = set(libs.libs[agent])
+        occ: dict[tuple, list] = {}
+        for tr in ev.traces:
+            runs = []
+            for s in _units(tr.steps):
+                if runs and runs[-1][-1].skill == s.skill:
+                    runs[-1].append(s)
+                else:
+                    runs.append([s])
+            for i in range(len(runs) - 1):
+                pair = (runs[i][0].skill, runs[i + 1][0].skill)
+                if pair[0] in have and pair[1] in have and (not self.learned_only or own & set(pair)):
+                    occ.setdefault(pair, []).append(runs[i: i + 2])
+        pairs = [k for k in occ if _depth(k) < skillkit.MAX_DEPTH]
+        if not pairs:
+            return []
+        w = np.array([len(occ[k]) for k in pairs], float)
+        pick = pairs[int(rng.choice(len(pairs), p=w / w.sum()))]
+        good = occ[pick]
+        ok = sum(1 for o in good if not any(s.success is False for r in o for s in r))
+        p = self.miner._composite(pick, good, ok / len(good), len(good), ev)
+        name = libs.adopt(p, agent, self.name)
+        if name is not None and libs.add(agent, name):
+            return [{"op": self.name, "agent": agent, "added": name}]
+        return []
+
+
+def _depth(names) -> int:
+    """Nesting depth of a composite made of these skills."""
+    def d(n, seen=()):
+        s = skillkit.REGISTRY.get(n) or next((x for x in skillkit.REGISTRY.values() if x.tool == n), None)
+        if not isinstance(s, skillkit.Composite) or n in seen:
+            return 0
+        return 1 + max((d(st.skill, seen + (n,)) for st in s.steps), default=0)
+
+    return 1 + max(d(n) for n in names)
+
+
+class Forget:
+    """Drop the learned skills the lineage has not called for `after` generations."""
+
+    name = "forget"
+
+    def __init__(self, after: int = 3):
+        self.after = after
+
+    def __call__(self, libs: "SkillLibraries", agent: int, rng: np.random.Generator) -> list[dict]:
+        out = []
+        for s in [s for s in libs.libs[agent] if libs.idle[agent].get(s, 0) >= self.after]:
+            libs.remove(agent, s)
+            out.append({"op": self.name, "agent": agent, "removed": s})
+        return out
+
+
+def default_operators() -> list:
+    return [Forget(after=3), Summarize(p=0.1), Chain(p=0.1)]
+
+
+# ---- the libraries ----------------------------------------------------------------------------------
+_DUP = re.compile(r"duplicate of (?:composite )?'([A-Za-z_][A-Za-z0-9_]*)'")
+
+
+def _key(p: SkillProposal) -> str:
+    d = dict(p.definition)
+    if p.kind == "playbook":
+        d = {"instructions": d.get("instructions", "")}
+    return json.dumps([p.kind, d], sort_keys=True, default=str)
+
+
+class SkillLibraries:
+    """One skill library per agent slot (n slots), inherited at births and varied by operators.
+
+    base: tool (and playbook) names every agent is offered; initial: learned skills every library starts with.
+    max_skills: most learned skills per library. memory: generations of a lineage's own evidence kept for the
+    operators. near / bounds: passed to validate. log_path / tree_path: JSON lines of record() and of the pool.
+    """
+
+    def __init__(self, n: int, base: list[str], operators: list | None = None, max_skills: int = 8, memory: int = 2,
+                 seed: int = 0, initial: list[str] | None = None, near: float = 0.05, bounds: dict | None = None,
+                 log_path: str | None = None, tree_path: str | None = None, max_name: int = 40,
+                 success: Callable[[dict], bool | None] = default_success, prune: bool = True):
+        self.n, self.base = n, list(base)
+        self.operators = default_operators() if operators is None else list(operators)
+        self.max_skills, self.memory, self.near, self.bounds = max_skills, memory, near, bounds
+        self.max_name, self.success, self.auto_prune = max_name, success, prune
+        self.rng = np.random.default_rng(seed)
+        self.libs: list[list[str]] = [list(initial or []) for _ in range(n)]
+        self.idle: list[dict] = [dict.fromkeys(lib, 0) for lib in self.libs]
+        self.lineage: list[list[Evidence]] = [[] for _ in range(n)]  # recent generations of the lineage's own evidence
+        self.pool: dict[str, dict] = {}  # learned skills registered by these libraries: name -> record
+        self._keys: dict[str, str] = {}  # definition -> name
+        self.generation = 0
+        self.events: list[dict] = []  # operator events since the last record()
+        self.parents: np.ndarray | None = None
+        self._freq_before: Counter = Counter()
+        self._born: list[str] = []
+        self._pruned: list[str] = []
+        self._log = open(log_path, "w") if log_path else None
+        self._tree = open(tree_path, "w") if tree_path else None
+        for name in initial or []:
+            self.pool.setdefault(name, {"name": name, "generation": 0, "operator": "initial"})
+
+    # ---- offered skills -------------------------------------------------------------------------------
+    def offer(self, agent: int, obs=None, event=None) -> list[str]:
+        """For Cognition(offer=...): the base skills, then the agent's own, in registration order (stable prefixes)."""
+        own = self.libs[agent]
+        if not own:
+            return list(self.base)
+        order = {k: i for i, k in enumerate(skillkit.REGISTRY)}
+        nb = len(order)
+        pb = {k: nb + i for i, k in enumerate(skillkit.PLAYBOOKS)}
+        return self.base + sorted((s for s in own if s not in self.base), key=lambda s: order.get(s, pb.get(s, 1 << 30)))
+
+    def own(self, agent: int) -> list[str]:
+        return list(self.libs[agent])
+
+    def add(self, agent: int, name: str) -> bool:
+        """Put a registered learned skill into an agent's library (False if it is there or a base skill)."""
+        lib = self.libs[agent]
+        if name in lib or name in self.base:
+            return False
+        if len(lib) >= self.max_skills:  # the one unused longest goes (the oldest among ties)
+            idle = self.idle[agent]
+            worst = lib[max(range(len(lib)), key=lambda k: (idle.get(lib[k], 0), -k))]
+            self.remove(agent, worst)
+            self.events.append({"op": "evict", "agent": agent, "removed": worst})
+        lib.append(name)
+        self.idle[agent][name] = 0
+        return True
+
+    def remove(self, agent: int, name: str) -> None:
+        if name in self.libs[agent]:
+            self.libs[agent].remove(name)
+        self.idle[agent].pop(name, None)
+
+    # ---- evidence -------------------------------------------------------------------------------------
+    def observe(self, rows, scene: dict | None = None, alive=None) -> None:
+        """Take one generation's decision records (DecisionLog rows): each agent's own decisions and outcomes become
+        part of its lineage's evidence, and the learned skills it called count as used."""
+        rows = list(rows)
+        meta = [r for r in rows if r.get("type") in ("meta", "model")]
+        by: dict[int, list] = {}
+        for r in rows:
+            if r.get("type") in (None, "outcome") and "agent" in r:
+                by.setdefault(int(r["agent"]), []).append(r)
+        for a in range(self.n):
+            if alive is not None and not alive[a]:
+                continue
+            ev = from_rows(meta + by.get(a, []), f"generation{self.generation}/agent{a}", scene, self.success)
+            used = {k for k, u in ev.usage.items() if u.calls}
+            for s in self.libs[a]:
+                self.idle[a][s] = 0 if s in used else self.idle[a].get(s, 0) + 1
+            self.lineage[a] = (self.lineage[a] + [ev])[-self.memory:] if self.memory > 0 else []
+
+    def evidence(self, agent: int) -> Evidence | None:
+        """The lineage's own recent evidence, merged."""
+        ev = None
+        for e in self.lineage[agent]:
+            ev = e if ev is None else ev.merge(e)
+        return ev
+
+    # ---- the pool of learned skills -------------------------------------------------------------------
+    def adopt(self, p: SkillProposal, agent: int = -1, operator: str = "") -> str | None:
+        """Register a proposal once, globally, and return its name; a proposal whose definition is that of a skill
+        in the pool returns that skill's name; an invalid one returns None."""
+        k = _key(p)
+        if k in self._keys and self._keys[k] in self.pool:
+            return self._keys[k]
+        base_name = p.name if skillkit._ident(p.name) and len(p.name) <= self.max_name else f"{p.kind}_{len(self.pool) + 1}"
+        p.name = base_name
+        for attempt in range(2, 50):
+            chk = validate(p, self.near, self.bounds)
+            if chk.ok:
+                break
+            if all("already registered" in e or "is the name of a skill" in e for e in chk.errors):
+                p.name = f"{base_name}_{attempt}"
+                continue
+            hit = next((m for e in chk.errors if (m := _DUP.search(e))), None)
+            dup = hit.group(1) if hit else None
+            if dup in skillkit.REGISTRY and dup not in self.base \
+                    and getattr(skillkit.REGISTRY[dup], "tool", None):
+                if dup not in self.pool:  # registered before (e.g. by an earlier run in this process): joins the pool
+                    r = skillkit.to_dict(dup)
+                    d = {"steps": r["steps"], "params": r["params"]} if r["kind"] == "composite" else \
+                        {"base": r["base"], "values": r["values"]}
+                    self._enter(dup, r["kind"], operator, agent, d, r["description"], False)
+                self._keys[k] = dup
+                return dup
+            self.events.append({"op": operator, "agent": agent, "rejected": p.name, "errors": chk.errors[:2]})
+            return None
+        else:
+            return None
+        try:
+            p.register(meta={"generation": self.generation, "operator": operator, "agent": agent})
+        except skillkit.SkillError as e:
+            self.events.append({"op": operator, "agent": agent, "rejected": p.name, "errors": [str(e)]})
+            return None
+        self._enter(p.name, p.kind, operator, agent, p.definition, p.description, True)
+        self._keys[k] = p.name
+        return p.name
+
+    def _enter(self, name: str, kind: str, operator: str, agent: int, d: dict, description: str, registered: bool) -> None:
+        built = [s["skill"] for s in d.get("steps", [])] if kind == "composite" else \
+            [d["base"]] if kind == "preset" else list(d.get("uses", []))
+        rec = {"name": name, "kind": kind, "generation": self.generation, "operator": operator, "agent": int(agent),
+               "from": built, "description": description, "definition": d}
+        if not registered:
+            rec["registered_before"] = True
+        self.pool[name] = rec
+        self._born.append(name)
+        if self._tree:
+            self._tree.write(json.dumps(rec, default=str) + "\n")
+            self._tree.flush()
+
+    def held(self) -> set:
+        """Learned skills some library holds, and every learned skill those run (through every level)."""
+        out = set()
+        stack = [s for lib in self.libs for s in lib]
+        while stack:
+            s = stack.pop()
+            if s in out:
+                continue
+            out.add(s)
+            c = skillkit.REGISTRY.get(s)
+            if isinstance(c, skillkit.Composite):
+                stack += [st.skill for st in c.steps if st.skill in self.pool]
+        return out
+
+    def prune(self) -> list[str]:
+        """Unregister pool skills that no library holds, directly or inside a held composite (newest first)."""
+        keep = self.held()
+        gone = []
+        for name in reversed(list(self.pool)):
+            if name in keep or self.pool[name].get("operator") == "initial":
+                continue
+            try:
+                skillkit.unregister(name)
+            except skillkit.SkillError:
+                continue
+            gone.append(name)
+            del self.pool[name]
+        self._keys = {k: v for k, v in self._keys.items() if v in self.pool}
+        self._pruned += gone
+        return gone
+
+    # ---- generations ------------------------------------------------------------------------------------
+    def inherit(self, children, parents) -> None:
+        """Children start with copies of their parents' libraries, idle counts and lineage evidence."""
+        children, parents = np.asarray(children, int), np.asarray(parents, int)
+        libs = [list(self.libs[p]) for p in parents]
+        idle = [dict(self.idle[p]) for p in parents]
+        lin = [list(self.lineage[p]) for p in parents]
+        for c, lib, i, e in zip(children.tolist(), libs, idle, lin):
+            self.libs[c], self.idle[c], self.lineage[c] = lib, i, e
+
+    def vary(self, agents) -> None:
+        """Apply the operators, in order, to each agent's library."""
+        for a in np.asarray(agents, int).tolist():
+            for op in self.operators:
+                self.events += op(self, a, self.rng)
+
+    def next_generation(self, scores, select: Callable | None = None, alive=None) -> np.ndarray:
+        """Generation by generation: a parent for every slot by `select(scores, rng, alive)` (default Tournament(3)),
+        then inherit and vary. Returns the parents."""
+        scores = np.asarray(scores, float)
+        parents = (select or Tournament())(scores, self.rng, None if alive is None else np.asarray(alive, bool))
+        self.generation += 1
+        self.inherit(np.arange(self.n), parents)
+        self.vary(np.arange(self.n))
+        self.parents = parents
+        if self.auto_prune:
+            self.prune()
+        return parents
+
+    def attach(self, lifecycle, vary: bool = True) -> None:
+        """Local selection inside one world: each birth of a murmind.evolution.Lifecycle copies the parent's library
+        to the child (and varies the child's copy)."""
+        def on_birth(children, parents):
+            self.inherit(children, parents)
+            if vary:
+                self.vary(children)
+
+        lifecycle.on_birth.append(on_birth)
+
+    # ---- records ----------------------------------------------------------------------------------------
+    def frequencies(self, alive=None) -> Counter:
+        return Counter(s for a, lib in enumerate(self.libs) if alive is None or alive[a] for s in lib)
+
+    def record(self, alive=None, **extra) -> dict:
+        """One JSON line about the population's libraries (and whatever is passed, e.g. metric=..., decisions=...):
+        frequencies, skills that spread or shrank since the last record, new ones, ones that died out, operator
+        counts, and the parents chosen at the last next_generation. Call it once per generation, before breeding."""
+        freq = self.frequencies(alive)
+        before = self._freq_before
+        sizes = [len(lib) for a, lib in enumerate(self.libs) if alive is None or alive[a]]
+        ops: dict = {}
+        for e in self.events:
+            c = ops.setdefault(e.get("op") or "?", {})
+            for k in ("added", "removed", "rejected", "error"):
+                if k in e:
+                    c[k] = c.get(k, 0) + 1
+        row = {"generation": self.generation, **extra,
+               "library": {"mean_size": round(float(np.mean(sizes)), 3) if sizes else 0.0,
+                           "max_size": max(sizes, default=0), "distinct": len(freq),
+                           "frequency": dict(sorted(freq.items(), key=lambda x: (-x[1], x[0])))},
+               "spread": {k: v - before.get(k, 0) for k, v in freq.items() if v > before.get(k, 0)},
+               "shrank": {k: v - before[k] for k, v in before.items() if freq.get(k, 0) < v and freq.get(k, 0) > 0},
+               "extinct": sorted(k for k in before if k not in freq),
+               "new": list(self._born), "unregistered": list(self._pruned), "operators": ops, "pool": len(self.pool)}
+        if self.parents is not None:
+            row["parents"] = self.parents.tolist()
+        if self._log:
+            self._log.write(json.dumps(row, default=float) + "\n")
+            self._log.flush()
+        self._freq_before = freq
+        self._born, self._pruned, self.events = [], [], []
+        return row
+
+    def close(self) -> None:
+        for f in (self._log, self._tree):
+            if f:
+                f.close()
+        self._log = self._tree = None

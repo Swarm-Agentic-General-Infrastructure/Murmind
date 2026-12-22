@@ -1,0 +1,44 @@
+# Skill libraries that evolve over generations
+
+Every robot of a central-place foraging swarm is controlled by a foundation model and carries its own skill library. A robot is offered the base foraging skills and the learned skills of its library. Libraries are inherited from parent to offspring and varied on the way, and selection on the robots selects the libraries. A generation is one episode, so the library improves over hundreds of generations inside one run, with no separate A/B evaluation of each candidate skill.
+
+The task is `murmind.bench.foraging`: the nest at the center, no pheromones, every robot forages, seeds placed by one of Hecker and Moses' distributions (`random`, `power_law`, `clustered`), fresh positions every generation.
+
+## One generation
+
+1. **Run** an episode of `--seconds` with the current libraries. The model is woken only on events: a skill done or failed (`search` is done when a free seed comes into sight, `pick_up` when the robot holds it, `bring_home` when the seed is dropped at home), a seed delivered, a free seed coming into sight while the robot carries nothing, a message, optionally a change in the number of neighbors (`--encounter k`), and a fallback heartbeat (`--heartbeat`, 60 s). A composite skill runs to its end without waking the model.
+2. **Observe**: each robot's own decisions and outcomes join its lineage's evidence (the last `--memory` generations).
+3. **Record** one line of `generations.jsonl`.
+4. **Breed**: each slot of the next generation gets a parent by tournament (`--tournament`, 3) on the robots' own deliveries in the episode, inherits the parent's library, and the operators vary the copy:
+   - `Forget`: drops learned skills the lineage has not called for `--forget-after` generations;
+   - `Summarize` (probability `--p-summarize`): SequenceMiner and PresetMiner on the lineage's own evidence, validated; the first new proposal joins;
+   - `Chain` (probability `--p-chain`): a composite of two skills the lineage called one after the other, a composite call counting as one unit, so composites nest generation by generation.
+
+   A library holds at most `--max-skills` learned skills. Selection here is the experimenter's, between episodes; the robots decide from local information only. For selection inside one continuing world, `SkillLibraries.attach(lifecycle)` passes libraries on at the births of a `murmind.evolution.Lifecycle` (energy-based local reproduction).
+
+A proposal is registered once (the skill registry is global) and offered only to the robots whose library holds it. A proposal with the definition of a skill in the pool joins under that name. Skills no library holds any more are unregistered.
+
+## Fast mode
+
+The run is not paced to wall time. A model answer lands after a declared latency (`--latency fixed:2`, `tokens:0.3,0.02` for 0.3 s plus 0.02 s per output token, or `recorded:<decision log>[,scale]` to draw from measured latencies), and the simulation waits for the answer before it passes that time. The results depend on the seed and the model's answers (temperature 0), not on the servers' speed; every record carries the latency model (`timing`). `--latency paced` with `--urls` runs paced to wall time instead.
+
+## Model input
+
+The system message is the same for every robot and decision: the task, the answer format and the base skills. The user message starts with the robot's own learned skills (base skills first, then its own, in registration order), so robots with the same library share it, and ends with the observation. A server with prefix caching (vLLM) reuses the shared part. `foragers.py` holds the prompt, the formatter, the controller and a mock model that reads the same text and calls the longest offered learned skill that starts with the skill it would call anyway.
+
+## Usage
+
+```
+python examples/skill_evolution/skill_evolution.py --generations 20 --n 50 --seconds 60 --half-size 12 --seeds 300 --device cpu --out runs/evo_mock
+python -m murmind.serve --model Qwen/Qwen3-8B --gpus 0,1,2,3 --urls-file urls.txt
+python examples/skill_evolution/skill_evolution.py --urls $(cat urls.txt) --model Qwen/Qwen3-8B --latency fixed:2 \
+    --distribution clustered --generations 300 --seconds 300 --out runs/evo_clustered
+```
+
+Populations in other environments or with other seeds are independent runs; several of them can share the same servers.
+
+## Outputs
+
+- `generations.jsonl`, one line per generation: the task metric (`delivered`, `delivered_per_min`, ...), model decisions, wakes by event, invalid answers, the robots' scores, library sizes, how many libraries hold each learned skill (`library.frequency`), skills that spread, shrank, appeared or died out, operator counts, the parent of every slot, wall time and the latency model.
+- `skills.jsonl`, every learned skill when it first appeared: kind, definition, what it was built from (the steps of a composite, the base of a preset), generation, operator and the robot whose lineage proposed it. With `generations.jsonl` this is the skill tree.
+- `summary.json`: the curve over generations, decisions, the final libraries and the server statistics; `run.json`: the settings. `--keep-logs` also writes each generation's decision log.

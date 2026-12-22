@@ -13,6 +13,8 @@ user's choice, and the summarizers here are defaults and examples.
                  admission rule (BetterThanBaseline, replaceable)
     library      SkillLibrary: versions, provenance, scenes, evaluations, usage, retirement, save / load
     retrieval    SceneRetriever: the skills and playbooks offered to a model agent for its scene (Cognition(offer=...))
+    libraries    SkillLibraries: one library per agent, inherited at births and varied by operators (Summarize,
+                 Chain, Forget), selected through the agents that carry them; records per generation and a skill tree
     skillmd      Agent Skills folders (SKILL.md): SkillLibrary.export_skills / import_skills
 
     ev = collect("run1.jsonl", "run2.jsonl")                       # or from_genomes("evolved.npz", scene={...})
@@ -37,17 +39,30 @@ body of an Agent Skills SKILL.md), with no new motion primitive:
     cog = Cognition(..., cfg=CognitionConfig(playbooks="progressive"), offer=SceneRetriever(lib, scene, k_playbooks=1))
     lib.export_skills("skills/")                                    # one SKILL.md folder per playbook
 
-Skills that spread between agents (design, not implemented): give each agent its own library
-(a per-agent set of admitted names that `offer` returns), and let an agent that used a skill
+Skills inherited from parent to offspring (SkillLibraries): each agent has its own library (the
+names `offer` returns besides the base skills); offspring copy the parent's library, operators vary
+it, and selection on the agents (their own deliveries, energy) selects the libraries.
+
+    libs = SkillLibraries(n, base=BASE, log_path="generations.jsonl", tree_path="skills.jsonl")
+    cog = Cognition(world, controllers, offer=libs.offer, log=DecisionLog(None))
+    for g in range(generations):
+        ... run an episode ...
+        libs.observe(cog.log.rows)
+        libs.record(metric=result)
+        libs.next_generation(own_deliveries)
+
+Skills that spread between agents (design, not implemented): let an agent that used a skill
 successfully send its definition in a local message (murmind.comm); a receiver validates it and
-adds it to its own set, possibly after its own trial. Skills then travel only through
+adds it to its own library, possibly after its own trial. Skills then travel only through
 neighbors, and separated groups can develop different skill repertoires.
 """
 
 from murmind.skilllearn.evaluation import (ABResult, Arm, BetterThanBaseline, ab_test, evaluate, from_task, hidden,
                                            registered, run_arm)
 from murmind.skilllearn.evidence import (Evidence, GenomeSet, Step, Trace, Usage, collect, default_situation,
-                                         default_success, from_genomes, from_log, from_population)
+                                         default_success, from_genomes, from_log, from_population, from_rows)
+from murmind.skilllearn.libraries import (Chain, Forget, SkillLibraries, Summarize, Tournament, Truncation, preset_namer,
+                                          short_namer)
 from murmind.skilllearn.library import Entry, SkillLibrary, default_retirement
 from murmind.skilllearn.proposals import (KINDS, LOCALITY_PATTERNS, Check, PlaybookRules, SkillProposal, locality_flags,
                                           provenance, text_similarity, validate)
@@ -56,10 +71,11 @@ from murmind.skilllearn.skillmd import read_entry, read_skill_md
 from murmind.skilllearn.summarizers import (PLAYBOOK_TEMPLATE, PROPOSAL_SCHEMA, TEMPLATE, LLMSummarizer, PresetMiner,
                                             SequenceMiner, chain, parse_proposals, playbook_schema)
 
-__all__ = ["ABResult", "Arm", "BetterThanBaseline", "Check", "Entry", "Evidence", "GenomeSet", "KINDS", "LLMSummarizer",
-           "LOCALITY_PATTERNS", "PLAYBOOK_TEMPLATE", "PROPOSAL_SCHEMA", "PlaybookRules", "PresetMiner", "SceneRetriever",
-           "SequenceMiner", "SkillLibrary", "SkillProposal", "Step", "TEMPLATE", "Trace", "Usage", "ab_test", "chain",
-           "collect", "default_retirement", "default_score", "default_situation", "default_success", "evaluate",
-           "from_genomes", "from_log", "from_population", "from_task", "hidden", "locality_flags", "parse_proposals",
-           "playbook_schema", "provenance", "read_entry", "read_skill_md", "registered", "run_arm", "scene_similarity",
-           "text_similarity", "validate"]
+__all__ = ["ABResult", "Arm", "BetterThanBaseline", "Chain", "Check", "Entry", "Evidence", "Forget", "GenomeSet", "KINDS",
+           "LLMSummarizer", "LOCALITY_PATTERNS", "PLAYBOOK_TEMPLATE", "PROPOSAL_SCHEMA", "PlaybookRules", "PresetMiner",
+           "SceneRetriever", "SequenceMiner", "SkillLibraries", "SkillLibrary", "SkillProposal", "Step", "Summarize", "TEMPLATE",
+           "Tournament", "Trace", "Truncation", "Usage", "ab_test", "chain", "collect", "default_retirement", "default_score",
+           "default_situation", "default_success", "evaluate", "from_genomes", "from_log", "from_population", "from_rows",
+           "from_task", "hidden", "locality_flags", "parse_proposals", "playbook_schema", "preset_namer", "provenance",
+           "read_entry", "read_skill_md", "registered", "run_arm", "scene_similarity", "short_namer", "text_similarity",
+           "validate"]

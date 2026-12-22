@@ -282,6 +282,8 @@ class ModelController:
         model = self.model or getattr(self.gateway, "model", None)
         info = {"controller": self.name or self.kind, "kind": self.kind, "model": model, "version": self.version,
                 "backend": getattr(self.gateway, "name", type(self.gateway).__name__)}
+        if getattr(self.gateway, "latency", None) is not None:  # fast mode: answers land after a declared latency
+            info["timing"] = self.gateway.timing
         describe = getattr(self.gateway, "describe_model", None)
         return {**info, **describe(model)} if describe is not None else info
 
@@ -358,6 +360,97 @@ class Completion:
     logprobs: list | None = None  # log probability of each output token
 
 
+class FixedLatency:
+    """Every answer takes `seconds` of simulated time."""
+
+    def __init__(self, seconds: float = 1.0):
+        if seconds <= 0:
+            raise ValueError("a latency must be positive")
+        self.seconds = float(seconds)
+
+    def bound(self, request: Request) -> float:
+        """Least simulated latency of this request, known at submission (called once per request, in order)."""
+        return self.seconds
+
+    def __call__(self, request: Request, output_tokens: int, bound: float) -> float:
+        """Simulated latency of the answer, once it is known (at least `bound`)."""
+        return self.seconds
+
+    def describe(self) -> dict:
+        return {"kind": "fixed", "seconds": self.seconds}
+
+
+class RecordedLatency:
+    """Latencies drawn from recorded ones (e.g. the "latency" of an earlier decision log), one per request in
+    submission order, from a generator seeded with `seed`; `scale` multiplies them."""
+
+    def __init__(self, samples, seed: int = 0, scale: float = 1.0, source: str | None = None):
+        self.samples = np.asarray([float(x) for x in samples if float(x) > 0], float)
+        if not len(self.samples):
+            raise ValueError("no positive latencies to draw from")
+        self.seed, self.scale, self.source = seed, float(scale), source
+        self.rng = np.random.default_rng(seed)
+
+    @staticmethod
+    def from_log(path: str, seed: int = 0, scale: float = 1.0) -> "RecordedLatency":
+        """The latencies of the decisions in a DecisionLog file."""
+        lat = []
+        with open(path) as f:
+            for line in f:
+                r = json.loads(line)
+                if r.get("type") is None and r.get("latency"):
+                    lat.append(r["latency"])
+        return RecordedLatency(lat, seed, scale, source=str(path))
+
+    def bound(self, request: Request) -> float:
+        return float(self.samples[self.rng.integers(len(self.samples))]) * self.scale
+
+    def __call__(self, request: Request, output_tokens: int, bound: float) -> float:
+        return bound
+
+    def describe(self) -> dict:
+        return {"kind": "recorded", "samples": len(self.samples), "median": round(float(np.median(self.samples)), 4),
+                "scale": self.scale, "seed": self.seed, "source": self.source}
+
+
+class TokenLatency:
+    """`base` + `per_token` x output tokens of simulated time (the answer's length decides; known on arrival)."""
+
+    def __init__(self, base: float = 0.3, per_token: float = 0.02):
+        if base <= 0:
+            raise ValueError("base must be positive")
+        self.base, self.per_token = float(base), float(per_token)
+
+    def bound(self, request: Request) -> float:
+        return self.base
+
+    def __call__(self, request: Request, output_tokens: int, bound: float) -> float:
+        return self.base + self.per_token * max(int(output_tokens), 0)
+
+    def describe(self) -> dict:
+        return {"kind": "tokens", "base": self.base, "per_token": self.per_token}
+
+
+LATENCY_MODELS = {"fixed": FixedLatency, "recorded": RecordedLatency, "tokens": TokenLatency}
+
+
+def latency_model(spec: str | None, seed: int = 0):
+    """A latency model from a short text: "fixed:2", "tokens:0.3,0.02", "recorded:<decision log>[,scale]";
+    None or "paced" gives None (answers take the time they take, the simulation runs paced)."""
+    if spec in (None, "", "paced"):
+        return None
+    kind, _, arg = spec.partition(":")
+    if kind == "fixed":
+        return FixedLatency(float(arg or 1.0))
+    if kind == "tokens":
+        a = [float(x) for x in arg.split(",") if x] or [0.3, 0.02]
+        return TokenLatency(*a)
+    if kind == "recorded":
+        path, _, scale = arg.partition(",")
+        return RecordedLatency.from_log(path, seed, float(scale or 1.0))
+    raise ValueError(f"unknown latency model {spec!r}; use fixed:<s>, tokens:<base>,<per token> or recorded:<log>")
+
+
 class ThreadedBackend:
     """Base for backends that answer one request per blocking call: HTTP APIs, SDKs, local models.
 
@@ -366,22 +459,38 @@ class ThreadedBackend:
     time. Run the simulation paced to wall time so that this mapping holds; if the simulation
     runs ahead, answers land late and `stats.late` counts it. A call that raises counts as an
     error and its answer is empty (the agent gets an invalid decision and is asked again).
+
+    Fast mode (`latency`, a latency model such as FixedLatency, RecordedLatency or TokenLatency):
+    the simulation is not paced to wall time. An answer lands at submit_time + the latency the
+    model declares (in simulated seconds), and `poll(now)` waits for every answer that may be due
+    by `now` before it returns, so the simulation never runs ahead of an outstanding answer. A
+    run then depends only on its seed and the answers (temperature 0), not on the server's speed.
+    `ticket.latency` is the declared latency in simulated seconds; `stats.stall` is the wall time
+    spent waiting.
     """
 
     name = "threaded"
 
-    def __init__(self, max_concurrency: int = 8, time_scale: float = 1.0, model: str | None = None):
+    def __init__(self, max_concurrency: int = 8, time_scale: float = 1.0, model: str | None = None, latency=None):
         import threading
         from concurrent.futures import ThreadPoolExecutor
 
         self.model = model
         self.time_scale = time_scale
+        self.latency = latency
         self.pool = ThreadPoolExecutor(max_workers=max_concurrency)
         self.lock = threading.Lock()
         self.arrived: list[Ticket] = []  # answered, not yet landed in the simulation
         self.waiting: list[Ticket] = []
         self.futures = []
         self.stats = GatewayStats()
+
+    @property
+    def timing(self) -> dict:
+        """How answers map to simulated time, for records: paced to wall time, or fast with a latency model."""
+        if self.latency is None:
+            return {"mode": "paced", "time_scale": self.time_scale}
+        return {"mode": "fast", "latency": self.latency.describe()}
 
     def complete(self, request: Request) -> Completion | str:
         raise NotImplementedError
@@ -402,6 +511,8 @@ class ThreadedBackend:
             with self.lock:
                 self.stats.http_errors += 1
         t.latency = time.perf_counter() - t.wall_submit  # includes waiting for a free worker
+        if self.latency is not None:  # fast mode: the declared latency replaces it when the answer lands
+            t.wall_latency = t.latency
         with self.lock:
             self.arrived.append(t)
 
@@ -417,7 +528,12 @@ class ThreadedBackend:
         self.waiting.append(t)
         self.stats.requests += 1
         self.stats.max_queue = max(self.stats.max_queue, len(self.waiting))
-        self.futures.append(self.pool.submit(self._call, t))
+        if self.latency is not None:
+            t.bound = self.latency.bound(request)
+        f = self.pool.submit(self._call, t)
+        if self.latency is not None:
+            t.future = f
+        self.futures.append(f)
         return t
 
     def _land(self, t: Ticket, now: float) -> None:
@@ -426,9 +542,11 @@ class ThreadedBackend:
         self.stats.answered += 1
         self.stats.prompt_tokens += t.request.prompt_tokens
         self.stats.output_tokens += t.output_tokens
-        self.stats.latencies.append(t.latency)
+        self.stats.latencies.append(getattr(t, "wall_latency", t.latency))  # fast mode: the server's wall latency
 
     def poll(self, now: float) -> list[Ticket]:
+        if self.latency is not None:
+            return self._poll_fast(now)
         with self.lock:
             new, self.arrived = self.arrived, []
         for t in new:
@@ -438,6 +556,29 @@ class ThreadedBackend:
         ready = []
         for t in list(self.waiting):
             if np.isfinite(t.finish_time) and t.finish_time <= now:
+                self._land(t, now)
+                ready.append(t)
+        self.futures = [f for f in self.futures if not f.done()]
+        return ready
+
+    def _poll_fast(self, now: float) -> list[Ticket]:
+        """Fast mode: wait for the answers that may be due by `now`, then land those that are, in submission order."""
+        import time
+
+        due = [t for t in self.waiting if t.request.submit_time + t.bound <= now and not t.future.done()]
+        if due:
+            t0 = time.perf_counter()
+            for t in due:
+                t.future.result()
+            self.stats.stall += time.perf_counter() - t0
+        with self.lock:
+            new, self.arrived = self.arrived, []
+        for t in new:
+            t.latency = float(self.latency(t.request, t.output_tokens, t.bound))
+            t.finish_time = t.request.submit_time + t.latency
+        ready = []
+        for t in list(self.waiting):
+            if t.finish_time <= now:
                 self._land(t, now)
                 ready.append(t)
         self.futures = [f for f in self.futures if not f.done()]
@@ -481,8 +622,8 @@ class FunctionBackend(ThreadedBackend):
     name = "function"
 
     def __init__(self, fn: Callable[[Request], "Completion | str"], max_concurrency: int = 8, time_scale: float = 1.0,
-                 model: str | None = None):
-        super().__init__(max_concurrency, time_scale, model)
+                 model: str | None = None, latency=None):
+        super().__init__(max_concurrency, time_scale, model, latency)
         self.fn = fn
 
     def complete(self, request: Request) -> Completion | str:
@@ -519,7 +660,9 @@ class RemoteGateway(ThreadedBackend):
 
     An answer that took L seconds of wall time lands at submit_time + L * time_scale in
     simulated time. Run the simulation paced to wall time (see `pace`) so that this mapping
-    holds; if the simulation runs ahead, answers land late and `stats.late` counts it.
+    holds; if the simulation runs ahead, answers land late and `stats.late` counts it. With a
+    latency model (`latency`, see ThreadedBackend) the run is not paced: answers land after the
+    declared latency and the simulation waits for them.
 
     Requests may carry chat messages, images (sent as image_url parts of the last user message),
     a JSON schema (response_format) and tools. A tool-call answer is returned as the JSON text
@@ -539,7 +682,8 @@ class RemoteGateway(ThreadedBackend):
     def __init__(self, servers: str | list[str] | dict[str, list[str]], model: str | None = None, system: str = "",
                  max_concurrency: int = 256, time_scale: float = 1.0, temperature: float = 0.0,
                  json_schema: dict | None = None, extra_body: dict | None = None, request_timeout: float = 120.0,
-                 cooldown: float = 5.0, adapters: list[str] | dict[str, str] | None = None, logprobs: bool = False):
+                 cooldown: float = 5.0, adapters: list[str] | dict[str, str] | None = None, logprobs: bool = False,
+                 latency=None):
         if isinstance(servers, str):
             servers = [servers]
         if not isinstance(servers, dict):
@@ -547,7 +691,7 @@ class RemoteGateway(ThreadedBackend):
                 raise ValueError("give the model name served at these URLs")
             servers = {model: list(servers)}
         n = sum(len(v) for v in servers.values())
-        super().__init__(max_concurrency * n, time_scale)  # max_concurrency requests in flight per server
+        super().__init__(max_concurrency * n, time_scale, latency=latency)  # max_concurrency requests in flight per server
         self.model = model or next(iter(servers))  # default for requests that name no model
         self.servers = {m: [ServerStats(u.rstrip("/"), m) for u in urls] for m, urls in servers.items()}
         if self.model not in self.servers:
