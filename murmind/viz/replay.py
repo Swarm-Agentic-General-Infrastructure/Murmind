@@ -8,7 +8,7 @@ and per-agent selection that shows the agent's recorded values.
 The viewer shows world coordinates in meters with y up (logged as (x, -y), since Rerun's 2D
 views point y down). Entities: `arena` (floor), `obstacles`, `field/<name>` (heat map),
 `swarm/agents` (one point per alive agent; its instance id is the agent id, and every recorded
-per-agent value is attached, so selecting a point shows them), `swarm/heading`, and
+per-agent value is attached, with the skill's name, so selecting a point shows them), `swarm/heading`, and
 `swarm/captions` (latest skill call or message of model agents, from a DecisionLog). A recording
 with objects and regions adds `objects/discs` and `objects/boxes` (carried ones in their own
 color; instance id = object slot), `regions` and, per delivering region, the time series
@@ -67,6 +67,7 @@ class _Logger:
         self._cap_t = {a: np.array([x[0] for x in v]) for a, v in self.captions.items()}
         self._active = None
         self._boxes = False
+        self._skill_names = None
         self._field_lut = colormap("food")
         self._field_range: dict = {}
         h = half_size
@@ -120,7 +121,7 @@ class _Logger:
             box = fr["obj_shape"] == 1
             d, b = np.flatnonzero(on & ~box), np.flatnonzero(on & box)
             rr.log("objects/discs", rr.Points2D(_flip(fr["obj_pos"][d]), radii=size[d, 0], colors=col[d], draw_order=5),
-                   rr.AnyValues(object=d.astype(np.int64), holders=fr["obj_holders"][d].astype(np.int64)))
+                   *([rr.AnyValues(object=d.astype(np.int64), holders=fr["obj_holders"][d].astype(np.int64))] if len(d) else []))
             if len(b) or self._boxes:
                 a = fr["obj_angle"][b].astype(np.float32)
                 c, s = np.cos(a), np.sin(a)
@@ -153,11 +154,19 @@ class _Logger:
                 v = np.asarray(v)[idx]
                 if v.ndim == 1:
                     values[k] = v.astype(np.float32 if v.dtype.kind == "f" else np.int64)
-                elif v.ndim == 2 and v.shape[1] <= 8:
+                elif v.ndim == 2 and v.shape[1] <= 32:
                     for j in range(v.shape[1]):
                         values[f"{k}[{j}]"] = v[:, j].astype(np.float32)
         values["agent"] = idx.astype(np.int64)
-        rr.log("swarm/agents", rr.Points2D(xy, radii=self.radius[idx], colors=col), rr.AnyValues(**values))
+        if extra_values and "skill" in fr and getattr(rec, "skills", None) and len(idx):
+            if self._skill_names is None or len(self._skill_names[0]) != len(rec.skills):
+                tab = rec.skills
+                lut = np.array([tab.get(k, f"skill_{k}") for k in range(max(tab) + 1)], object)
+                self._skill_names = (tab, lut)
+            lut = self._skill_names[1]
+            sk = np.asarray(fr["skill"])[idx].astype(np.int64)
+            values["skill_name"] = [str(lut[k]) if 0 <= k < len(lut) else f"skill_{k}" for k in sk.tolist()]
+        rr.log("swarm/agents", rr.Points2D(xy, radii=self.radius[idx], colors=col), *([rr.AnyValues(**values)] if len(idx) else []))
         if self.heading and "yaw" in fr:
             yaw = fr["yaw"][idx].astype(np.float32)
             r = self.radius[idx]

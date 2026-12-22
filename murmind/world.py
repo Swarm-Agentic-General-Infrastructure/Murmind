@@ -834,7 +834,8 @@ class World:
         """Bring agents (dead slots) to life at `pos` (len(ids), 2) with a skill and per-agent params.
 
         Attributes are set from keyword arguments by name (e.g. energy=..., battery=...), the
-        others according to their `on_spawn`.
+        others according to their `on_spawn`. Then every extension and observer that has
+        `on_spawn(world, ids)` is told (e.g. Cognition gives each newborn a fresh mind).
         """
         ids = np.asarray(ids)
         if len(ids) == 0:
@@ -865,6 +866,9 @@ class World:
         self.alive.assign(a)
         for s in self.sensors.values():
             s.reset(ids)
+        for o in [*self._extensions, *self._observers]:
+            if hasattr(o, "on_spawn"):
+                o.on_spawn(self, ids)
 
     def agent_state(self) -> dict[str, np.ndarray]:
         """Per-agent state for analysis or for selection outside the simulation (observer side)."""

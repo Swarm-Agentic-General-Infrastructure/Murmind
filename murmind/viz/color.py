@@ -141,7 +141,7 @@ class ColorRule:
     <field>            any recorded per-agent field or attribute; integer fields are categories
     <field>:k / trait  column k of a multi-column field, or a trait name from info["traits"] (params)
 
-    labels: names of integer categories {value: name}. palette: their colors {value: rgb or "#rrggbb"},
+    labels: names of integer categories {value: name} (by="skill": the recording's skill names unless given). palette: their colors {value: rgb or "#rrggbb"},
     `default` for the other values (gray unless given); the legend lists the palette. vmin, vmax: range
     of a continuous color (default from the first frame drawn: 2nd and 98th percentile). cmap: colormap name.
     range_from: take the range of another rule (the same scale in panels side by side).
@@ -197,7 +197,7 @@ class ColorRule:
             return self._hue(h)
         v = np.asarray(self.values(rec, frame))[idx]
         if self.palette:
-            self.legend = Legend(self.by, [(str(self.labels.get(c, c)), rgb) for c, rgb in self.palette.items()])
+            self.legend = Legend(self.by, [(self._label(rec, c), rgb) for c, rgb in self.palette.items()])
             out = np.empty((n, 3), np.uint8)
             out[:] = self.default
             for c, rgb in self.palette.items():
@@ -209,7 +209,7 @@ class ColorRule:
                     self._cats.append(int(x))
             self._cats.sort()
             pal = {c: CATEGORICAL[i % len(CATEGORICAL)] for i, c in enumerate(self._cats)}
-            self.legend = Legend(self.by, [(str(self.labels.get(c, c)), pal[c]) for c in self._cats])
+            self.legend = Legend(self.by, [(self._label(rec, c), pal[c]) for c in self._cats])
             out = np.empty((n, 3), np.uint8)
             for c in np.unique(v):
                 out[v == c] = pal[int(c)]
@@ -225,6 +225,14 @@ class ColorRule:
         self.legend = Legend(self.by, lut=self.lut, lo=self.vmin, hi=self.vmax)
         t = np.clip((v - self.vmin) / (self.vmax - self.vmin), 0, 1)
         return self.lut[np.nan_to_num(t * (len(self.lut) - 1)).astype(np.int64)]
+
+    def _label(self, rec, c: int) -> str:
+        """A category's name: from `labels`, else the skill name for by="skill" (the recording's skill table)."""
+        if c in self.labels:
+            return str(self.labels[c])
+        if self.by == "skill" and hasattr(rec, "skill_name"):
+            return rec.skill_name(c)
+        return str(c)
 
     @staticmethod
     def _hue(h) -> np.ndarray:

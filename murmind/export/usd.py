@@ -2,9 +2,11 @@
 
 The swarm becomes one `UsdGeom.PointInstancer`: one prototype per agent type, per-agent scale
 from the recorded radius, and time-sampled positions and orientations. Units are meters, Z up,
-one time code per recorded frame. The arena floor and walls are added as plain geometry. Objects
+one time code per recorded frame. Agents that are dead in a frame (the "alive" field) are hidden
+in it (time-sampled invisibleIds). The arena floor and walls are added as plain geometry. Objects
 (murmind.objects), if recorded, are a second PointInstancer with a cylinder and a box prototype,
-time-sampled sizes, positions and orientations, and removed objects hidden.
+time-sampled sizes, positions and orientations, and removed objects hidden. Regions
+(murmind.regions), if recorded, are flat discs and boxes on the floor under /World/Regions.
 """
 
 from __future__ import annotations
@@ -85,6 +87,29 @@ def _objects(stage, rec: Recording, frames: np.ndarray, height: float) -> None:
                 Vt.QuathArray.FromNumpy(q), Vt.Int64Array.FromNumpy(np.flatnonzero(f["obj_alive"] == 0).astype(np.int64))]
         for a, v in zip(attrs, vals):
             a.Set(v, code)
+
+
+def _regions(stage, regions: list[dict], height: float = 0.01) -> None:
+    from pxr import Gf, UsdGeom
+
+    UsdGeom.Xform.Define(stage, "/World/Regions")
+    for k, r in enumerate(regions):
+        path = f"/World/Regions/region_{k:02d}"
+        if r["shape"] == "box":
+            x0, y0, x1, y1 = (float(v) for v in r["box"])
+            g = UsdGeom.Cube.Define(stage, path)
+            g.CreateSizeAttr(2.0)
+            UsdGeom.XformCommonAPI(g).SetTranslate(Gf.Vec3d((x0 + x1) / 2, (y0 + y1) / 2, height / 2))
+            UsdGeom.XformCommonAPI(g).SetScale(Gf.Vec3f((x1 - x0) / 2, (y1 - y0) / 2, height / 2))
+        else:
+            g = UsdGeom.Cylinder.Define(stage, path)
+            g.CreateRadiusAttr(float(r["radius"]))
+            g.CreateHeightAttr(height)
+            g.CreateAxisAttr("Z")
+            UsdGeom.XformCommonAPI(g).SetTranslate(Gf.Vec3d(float(r["center"][0]), float(r["center"][1]), height / 2))
+        g.CreateDisplayColorAttr([Gf.Vec3f(0.63, 0.53, 0.38)])
+        g.CreateDisplayOpacityAttr([0.5])
+        g.GetPrim().SetCustomDataByKey("murmind:region", r["name"])
 
 
 def to_usd(recording: str | Path | Recording, out: str | Path, stride: int = 1,
@@ -179,6 +204,8 @@ def to_usd(recording: str | Path | Recording, out: str | Path, stride: int = 1,
     pos_attr = inst.CreatePositionsAttr()
     ori_attr = inst.CreateOrientationsAttr()
     vel_attr = inst.CreateVelocitiesAttr() if "vel" in rec.fields else None
+    hide_attr = inst.CreateInvisibleIdsAttr() if "alive" in rec.fields else None
+    hidden = None
     n = rec.n_agents
     p3 = np.zeros((n, 3), np.float32)
     v3 = np.zeros((n, 3), np.float32)
@@ -196,10 +223,17 @@ def to_usd(recording: str | Path | Recording, out: str | Path, stride: int = 1,
         if vel_attr is not None:
             v3[:, :2] = f["vel"]
             vel_attr.Set(Vt.Vec3fArray.FromNumpy(v3), code)
+        if hide_attr is not None:
+            dead = np.flatnonzero(f["alive"] == 0).astype(np.int64)
+            if hidden is None or not np.array_equal(dead, hidden):
+                hide_attr.Set(Vt.Int64Array.FromNumpy(dead), code)
+                hidden = dead
         code += 1
 
     if rec.n_objects:
         _objects(stage, rec, frames, object_height)
+    if rec.regions:
+        _regions(stage, rec.regions)
 
     world.GetPrim().SetCustomDataByKey("murmind", {"n_agents": n, "fps": rec.fps, "half_size": h})
     stage.GetRootLayer().documentation = f"Murmind swarm recording: {n} agents, {code} frames at {fps:g} fps"

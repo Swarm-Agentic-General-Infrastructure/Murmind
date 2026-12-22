@@ -20,6 +20,13 @@ Controllers are assigned per agent and can be switched while the world runs (`as
 with different controllers and backends (rules, a mock model, remote models) run side by side.
 Decisions and their outcomes are recorded by a DecisionLog (murmind.records).
 
+Births and deaths: a dead agent (World.alive == 0) is not woken and sends nothing; an answer still in
+flight for it is dropped (stats["dead_dropped"]) and its running decision's outcome is closed as "died".
+A slot brought to life by World.spawn starts with a fresh mind: memory, plans, inbox, pending answer,
+playbook reads, errors and heartbeat are cleared, and it is woken with START (info {"reason": "born"}).
+What the newborn inherits (e.g. a skill library, murmind.skilllearn.SkillLibraries.attach) is set by
+whoever spawned it.
+
 Playbooks (murmind.skillkit.Playbook) reach model controllers through the observation, not as
 tools: the names that `offer` returns which are registered playbooks (without `offer`: every
 registered playbook) go into `obs.playbooks`, ordered by name. In "full" mode they carry their
@@ -188,7 +195,9 @@ class Cognition:
         if self.cfg.mode == "async":
             for g in self._backends:
                 g.poll(now)
+        before = getattr(self, "s_alive", None)
         self._snapshot()
+        self._bury(before)
         self._collect_answers()
         if self.channel is not None:
             got = self.channel.deliver(now)
@@ -284,11 +293,63 @@ class Cognition:
             self.log.switched({"t": round(self.world.time, 3), **{k_: v for k_, v in ev.items() if k_ not in ("time", "type")}})
         return ev
 
+    # ---- births and deaths ---------------------------------------------------------------
+    def on_spawn(self, world, ids) -> None:
+        """World.spawn brought these slots to life: each controlled one starts with a fresh mind and wakes (START)."""
+        ids = np.asarray(ids, int)
+        if hasattr(self, "s_alive"):
+            self.s_alive[ids] = 1
+        ids = ids[self.ctrl[ids] >= 0]
+        if not len(ids):
+            return
+        self._forget(ids)
+        for a in ids.tolist():
+            self.memory[a] = {}
+            for d in (self.errors, self.refs, self.offered, self.offered_playbooks, self.read, self.current, self._updates):
+                d.pop(a, None)
+            self.ev_info[a] = {"reason": "born"}
+        self.ev_kind[ids] = EventKind.START
+        self.last_wake[ids] = -np.inf
+        self.count_at_wake[ids] = 0
+        self.retries[ids] = 0
+        self.hb[ids] = self.cfg.heartbeat
+        self.deadline[ids] = np.inf
+        self.next_on_timeout[ids] = False
+        self.reported[ids] = True
+
+    def _bury(self, before: np.ndarray | None) -> None:
+        """Controlled agents that died since the last check (all dead ones at the first): no events, plans or answers."""
+        ids = self.ids
+        dead = ids[(self.s_alive[ids] == 0) & (True if before is None else before[ids] != 0)]
+        if len(dead):
+            self.ev_kind[dead] = NO_EVENT
+            self._forget(dead)
+
+    def _forget(self, ids: np.ndarray) -> None:
+        """Drop what a slot's previous (or dead) occupant left: its answer in flight, plan, event, inbox, open outcome."""
+        s = set(ids.tolist())
+        for a in s.intersection(self.pending):
+            p = self.pending.pop(a)[0]
+            g = getattr(self.controllers[self.ctrl[a]], "gateway", None)
+            if hasattr(g, "cancel") and hasattr(p, "ticket"):
+                g.cancel(p.ticket)
+            self.stats["dead_dropped"] = self.stats.get("dead_dropped", 0) + 1
+        for d in (self.plans, self.units, self.cut, self.skipped, self.ev_info):
+            for a in s.intersection(d):
+                del d[a]
+        if self.channel is not None:
+            for a in s:
+                if self.channel.inbox[a]:
+                    self.channel.inbox[a] = []
+        if self.log is not None and hasattr(self.log, "died"):
+            self.log.died(ids)
+
     # ---- state ---------------------------------------------------------------------------
     def _snapshot(self) -> None:
         w = self.world
         self.s_status = w.status.numpy()
         self.s_count = w.nbr_count.numpy()
+        self.s_alive = w.alive.numpy().copy()  # a copy: on CPU numpy() is a view of the world's array
         self._full = None  # positions and neighbor lists, fetched only if someone wakes
 
     def _full_state(self):
@@ -303,7 +364,15 @@ class Cognition:
         if len(agents) == 0:
             return
         agents = np.asarray(agents, int)
+        alive = getattr(self, "s_alive", None)
+        if alive is not None:
+            agents = agents[alive[agents] != 0]
         better = agents[kind < self.ev_kind[agents]]
+        held = better[self.ev_kind[better] == EventKind.START]
+        if len(held):  # a newborn's first wake stays START (reason born)
+            born = [a for a in held.tolist() if self.ev_info.get(a, {}).get("reason") == "born"]
+            if born:
+                better = better[~np.isin(better, born)]
         self.ev_kind[better] = kind
         for a in better:
             if info:
@@ -312,7 +381,8 @@ class Cognition:
                 self.ev_info.pop(int(a), None)
 
     def _detect(self) -> None:
-        w, ids, now = self.world, self.ids, self.world.time
+        w, now = self.world, self.world.time
+        ids = self.ids[self.s_alive[self.ids] != 0]
         fresh = (w.last_sense_tick >= self.assign_tick[ids]) & ~self.reported[ids]
         st = self.s_status[ids]
         done = ids[fresh & (st == Status.DONE)]
@@ -355,7 +425,7 @@ class Cognition:
 
     # ---- waking --------------------------------------------------------------------------
     def _wake(self, now: float) -> None:
-        ids = self.ids
+        ids = self.ids[self.s_alive[self.ids] != 0]
         busy = np.zeros(self.world.n, bool)
         if self.pending:
             busy[list(self.pending)] = True

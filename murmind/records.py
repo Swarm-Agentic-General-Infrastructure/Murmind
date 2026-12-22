@@ -17,7 +17,7 @@ Line types (rows without "type" are decisions; their first keys are the original
               expanded through every level), skill and args (as called), composite (the composite skill
               the step belongs to, if any, as the model called it) and call (that call's index in the
               decision), runs and params (the registered skill that ran and its kernel parameters),
-              t0, t, duration, status (done, failed, timeout, replaced, unfinished),
+              t0, t, duration, status (done, failed, timeout, replaced, died, unfinished),
               delta (local metrics at the end minus at the start)
     model     type "model": controller, kind, model, version, backend, system (first use of each)
     switch    type "switch": t, agents, controller, pending (drop / land), dropped (agents)
@@ -155,6 +155,15 @@ class DecisionLog:
         for a in row.get("dropped", []):
             self.woke.pop(a, None)
         self.write({"type": "switch", **row})
+
+    def died(self, agents) -> None:
+        """These agents died (or their slots were given to newborns): their running calls end as "died"."""
+        for a in np.asarray(agents, int).tolist():
+            self.woke.pop(a, None)
+            self.woke_playbooks.pop(a, None)
+            if self.outcomes and self.open_id[a] >= 0:
+                self._close(a, "died")
+            self.plan.pop(a, None)
 
     def on_check(self) -> None:
         """End of a cognition check: close calls that ended, open follow-on calls of plans."""

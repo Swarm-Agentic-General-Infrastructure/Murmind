@@ -30,7 +30,7 @@ SUCCESS = {"done": True, "failed": False}
 
 
 def default_success(outcome: dict) -> bool | None:
-    """done -> success, failed -> failure; timeout, replaced, unfinished -> undecided (None)."""
+    """done -> success, failed -> failure; timeout, replaced, died, unfinished -> undecided (None)."""
     return SUCCESS.get(outcome.get("status"))
 
 
