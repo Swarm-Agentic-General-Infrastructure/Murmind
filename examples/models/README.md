@@ -16,6 +16,8 @@ ctrl = ModelController(backend, ChatFormatter(TextFormatter(), system=MY_PROMPT)
                        max_tokens=256, name="planner", version="v3")
 ```
 
+Sensor readings can go into the observation: `Cognition(..., sensors={"camera": camera.describe, "radio": radio.received})`. Agent ids in them become the local handles the agent uses elsewhere (`neighbor:k`, or `seen:k` for an agent that is not among its neighbors) and global positions are dropped, so the model input stays local.
+
 The prompt is yours: any function `(agent_id, event, obs) -> str | messages | ModelInput` is a formatter. The schema for constrained decoding and the tool definitions come from the registered skills (`decision_schema()`, `skill_tools()`).
 
 ## A new backend in 20 lines

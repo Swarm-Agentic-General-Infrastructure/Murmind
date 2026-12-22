@@ -55,6 +55,32 @@ class CognitionConfig:
     log_path: str | None = None  # JSON lines: decisions and their outcomes (murmind.records; replay and fine-tuning data)
 
 
+ID_KEYS = ("id", "sender", "agent", "target")
+GLOBAL_KEYS = ("pos", "position", "xy")
+
+
+def localize(readings: list[dict], refs: dict) -> list[dict]:
+    """Sensor readings as the agent may see them: agent ids become local handles, global positions are dropped.
+
+    An agent the agent already knows as a neighbor keeps its handle ("neighbor:k"); any other gets
+    a new handle "seen:k", added to `refs` for this decision. Skills that need a neighbor still
+    check it against the current neighbor list.
+    """
+    seen = {v: k for k, v in refs.items()}
+    out = []
+    for r in readings:
+        r = {k: v for k, v in r.items() if k not in GLOBAL_KEYS}
+        for k in ID_KEYS:
+            if k in r and isinstance(r[k], (int, np.integer)) and r[k] >= 0:
+                j = int(r[k])
+                if j not in seen:
+                    seen[j] = f"seen:{sum(1 for h in refs if h.startswith('seen:'))}"
+                    refs[seen[j]] = j
+                r[k] = seen[j]
+        out.append(r)
+    return out
+
+
 @dataclass
 class _Ctx:
     agent: int
@@ -75,7 +101,8 @@ class Cognition:
 
     def __init__(self, world, controllers: list[tuple[np.ndarray, object]], cfg: CognitionConfig | None = None,
                  gateway: Gateway | None = None, channel: LocalChannel | None = None,
-                 max_speed: np.ndarray | float = 1.0, skill_defaults: dict | None = None, log: DecisionLog | None = None):
+                 max_speed: np.ndarray | float = 1.0, skill_defaults: dict | None = None, log: DecisionLog | None = None,
+                 sensors: dict[str, Callable[[int], list]] | None = None):
         self.world = world
         self.cfg = cfg = cfg or CognitionConfig()
         self.gateway = gateway
@@ -88,6 +115,8 @@ class Cognition:
         self.ids = np.nonzero(self.ctrl >= 0)[0]
         self.max_speed = np.full(n, max_speed, float) if np.isscalar(max_speed) else np.asarray(max_speed, float)
         self.defaults = skill_defaults or {}
+        # sensor readings for observations: name -> fn(agent) -> list of dicts, e.g. {"camera": cam.describe}
+        self.sensors = sensors or {}
 
         self.ev_kind = np.full(n, NO_EVENT, int)
         self.ev_info: dict[int, dict] = {}
@@ -321,6 +350,8 @@ class Cognition:
                           speed=float(np.hypot(*s["vel"][a])), skill=skillkit.name_of(s["skill"][a]),
                           skill_status=Status(int(st)).name.lower(), neighbors=neigh, inbox=inbox,
                           memory=dict(self.memory[a]), last_error=self.errors.pop(a, None))
+        if self.sensors:
+            obs.sensors = {name: localize(fn(a), refs) for name, fn in self.sensors.items()}
         return obs, refs
 
     # ---- answers -------------------------------------------------------------------------

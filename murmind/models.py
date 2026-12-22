@@ -116,6 +116,8 @@ class TextFormatter:
         lines += [f"Message from {m['from']} at {m['time']} s: {m['text']}" for m in o["inbox"]]
         if o["memory"]:
             lines.append(f"Memory: {json.dumps(o['memory'])}")
+        for name, readings in o.get("sensors", {}).items():
+            lines.append(f"{name}: {json.dumps(readings)}")
         if "error" in o:
             lines.append(f"Your last answer was rejected: {o['error']}")
         return "\n".join(lines)

@@ -67,6 +67,7 @@ class Observation:
     inbox: list[Message]
     memory: dict
     last_error: str | None = None
+    sensors: dict | None = None  # sensor readings by sensor name, agent ids already mapped to local handles
 
     def to_dict(self) -> dict:
         r = lambda v: [round(float(x), 2) for x in v]
@@ -79,6 +80,7 @@ class Observation:
             "inbox": [{"from": m.sender, "text": m.text, "time": round(m.time, 2)} for m in self.inbox],
             "memory": self.memory,
             **({"error": self.last_error} if self.last_error else {}),
+            **({"sensors": self.sensors} if self.sensors else {}),
         }
 
 
