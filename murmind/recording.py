@@ -13,6 +13,9 @@ File layout (`.mrec`, an uncompressed zip so it can be appended to while the run
     index.json                frame count and chunk table, written at close
 
 If a run dies before `close()`, the reader rebuilds the index from the chunks on disk.
+
+Besides the built-in fields below, any agent attribute of the world (World.add_attribute) can be
+recorded by its name; the attributes with `record=True` are recorded unless `fields` is given.
 """
 
 from __future__ import annotations
@@ -39,7 +42,7 @@ FIELDS = {
     "energy": (np.float16, ()),
     "params": (np.float16, (8,)),  # per-agent skill parameters, e.g. the evolving traits
 }
-DEFAULT_FIELDS = ("pos", "vel", "yaw", "skill", "status")
+DEFAULT_FIELDS = ("pos", "vel", "yaw", "skill", "status")  # plus the attributes with record=True
 STATIC = ("radius", "mass", "type_id", "sense_radius", "k_nearest")
 
 
@@ -62,11 +65,15 @@ class Recorder:
         rec.close()
     """
 
-    def __init__(self, world, path: str | Path, fps: float = 25.0, fields=DEFAULT_FIELDS,
+    def __init__(self, world, path: str | Path, fps: float = 25.0, fields=None,
                  chunk_frames: int = 64, info: dict | None = None, extra: dict | None = None):
-        """extra: additional per-agent fields, name -> (callable returning an (N, ...) array, dtype)."""
-        unknown = set(fields) - FIELDS.keys()
-        assert not unknown, f"unknown fields {unknown}; available {list(FIELDS)}"
+        """fields: built-in fields and attribute names; default DEFAULT_FIELDS and the attributes with record=True.
+        extra: additional per-agent fields, name -> (callable returning an (N, ...) array, dtype)."""
+        attrs = getattr(world, "attr", {})
+        if fields is None:
+            fields = DEFAULT_FIELDS + tuple(k for k in attrs if attrs.specs[k].record and k not in DEFAULT_FIELDS)
+        unknown = set(fields) - FIELDS.keys() - set(attrs)
+        assert not unknown, f"unknown fields {unknown}; available {list(FIELDS) + list(attrs)}"
         self.world = world
         self.path = Path(path)
         self.extra = dict(extra or {})
@@ -96,7 +103,9 @@ class Recorder:
         world.attach(self)
 
     def _dtype(self, f):
-        return self.extra[f][1] if f in self.extra else FIELDS[f][0]
+        if f in self.extra:
+            return self.extra[f][1]
+        return FIELDS[f][0] if f in FIELDS else self.world.attr.specs[f].disk_dtype
 
     # Called by World.step after each physics tick.
     def on_tick(self, world) -> None:
@@ -112,11 +121,11 @@ class Recorder:
             "skill": lambda: w.skill.numpy(),
             "status": lambda: w.status.numpy(),
             "alive": lambda: w.alive.numpy(),
-            "energy": lambda: w.energy.numpy(),
+            "energy": lambda: w.attr["energy"].numpy() if "energy" in w.attr else np.zeros(w.n, np.float32),
             "params": lambda: w.params.numpy().reshape(w.n, -1),
         }
         for f in self.fields:
-            fn = self.extra[f][0] if f in self.extra else get[f]
+            fn = self.extra[f][0] if f in self.extra else get.get(f) or w.attr[f].numpy
             self._buf[f].append(np.asarray(fn()).astype(self._dtype(f)))
         self._times.append(w.time)
         self.n_frames += 1

@@ -6,6 +6,12 @@ swarm is just the special case where every agent has the same values.
 Rates: physics runs every tick; sensing and skills run every `physics_hz // skill_hz` ticks.
 On CUDA devices one such skill period (sensing, skills and its physics ticks) is captured once
 as a CUDA graph and replayed, which gives the same results with far fewer kernel launches.
+
+The core holds what every agent has (position, velocity, heading, alive, body) and the physics.
+Everything else is added: per-agent attributes (`add_attribute`, murmind.attributes), fields over
+the arena (`add_field`, murmind.fields) and extensions that bring their own GPU work (`use`,
+e.g. murmind.ecology.Ecology). The navigation fields and the obstacle repulsion grid of the
+Environment are fields too ("nav_direction", "nav_distance", "obstacle_repulsion").
 """
 
 from __future__ import annotations
@@ -16,9 +22,11 @@ from dataclasses import dataclass, field
 import numpy as np
 import warp as wp
 
-from murmind import ecology, metrics, sensing, skills
+from murmind import ecology, metrics, registry, sensing, skills
+from murmind.attributes import Attributes, AttributeSpec
 from murmind.ecology import EcologyConfig
 from murmind.environment import Environment, repulsion_field
+from murmind.fields import Field, FieldGrid, FieldUpdater
 from murmind.grid import Grid, GridView, grid_bucket, grid_coord, grid_end
 from murmind.skills import N_PARAMS, Skill, SkillParams
 
@@ -186,12 +194,24 @@ def _wrap_i32(x: int) -> int:
     return (x + (1 << 31)) % (1 << 32) - (1 << 31)
 
 
+def _key(x, out: list) -> None:
+    if isinstance(x, wp.array):
+        out.append(x.ptr)
+    elif isinstance(x, (int, float)):
+        out.append(x)
+    elif hasattr(x, "_cls") and hasattr(x._cls, "vars"):  # a Warp struct (e.g. a FieldView): its members
+        for name in x._cls.vars:
+            _key(getattr(x, name), out)
+    else:
+        out.append(id(x))
+
+
 def _ops_key(ops: list) -> tuple:
     """What a captured graph depends on: array addresses, grids and scalar arguments."""
     out = []
     for op in ops:
         for x in (op if isinstance(op[0], Grid) else (op[0], op[1], *op[2])):
-            out.append(x.ptr if isinstance(x, wp.array) else x if isinstance(x, (int, float)) else id(x))
+            _key(x, out)
     return tuple(out)
 
 
@@ -247,43 +267,26 @@ class World:
         self.boxes = wp.array(boxes, dtype=wp.vec4, device=d)
         self.box_active = wp.array(np.r_[env.active.astype(np.int32), 0][: max(1, len(env.boxes))], dtype=int, device=d)
         self.n_boxes = len(env.boxes)
-        nf = env.fields
-        if nf is None:
-            self.field_dir = wp.zeros(1, dtype=wp.vec2, device=d)
-            self.field_dist = wp.zeros(1, dtype=float, device=d)
-            self.field_meta = (0.0, 0.0, 1.0, 1, 1)
-        else:
-            self.field_dir = wp.array(nf.direction.reshape(-1, 2), dtype=wp.vec2, device=d)
-            self.field_dist = wp.array(np.minimum(nf.distance, 1e9).reshape(-1), dtype=float, device=d)
-            self.field_meta = (float(nf.origin[0]), float(nf.origin[1]), float(nf.cell), nf.direction.shape[2], nf.direction.shape[1])
         self.alive = wp.ones(n, dtype=int, device=d)
-        eco = cfg.ecology
-        self.energy = wp.full(n, eco.initial_energy if eco else 0.0, dtype=float, device=d)
-        self.eaten = wp.zeros(n, dtype=float, device=d)  # resource eaten since birth
-        self.age = wp.zeros(n, dtype=float, device=d)  # seconds since birth (counted when ecology is on)
-        rf = env.resources
-        if rf is None:
-            self.res = wp.zeros(1, dtype=float, device=d)
-            self.res_cap = self.res
-            self.demand = wp.zeros(1, dtype=float, device=d)
-            self.res_meta = (0.0, 0.0, 1.0, 1, 1)
-            self.res_scale = 1.0
-        else:
-            cap = np.asarray(rf.capacity, np.float32)
-            init = cap if rf.initial is None else np.asarray(rf.initial, np.float32)
-            self.res = wp.array(init.reshape(-1), dtype=float, device=d)
-            self.res_cap = wp.array(cap.reshape(-1), dtype=float, device=d)
-            self.demand = wp.zeros(cap.size, dtype=float, device=d)
-            self.res_meta = (float(rf.origin[0]), float(rf.origin[1]), float(rf.cell), cap.shape[1], cap.shape[0])
-            self.res_scale = float(cap.max() if rf.scale is None else rf.scale)
-        self.rep = wp.zeros(1, dtype=wp.vec2, device=d)
-        self.rep_meta = (0.0, 0.0, 1.0, 1)
+        self.attr = Attributes(n, d)  # per-agent attributes added by plugins and users, name -> wp.array
+        self.fields: dict[str, Field] = {}  # fields over the arena, name -> Field
+        self._extensions: list = []
+        self._observers: list = []  # e.g. recorders; called after every physics tick
+        self._none = Field("none", FieldGrid((0.0, 0.0), 1.0, (1, 1)), device=d)  # stands in for absent fields
+        self._none2 = Field("none", FieldGrid((0.0, 0.0), 1.0, (1, 1)), dtype=wp.vec2, device=d)
+        self.res_scale = 1.0  # resource amount FORAGE counts as plenty (set by the ecology)
+        nf = env.fields
+        if nf is not None:
+            grid = FieldGrid(nf.origin, nf.cell, nf.direction.shape[1:3])
+            self.add_field("nav_direction", grid, nf.direction, dtype=wp.vec2, layers=nf.n_fields,
+                           description="direction of the shortest path to each goal (one layer per goal)")
+            self.add_field("nav_distance", grid, np.minimum(nf.distance, 1e9), layers=nf.n_fields,
+                           description="remaining path length to each goal")
         self._build_repulsion()
         self.events: list[dict] = []  # environment changes, with their simulated time
 
         self.tick = 0
         self.last_sense_tick = -1  # skill status is fresh for skills assigned before this tick
-        self._observers: list = []  # e.g. recorders; called after every physics tick
         self.ticks_per_skill = cfg.physics_hz // cfg.skill_hz
         self.dt = 1.0 / cfg.physics_hz
         self._tick_zero = wp.zeros(1, dtype=int, device=d)
@@ -292,8 +295,100 @@ class World:
         self._graph_on = cfg.cuda_graph and wp.get_device(d).is_cuda
         self._graph = None
         self._graph_key = None
-        if rf is not None and rf.update is not None:
-            self.attach(_ResourceUpdater(self, rf))
+        if cfg.ecology is not None or env.resources is not None:
+            self.use(ecology.Ecology(cfg.ecology, env.resources))
+
+    # ---- extension -----------------------------------------------------------------------
+    def add_attribute(self, name: str, dtype=None, default=None, shape: tuple = (), record: bool = True,
+                      on_spawn="default", on_kill: str = "keep", record_dtype=None, description: str = "") -> wp.array:
+        """Give every agent its own value of `name` (see murmind.attributes); returns the (N,) array.
+
+        Without a dtype, the AttributeSpec registered under `name` (murmind.registry) is used.
+        Adding an attribute that exists with the same dtype and shape returns the existing array.
+        """
+        if dtype is None:
+            spec = registry.get("attribute", name)
+        else:
+            spec = AttributeSpec(name, dtype, 0.0 if default is None else default, shape, record, on_spawn, on_kill,
+                                 record_dtype, description)
+        if name not in self.attr and (hasattr(type(self), name) or name in self.__dict__):
+            raise ValueError(f"attribute name {name!r} is taken by the World")
+        return self.attr.add(spec)
+
+    def __getattr__(self, name: str):
+        attr = self.__dict__.get("attr")
+        if attr is not None and name in attr:
+            return attr[name]
+        raise AttributeError(f"{type(self).__name__!r} object has no attribute {name!r}")
+
+    def add_field(self, name: str, grid: FieldGrid, init=0.0, update=None, update_hz: float = 1.0,
+                  writable: bool = False, dtype=float, layers: int = 1, description: str = "") -> Field:
+        """Add a field over the arena (see murmind.fields).
+
+        init: values, (layers, h, w) or (h, w) [, 2], or anything that broadcasts to that, or a
+        callable `grid -> values`. update: `(t, dt) -> values | None`, applied `update_hz` times
+        per (simulated) second.
+        """
+        if name in self.fields:
+            raise ValueError(f"field {name!r} already exists")
+        if callable(init):
+            init = init(grid)
+        f = Field(name, grid, init, dtype, layers, update, update_hz, writable, self.cfg.device, description)
+        self.fields[name] = f
+        if update is not None:
+            self.attach(FieldUpdater(self, f))
+        return f
+
+    def use(self, extension, **kwargs):
+        """Install an extension (an object or a registered name with constructor kwargs).
+
+        An extension has `install(world)`, where it adds its attributes and fields, and may have
+        `sense_ops(world)` and `physics_ops(world)` returning ops (see stepping below) that run
+        after the skills and after each physics tick. Ops lists are rebuilt every skill period,
+        so they must only refer to arrays that keep their address, and must not depend on the
+        host-side tick (a captured period is replayed).
+        """
+        if isinstance(extension, str):
+            extension = registry.get("extension", extension)(**kwargs)
+        extension.install(self)
+        self._extensions.append(extension)
+        return extension
+
+    # Fields used by the built-in skills, under their old names.
+    def _field(self, name: str, dtype=float) -> Field:
+        return self.fields.get(name) or (self._none2 if dtype is wp.vec2 else self._none)
+
+    @property
+    def field_dir(self) -> wp.array:
+        return self._field("nav_direction", wp.vec2).data
+
+    @property
+    def field_dist(self) -> wp.array:
+        return self._field("nav_distance").data
+
+    @property
+    def field_meta(self) -> tuple:
+        return self._field("nav_direction", wp.vec2).meta
+
+    @property
+    def rep(self) -> wp.array:
+        return self._field("obstacle_repulsion", wp.vec2).data
+
+    @property
+    def rep_meta(self) -> tuple:
+        return self._field("obstacle_repulsion", wp.vec2).meta[:4]
+
+    @property
+    def res(self) -> wp.array:
+        return self._field("resource").data
+
+    @property
+    def res_meta(self) -> tuple:
+        return self._field("resource").meta
+
+    @property
+    def res_cap(self) -> wp.array:
+        return self._field("resource_capacity").data
 
     # ---- control -------------------------------------------------------------------------
     def set_skill(self, ids: np.ndarray | slice, skill: Skill, params) -> None:
@@ -345,28 +440,17 @@ class World:
                (sensing.find_neighbors, self.n, [self.sense_grid.view, self.pos, self.n, self.sense_radius, self.k_nearest, c.neighbor_capacity, self.max_sense, self.nbr, self.nbr_dist, self.nbr_count, self.alive]),
                (skills.run_skills, self.n, [self.pos, self.vel, self.heading, self.skill, self.params, self.nbr, self.nbr_dist, self.nbr_count, c.neighbor_capacity, c.half_size, seed, tick, self.field_dir, self.field_dist, *self.field_meta, self.rep, *self.rep_meta, self.res, *self.res_meta, self.res_scale, self.alive, self.v_des, self.status, self.turn_rate, 1.0 / c.skill_hz, self.heading_next]),
                (copy_vec3, self.n, [self.heading_next, self.heading])]
-        if c.ecology is not None:
-            ops += self._ecology_ops(1.0 / c.skill_hz)
-        return ops
-
-    def _ecology_ops(self, dt: float) -> list:
-        e = self.cfg.ecology
-        want = e.intake_rate * dt
-        ops = []
-        if self.env.resources is not None:
-            ops.append((ecology.ask, self.n, [self.pos, self.alive, *self.res_meta, want, self.demand]))
-        ops.append((ecology.feed, self.n, [self.pos, self.vel, self.alive, self.res, self.demand, *self.res_meta, want,
-                                           e.base_cost, e.move_cost, e.max_energy, dt, self.energy, self.eaten, self.age,
-                                           self.v_des]))
-        if self.env.resources is not None:
-            ops.append((ecology.regrow, self.res.shape[0], [self.res, self.res_cap, self.demand, self.env.resources.regrow, dt]))
+        for ext in self._extensions:
+            if hasattr(ext, "sense_ops"):
+                ops += ext.sense_ops(self)
         return ops
 
     def _physics_ops(self) -> list:
         c = self.cfg
         return [(self.phys_grid, self.pos),
                 (contact_forces, self.n, [self.phys_grid.view, self.pos, self.vel, self.radius, self.mass, self.v_des, self.max_radius, c.k_contact, c.c_contact, c.k_drive, c.ground_damping, c.half_size, self.boxes, self.box_active, self.n_boxes, self.alive, self.force]),
-                (integrate, self.n, [self.pos, self.vel, self.force, self.mass, self.dt])]
+                (integrate, self.n, [self.pos, self.vel, self.force, self.mass, self.dt])] + \
+            [op for ext in self._extensions if hasattr(ext, "physics_ops") for op in ext.physics_ops(self)]
 
     def _run(self, ops: list) -> None:
         for op in ops:
@@ -447,18 +531,26 @@ class World:
         self.events.append({"time": self.time, "type": "box_active", "index": int(index), "active": bool(active)})
 
     def _build_repulsion(self) -> None:
-        """Obstacle-avoidance grid used by FLOCK (its w_obstacle parameter); rebuilt when boxes switch."""
-        if not self.n_boxes or not self.env.active.any():
-            self.rep = wp.zeros(1, dtype=wp.vec2, device=self.cfg.device)
-            self.rep_meta = (0.0, 0.0, 1.0, 1)
+        """Obstacle-avoidance field used by FLOCK and FORAGE (w_obstacle); rebuilt when boxes switch.
+
+        With no active box it is a single zero cell, which the skills skip.
+        """
+        if not self.n_boxes:
             return
-        f, origin, cell = repulsion_field(self.cfg.half_size, self.env.boxes, self.env.active)
-        self.rep = wp.array(f.reshape(-1, 2), dtype=wp.vec2, device=self.cfg.device)
-        self.rep_meta = (float(origin[0]), float(origin[1]), float(cell), f.shape[0])
+        if self.env.active.any():
+            f, origin, cell = repulsion_field(self.cfg.half_size, self.env.boxes, self.env.active)
+            grid, values = FieldGrid(origin, cell, f.shape[:2]), f
+        else:
+            grid, values = FieldGrid((0.0, 0.0), 1.0, (1, 1)), 0.0
+        if "obstacle_repulsion" in self.fields:
+            self.fields["obstacle_repulsion"].replace(grid, values)
+        else:
+            self.add_field("obstacle_repulsion", grid, values, dtype=wp.vec2,
+                           description="push away from the nearest active obstacle, 1 at its surface, 0 beyond the margin")
 
     def set_resource_capacity(self, capacity: np.ndarray) -> None:
         """Change how much each resource cell can hold (the environment changes during the run)."""
-        self.res_cap.assign(np.asarray(capacity, np.float32).reshape(-1))
+        self.fields["resource_capacity"].set(capacity)
 
     def attach(self, observer) -> None:
         """Register an observer (e.g. a Recorder) whose `on_tick(world)` runs after every tick.
@@ -497,9 +589,14 @@ class World:
         v = self.vel.numpy()
         v[ids] = 0.0
         self.vel.assign(v)
+        self.attr.on_kill(ids)
 
-    def spawn(self, ids, pos, skill: Skill, params, energy=None, heading=None) -> None:
-        """Bring agents (dead slots) to life at `pos` (len(ids), 2) with a skill and per-agent params."""
+    def spawn(self, ids, pos, skill: Skill, params, energy=None, heading=None, **attributes) -> None:
+        """Bring agents (dead slots) to life at `pos` (len(ids), 2) with a skill and per-agent params.
+
+        Attributes are set from keyword arguments by name (e.g. energy=..., battery=...), the
+        others according to their `on_spawn`.
+        """
         ids = np.asarray(ids)
         if len(ids) == 0:
             return
@@ -521,28 +618,14 @@ class World:
         if q.ndim == 1:
             q = np.tile(q, (len(ids), 1))
         self.set_skills(ids, np.full(len(ids), int(skill)), q)
-        for arr, val in ((self.energy, energy), (self.eaten, 0.0), (self.age, 0.0)):
-            x = arr.numpy()
-            x[ids] = (self.cfg.ecology.initial_energy if self.cfg.ecology else 0.0) if val is None else val
-            arr.assign(x)
+        if energy is not None and "energy" in self.attr:
+            attributes["energy"] = energy
+        self.attr.on_spawn(self, ids, attributes)
         a = self.alive.numpy()
         a[ids] = 1
         self.alive.assign(a)
 
     def agent_state(self) -> dict[str, np.ndarray]:
         """Per-agent state for analysis or for selection outside the simulation (observer side)."""
-        return {"alive": self.alive.numpy().astype(bool), "pos": self.pos.numpy()[:, :2], "energy": self.energy.numpy(),
-                "eaten": self.eaten.numpy(), "age": self.age.numpy(), "skill": self.skill.numpy(),
-                "params": self.params.numpy().reshape(self.n, -1)}
-
-
-class _ResourceUpdater:
-    """Applies a time-varying resource field: calls `field.update(t, dt)` `update_hz` times per second."""
-
-    def __init__(self, world: World, field):
-        self.field = field
-        self.every = max(1, round(world.cfg.physics_hz / field.update_hz))
-
-    def on_tick(self, world: World) -> None:
-        if world.tick > 0 and world.tick % self.every == 0:
-            world.set_resource_capacity(self.field.update(world.time, self.every * world.dt))
+        return {"alive": self.alive.numpy().astype(bool), "pos": self.pos.numpy()[:, :2], "skill": self.skill.numpy(),
+                "params": self.params.numpy().reshape(self.n, -1), **self.attr.numpy()}

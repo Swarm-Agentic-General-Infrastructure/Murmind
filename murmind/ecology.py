@@ -12,6 +12,13 @@ Agents sense resources only where they stand (FORAGE samples the cells around it
 The capacity may change during the run: give the field an `update(t, dt)` that returns the new
 capacity, and the world applies it `update_hz` times per second. `random_resources` is one such
 field, continuous in space and time, with a spatial scale, a time scale and a fixed total.
+
+The ecology is a plugin built on attributes and fields (murmind.attributes, murmind.fields):
+`Ecology.install` adds the per-agent attributes energy, eaten, age and generation, and the
+fields "resource" (the amount in each cell, writable: agents eat it) and "resource_capacity"
+(time-varying if the ResourceField has an update). Its kernels run at the skill rate after the
+skills. A World built with `WorldConfig(ecology=...)` or `Environment(resources=...)` installs
+it by itself.
 """
 
 from __future__ import annotations
@@ -21,6 +28,9 @@ from typing import Callable
 
 import numpy as np
 import warp as wp
+
+from murmind import registry
+from murmind.fields import Field, FieldGrid, FieldView, field_cell
 
 
 @dataclass
@@ -118,21 +128,18 @@ def patchy_resources(half_size: float, total: float, patches: int = 8, radius: f
 
 
 @wp.kernel
-def ask(pos: wp.array(dtype=wp.vec3), alive: wp.array(dtype=int), x0: float, y0: float, cell: float, w: int, h: int,
-        want: float, demand: wp.array(dtype=float)):
+def ask(pos: wp.array(dtype=wp.vec3), alive: wp.array(dtype=int), res: FieldView, want: float,
+        demand: wp.array(dtype=float)):
     i = wp.tid()
     if alive[i] == 0:
         return
     p = pos[i]
-    cx = wp.clamp(int((p[0] - x0) / cell), 0, w - 1)
-    cy = wp.clamp(int((p[1] - y0) / cell), 0, h - 1)
-    wp.atomic_add(demand, cy * w + cx, want)
+    wp.atomic_add(demand, field_cell(res.x0, res.y0, res.cell, res.w, res.h, p[0], p[1]), want)
 
 
 @wp.kernel
-def feed(pos: wp.array(dtype=wp.vec3), vel: wp.array(dtype=wp.vec3), alive: wp.array(dtype=int),
-         res: wp.array(dtype=float), demand: wp.array(dtype=float), x0: float, y0: float, cell: float, w: int, h: int,
-         want: float, base_cost: float, move_cost: float, max_energy: float, dt: float,
+def feed(pos: wp.array(dtype=wp.vec3), vel: wp.array(dtype=wp.vec3), alive: wp.array(dtype=int), res: FieldView,
+         demand: wp.array(dtype=float), want: float, base_cost: float, move_cost: float, max_energy: float, dt: float,
          energy: wp.array(dtype=float), eaten: wp.array(dtype=float), age: wp.array(dtype=float),
          v_des: wp.array(dtype=wp.vec3)):
     i = wp.tid()
@@ -140,13 +147,11 @@ def feed(pos: wp.array(dtype=wp.vec3), vel: wp.array(dtype=wp.vec3), alive: wp.a
         return
     p = pos[i]
     gain = float(0.0)
-    if w > 1:
-        cx = wp.clamp(int((p[0] - x0) / cell), 0, w - 1)
-        cy = wp.clamp(int((p[1] - y0) / cell), 0, h - 1)
-        k = cy * w + cx
+    if res.w > 1:
+        k = field_cell(res.x0, res.y0, res.cell, res.w, res.h, p[0], p[1])
         d = demand[k]
         if d > 0.0:
-            gain = want * wp.min(1.0, res[k] / d)
+            gain = want * wp.min(1.0, res.data[k] / d)
     v = vel[i]
     e = energy[i] + gain - (base_cost + move_cost * wp.dot(v, v)) * dt
     eaten[i] = eaten[i] + gain
@@ -166,3 +171,62 @@ def regrow(res: wp.array(dtype=float), cap: wp.array(dtype=float), demand: wp.ar
     r = res[k] - wp.min(res[k], demand[k])
     res[k] = r + rate * (cap[k] - r) * dt
     demand[k] = 0.0
+
+
+@registry.register("extension", "ecology")
+class Ecology:
+    """Energy in the agents (attributes) and resources in the environment (fields), as one plugin.
+
+    Either part may be absent: without a config agents have no energy (they never die), and
+    without resources there is nothing to eat (agents only spend energy).
+    """
+
+    def __init__(self, config: EcologyConfig | None = None, resources: ResourceField | None = None):
+        self.config, self.resources = config, resources
+        self.demand = None
+
+    def install(self, world) -> None:
+        e, rf = self.config, self.resources
+        d = world.cfg.device
+        if rf is not None:
+            cap = np.asarray(rf.capacity, np.float32)
+            grid = FieldGrid(rf.origin, rf.cell, cap.shape)
+            init = cap if rf.initial is None else np.asarray(rf.initial, np.float32)
+            self.res = world.add_field("resource", grid, init=init, writable=True,
+                                       description="amount of resource in each cell; agents eat it")
+            self.cap = world.add_field("resource_capacity", grid, init=cap, update=rf.update, update_hz=rf.update_hz,
+                                       description="most a cell can hold; the resource grows back toward it")
+            self.demand = wp.zeros(cap.size, dtype=float, device=d)
+            world.res_scale = float(cap.max() if rf.scale is None else rf.scale)
+        else:
+            self.res = Field("resource", FieldGrid((0.0, 0.0), 1.0, (1, 1)), device=d)  # nothing to eat
+            self.demand = wp.zeros(1, dtype=float, device=d)
+        if e is not None:
+            world.add_attribute("energy", wp.float32, e.initial_energy, record=False, record_dtype=np.float16,
+                                description="energy; the agent dies when it runs out")
+            world.add_attribute("eaten", wp.float32, 0.0, record=False, description="resource eaten since birth")
+            world.add_attribute("age", wp.float32, 0.0, record=False, description="seconds since birth")
+            world.add_attribute("generation", **GENERATION)
+
+    def sense_ops(self, world) -> list:
+        e = self.config
+        if e is None:
+            return []
+        dt = 1.0 / world.cfg.skill_hz
+        want = e.intake_rate * dt
+        a = world.attr
+        ops = []
+        if self.resources is not None:
+            ops.append((ask, world.n, [world.pos, world.alive, self.res.view, want, self.demand]))
+        ops.append((feed, world.n, [world.pos, world.vel, world.alive, self.res.view, self.demand, want, e.base_cost,
+                                    e.move_cost, e.max_energy, dt, a["energy"], a["eaten"], a["age"], world.v_des]))
+        if self.resources is not None:
+            ops.append((regrow, self.res.data.shape[0], [self.res.data, self.cap.data, self.demand, self.resources.regrow, dt]))
+        return ops
+
+
+GENERATION = dict(dtype=wp.int32, default=0, record=False, description="number of ancestors (see murmind.evolution)")
+
+registry.register("field", "uniform_resources", uniform_resources)
+registry.register("field", "random_resources", random_resources)
+registry.register("field", "patchy_resources", patchy_resources)

@@ -5,7 +5,7 @@ agent's energy runs out (murmind.ecology). Births happen here, a few times per s
 second: every living agent whose energy is at least `reproduce_at` may have one offspring,
 placed beside it in a free (dead) slot. The `reproduce` function decides the offspring's
 traits and how energy is split; the default copies the parent's traits with Gaussian
-mutation and halves the energy. Nothing global is used to choose a parent: an agent
+mutation and halves the energy. Energy and generation are agent attributes (World.attr). Nothing global is used to choose a parent: an agent
 reproduces from its own energy, at its own position.
 
 The traits are the agent's skill parameters (8 numbers, see Skill). A Genome names them and
@@ -26,6 +26,7 @@ from typing import Callable
 
 import numpy as np
 
+from murmind.ecology import GENERATION
 from murmind.skills import N_PARAMS, Skill
 
 
@@ -82,14 +83,13 @@ class Lifecycle:
     reproduce: Callable | None = None  # (parent params, parent energy, rng) -> (child params, child energy, parent energy)
     log_path: str | None = None  # births as JSON lines
     seed: int = 0
-    generation: np.ndarray = field(init=False)
     births: int = field(init=False, default=0)
     deaths_seen: int = field(init=False, default=0)
 
     def __post_init__(self):
         self.rng = np.random.default_rng(self.seed)
         self.reproduce = self.reproduce or default_reproduce(self.genome)
-        self.generation = np.zeros(self.world.n, np.int32)
+        self.world.add_attribute("generation", **GENERATION)
         self.every = max(1, round(self.world.cfg.physics_hz / self.rate_hz))
         self._log = open(self.log_path, "w") if self.log_path else None
         self._was_alive = self.world.alive.numpy().astype(bool)
@@ -118,14 +118,19 @@ class Lifecycle:
             e = w.energy.numpy()
             e[parents] = parent_e
             w.energy.assign(e)
-            w.spawn(slots, pos, self.skill, child_p, energy=child_e)
-            self.generation[slots] = self.generation[parents] + 1
+            gen = self.generation[parents] + 1
+            w.spawn(slots, pos, self.skill, child_p, energy=child_e, generation=gen)
             self.births += len(slots)
             if self._log:
-                for c, p_, g in zip(slots, parents, self.generation[slots]):
+                for c, p_, g in zip(slots, parents, gen):
                     self._log.write(json.dumps({"t": round(w.time, 2), "child": int(c), "parent": int(p_), "gen": int(g)}) + "\n")
             alive[slots] = True
         self._was_alive = alive
+
+    @property
+    def generation(self) -> np.ndarray:
+        """Number of ancestors of each agent slot (a copy of the world's "generation" attribute)."""
+        return self.world.attr["generation"].numpy()
 
     def stats(self) -> dict:
         """Population and the traits of the living: mean and standard deviation of each."""
