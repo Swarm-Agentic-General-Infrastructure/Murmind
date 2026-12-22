@@ -7,8 +7,8 @@ A model controller (inference.ModelController) is put together from
     DecisionParser       model output -> Decision (skill calls, messages, memory)
 
 Each part can be replaced without touching the others. Prompts stay the user's choice: the
-formatters here are defaults and examples. Backends are found by name in a small registry, so
-that configuration files can name them:
+formatters here are defaults and examples. Backends, formatters and parsers are registered in
+murmind.registry (kinds "backend", "formatter", "parser"), so that configuration files can name them:
 
     backend = make_backend("openai", servers=urls, model="Qwen/Qwen3-8B")
     ctrl = ModelController(backend, ChatFormatter(system=SYSTEM), parse=JsonParser(schema=True), max_tokens=256)
@@ -26,13 +26,13 @@ import re
 from dataclasses import dataclass
 from typing import Callable, Protocol
 
+from murmind import registry
 from murmind.agents import Decision, Event, Observation
-from murmind.inference import (FunctionBackend, Gateway, MockBackend, ModelController, RemoteGateway, Request,
-                               ServerModel, Ticket, default_prompt, parse_json_decision)
+from murmind.inference import ModelController, Request, Ticket, default_prompt, parse_json_decision
 
 __all__ = ["ModelBackend", "ObservationFormatter", "DecisionParser", "ModelInput", "JsonFormatter", "TextFormatter",
            "ChatFormatter", "JsonParser", "ToolCallParser", "skill_schemas", "decision_schema", "skill_tools",
-           "register_backend", "make_backend", "BACKENDS", "ModelController"]
+           "register_backend", "make_backend", "ModelController"]
 
 
 # ---- the three protocols -------------------------------------------------------------------
@@ -270,21 +270,18 @@ class ToolCallParser:
         return Decision.from_dict({"skill_calls": calls, "messages": messages, "memory": memory})
 
 
-# ---- backend registry ----------------------------------------------------------------------
-def _mock(respond: Callable[[str], str], server: ServerModel | None = None, time_scale: float = 1.0,
-          model: str = "mock") -> Gateway:
-    return Gateway(MockBackend(respond, server), time_scale=time_scale, model=model)
+# ---- registry ------------------------------------------------------------------------------
+for _name, _obj in (("json", JsonFormatter), ("text", TextFormatter), ("chat", ChatFormatter)):
+    registry.register("formatter", _name, _obj)
+registry.register("parser", "json", JsonParser)
+registry.register("parser", "tool_calls", ToolCallParser)
 
 
-BACKENDS: dict[str, Callable[..., ModelBackend]] = {"mock": _mock, "openai": RemoteGateway, "function": FunctionBackend}
-
-
-def register_backend(name: str, factory: Callable[..., ModelBackend]) -> None:
+def register_backend(name: str, factory: Callable[..., ModelBackend], **meta) -> None:
     """Make a backend available by name (e.g. to scenario files): factory(**options) -> backend."""
-    BACKENDS[name] = factory
+    registry.register("backend", name, factory, **meta)
 
 
 def make_backend(name: str, **options) -> ModelBackend:
-    if name not in BACKENDS:
-        raise ValueError(f"unknown backend '{name}'; available: {', '.join(BACKENDS)}")
-    return BACKENDS[name](**options)
+    """A backend by its registered name: "mock", "openai", "function" or a plugin's."""
+    return registry.get("backend", name)(**options)

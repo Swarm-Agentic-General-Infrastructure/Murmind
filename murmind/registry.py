@@ -13,7 +13,9 @@ Kinds and what is registered under them:
     skill      a skill (murmind.skills)
     sensor     a sensor (murmind.sensing)
     channel    a communication channel (murmind.comm)
-    backend    a model backend (murmind.inference)
+    backend    a model backend factory, factory(**options) -> backend (murmind.inference)
+    formatter  an observation formatter for model controllers (murmind.models)
+    parser     a decision parser for model controllers (murmind.models)
 
 Registering:
 
@@ -48,7 +50,7 @@ from dataclasses import dataclass, field
 from importlib.metadata import entry_points
 from typing import Any, Callable
 
-KINDS = ("attribute", "field", "extension", "skill", "sensor", "channel", "backend")
+KINDS = ("attribute", "field", "extension", "skill", "sensor", "channel", "backend", "formatter", "parser")
 GROUP = "murmind.plugins"
 
 

@@ -25,6 +25,7 @@ from typing import Callable
 
 import numpy as np
 
+from murmind import registry
 from murmind.agents import Decision, Event, Observation
 
 
@@ -609,6 +610,17 @@ class RemoteGateway(ThreadedBackend):
 
     def server_summary(self) -> list[dict]:
         return [s.summary() for v in self.servers.values() for s in v]
+
+
+def mock_backend(respond: Callable[[str], str], server: ServerModel | None = None, time_scale: float = 1.0,
+                 model: str = "mock") -> Gateway:
+    """The mock server as one backend: `respond(prompt) -> text`, timed by a ServerModel."""
+    return Gateway(MockBackend(respond, server), time_scale=time_scale, model=model)
+
+
+registry.register("backend", "mock", mock_backend, description="rule-written answers timed by a GPU server cost model")
+registry.register("backend", "openai", RemoteGateway, description="OpenAI-compatible chat servers (vLLM, SGLang, ...)")
+registry.register("backend", "function", FunctionBackend, description="any blocking Python call")
 
 
 def decision_schema(names: list[str] | None = None, strict_args: bool = False, max_calls: int = 3, max_messages: int = 2,
