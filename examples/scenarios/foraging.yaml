@@ -1,5 +1,7 @@
-# Central-place foraging (examples/foraging): robots start in a nest at the center and carry seeds home.
-# Seeds, the nest region, the sensors and the controller come from a hook (examples/foraging/foraging_hook.py).
+# Central-place foraging (examples/foraging): robots start packed in a nest at the center and carry seeds home.
+# Seeds, the nest, the sensors and the metrics are declared here; the vectorized rule controllers of
+# examples/foraging/rules.py run in a hook. Same results as
+#   python examples/foraging/foraging.py --controllers random --distribution power_law --seeds 1
 #   murmind run examples/scenarios/foraging.yaml --set vars.controller=fidelity vars.distribution=clustered --out runs/foraging
 name: foraging
 description: Robots leave a central nest, find seeds with local sensing, carry them home by path integration.
@@ -7,21 +9,41 @@ seed: 0
 vars:
   n: 100
   half: 25.0
-  nest: "${max(2.0, 0.8 * sqrt(n / pi) + 0.3)}"
-  controller: random
-  distribution: power_law
+  seeds: 400
+  distribution: power_law             # random | clustered | power_law (Hecker and Moses 2015)
+  controller: random                  # random | fidelity (examples/foraging/rules.py)
+  nest: ${max(2.0, 0.8 * sqrt((n - 0.5) / pi) + 0.3)}   # just around the packed robots
+  sense_range: 1.0
   comm_range: 3.0
+  speed: 0.5
+plugins: [murmind.foraging]           # the foraging skills: search, pick_up, carry_home, ...
 world: {half_size: "${half}"}
 agents:
   - name: robots
     count: ${n}
-    body: {radius: 0.15, mass: 1.0, sense_radius: 3.0, k_nearest: 7}
-    placement: {shape: disc, center: [0.0, 0.0], radius: "${nest - 0.3}"}
+    body: {radius: 0.15, mass: 1.0, k_nearest: 7, sense_radius: "${max(sense_range, min(comm_range, 5.0))}"}
+    placement: {shape: sunflower, spacing: 0.8}
     skill: stop
+objects:
+  - name: seeds
+    count: ${seeds}
+    radius: 0.1
+    mass: 2.0
+    friction: 0.08
+    placement: {shape: distribution, name: "${distribution}", clusters: 4, seed: "${seed * 7919 + 1}",
+                keep_out: [[0.0, 0.0], "${nest + 1.0}"], margin: 0.6, min_dist: 0.22}
+regions:
+  - {name: nest, center: [0.0, 0.0], radius: "${nest}", deliver: remove, released: true}
+sensors:
+  - {type: home_vector, home: [0.0, 0.0], beacon_range: "${nest}", home_radius: "${nest}"}
+  - {type: objects, k: 8, max_range: "${sense_range}", rate_hz: 5.0}
+  - {type: range_bearing, dim: 4, k: 4, max_range: "${comm_range}", rate_hz: 5.0}
 hooks:
-  - {call: "../foraging/foraging_hook.py:ForagingHook", nest_radius: "${nest}", controller: "${controller}",
-     distribution: "${distribution}", seeds: 400, comm_range: "${comm_range}", heavy_fraction: 0.0}
+  - {call: "../foraging/foraging_hook.py:ForagingRules", controller: "${controller}", seeds: "${seeds}",
+     distribution: "${distribution}", comm_range: "${comm_range}", sense_range: "${sense_range}", speed: "${speed}"}
 duration: 600
 metrics:
   every: 5.0
-  log: []
+  log: [{type: deliveries, region: nest, objects: seeds, types: [1]}, holding]
+  summary: {delivered: last, delivered_fraction: last, delivered_per_min: last, per_robot_per_min: last,
+            time_to_50: {metric: time_to_half}, heavy_delivered: {metric: delivered_type1}, carrying: mean}

@@ -1,11 +1,12 @@
 """Command line: run, sweep, validate and summarize scenario files; list the registered plugins.
 
-    murmind run scenario.yaml [--set k=v ...] [--out dir]
+    murmind run scenario.yaml [--set k=v ...] [--out dir] [--resume checkpoint.mckpt]
     murmind sweep scenario.yaml --grid k=v1,v2 ... [--set k=v ...] --seeds 3 --out runs.jsonl
     murmind summary runs.jsonl
     murmind validate scenario.yaml [--set k=v ...]
     murmind list [kind]
     murmind schema
+    murmind viz | export | bench | dataset | serve | loadtest ...   (python -m murmind.<module> ...)
 
 Keys are dotted paths into the scenario file (vars.n, environment.resources.length, agents.flock.count).
 Values are read as JSON when they parse (3, 0.5, true, [1, 2]) and as text otherwise.
@@ -37,6 +38,8 @@ def _list(kind: str | None) -> None:
     from murmind import bench, registry, scenario
 
     scenario._builtins()
+    import murmind.skilllearn  # noqa: F401  (operators and selection rules of skill libraries)
+
     for k in registry.KINDS if kind is None else [kind]:
         print(f"{k}:")
         for e in registry.registry.entries(k):
@@ -51,7 +54,59 @@ def _list(kind: str | None) -> None:
             print(f"  {ep.name:22s} {ep.value}")
 
 
+FORWARD = {"viz": ("murmind.viz", "render or replay recordings"), "export": ("murmind.export", "export recordings (USD, Rerun)"),
+           "bench": ("murmind.bench", "built-in benchmark tasks"), "dataset": ("murmind.dataset", "decision logs to datasets"),
+           "serve": ("murmind.serve", "start model servers (vLLM)"), "loadtest": ("murmind.loadtest", "load test model servers")}
+
+
+def _forward(cmd: str, rest: list[str]) -> int:
+    import runpy
+
+    mod = FORWARD[cmd][0]
+    old = sys.argv
+    sys.argv = [f"murmind {cmd}", *rest]
+    try:
+        runpy.run_module(mod, run_name="__main__", alter_sys=True)
+    except SystemExit as e:
+        return e.code if isinstance(e.code, int) else (0 if e.code is None else 1)
+    finally:
+        sys.argv = old
+    return 0
+
+
+def _sweep_generations(sc, base: dict, grid: dict, seeds: int, out: str | None, device: str | None) -> list[dict]:
+    """A sweep of a scenario with generations: one row per grid point and seed (the last generation's numbers),
+    resumable like murmind.bench.sweep."""
+    from murmind import bench
+
+    rows, done = [], set()
+    if out and Path(out).exists():
+        for line in Path(out).read_text().splitlines():
+            r = json.loads(line)
+            if r.get("task") == sc.name:
+                rows.append(r)
+                done.add(bench.core._key({k: r["params"][k] for k in r.get("grid", {})} | {"_base": r.get("base", {})},
+                                         r["seed"]))
+    for gp in bench.grid_points(grid):
+        for seed in range(seeds):
+            if bench.core._key(gp | {"_base": base}, seed) in done:
+                continue
+            r = sc.with_overrides({**gp, "seed": seed}).run(device=device)
+            row = {"task": sc.name, "params": {**base, **gp}, "seed": seed, "result": r["result"], "series": r["series"],
+                   "grid": gp, "base": base, "wall_s": r["wall_s"]}
+            rows.append(row)
+            print(json.dumps({"grid": gp, "seed": seed, **r["result"]}), flush=True)
+            if out:
+                Path(out).parent.mkdir(parents=True, exist_ok=True)
+                with open(out, "a") as f:
+                    f.write(json.dumps(row) + "\n")
+    return rows
+
+
 def main(argv: list[str] | None = None) -> int:
+    argv = sys.argv[1:] if argv is None else list(argv)
+    if argv and argv[0] in FORWARD:
+        return _forward(argv[0], argv[1:])
     ap = argparse.ArgumentParser(prog="murmind", description="Murmind scenarios: run, sweep, validate, summarize")
     sub = ap.add_subparsers(dest="cmd", required=True)
     r = sub.add_parser("run", help="run a scenario once")
@@ -60,6 +115,7 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("--out", default=None, help="output directory (metrics, result, recording, logs)")
     r.add_argument("--device", default=None)
     r.add_argument("--quiet", action="store_true")
+    r.add_argument("--resume", default=None, metavar="CKPT", help="continue from a checkpoint of this scenario")
     s = sub.add_parser("sweep", help="run a grid of overrides with several seeds (resumable)")
     s.add_argument("scenario")
     s.add_argument("--grid", nargs="*", default=[], metavar="K=V1,V2", help="keys to vary")
@@ -78,6 +134,8 @@ def main(argv: list[str] | None = None) -> int:
     li = sub.add_parser("list", help="registered skills, sensors, fields, backends, scenes, metrics, ... and plugins")
     li.add_argument("kind", nargs="?", default=None)
     sub.add_parser("schema", help="print the scenario schema reference (Markdown)")
+    for name, (mod, desc) in FORWARD.items():
+        sub.add_parser(name, help=f"{desc} (python -m {mod}; arguments are passed on)", add_help=False)
     a = ap.parse_args(argv)
 
     from murmind import scenario
@@ -86,7 +144,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if a.cmd == "run":
             sc = scenario.load(a.scenario, _pairs(a.set, False))
-            r = sc.run(out=a.out, device=a.device, verbose=not a.quiet)
+            r = sc.run(out=a.out, device=a.device, verbose=not a.quiet, resume=a.resume)
             print(json.dumps({"scenario": sc.name, "seed": sc.spec.seed, **r["result"], "wall_s": r["wall_s"],
                               "realtime_factor": r["realtime_factor"]}))
         elif a.cmd == "sweep":
@@ -97,6 +155,11 @@ def main(argv: list[str] | None = None) -> int:
             for point in bench.grid_points(grid):  # every grid point must be a valid scenario before anything runs
                 sc.with_overrides(point)
             device = a.device or sc.spec.world.get("device", "cuda:0")
+            if sc.spec.generations is not None:
+                rows = _sweep_generations(sc, base, grid, a.seeds, a.out, device)
+                for row in bench.summarize(rows):
+                    print(json.dumps(row))
+                return 0
             rows = bench.sweep(sc.task([*base, *grid]), grid, list(range(a.seeds)), base=base, out=a.out, device=device,
                                sample_every=sc.spec.metrics.every, record_dir=a.record_dir)
             for row in bench.summarize(rows):

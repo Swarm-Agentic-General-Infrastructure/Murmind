@@ -1,8 +1,9 @@
-"""Hook for examples/scenarios/foraging.yaml: seeds, the nest, sensors and a controller from rules.py.
+"""Hook for examples/scenarios/foraging.yaml: the rule controllers of rules.py on the declared seeds, nest and sensors.
 
-The scenario file gives the world and the robots (in a disc at the center); this hook adds what
-a scenario file cannot declare yet (objects and regions) through murmind.bench.foraging.furnish,
-and runs the named controller every `decide_every` seconds.
+The scenario file declares the world, the robots, the seeds (objects), the nest (a region) and the sensors
+(home vector, object sensor, radio); this hook gives them to a controller of rules.py, by name, and runs it
+every `decide_every` seconds (not at the end of the run, when nothing follows), and reports the
+messages it sent.
 """
 
 from __future__ import annotations
@@ -10,33 +11,32 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
-import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import rules  # noqa: E402,F401  (registers the controllers)
 
-from murmind.bench.foraging import CONTROLLERS, Foraging, furnish  # noqa: E402
+from murmind.bench.foraging import CONTROLLERS, Foraging, ForagingScene  # noqa: E402
 
 
-class ForagingHook:
-    def __init__(self, run, nest_radius: float, **params):
-        p = {**Foraging.defaults, **params, "n": run.world.n, "half_size": run.world.cfg.half_size}
-        self.scene = furnish(run.world, p, run.seed, float(nest_radius))
-        self.decide = CONTROLLERS[p["controller"]](self.scene, p, run.seed)
+class ForagingRules:
+    def __init__(self, run, controller: str = "random", seeds_set: str = "seeds", **params):
+        w = run.world
+        p = {**Foraging.defaults, **params, "controller": controller, "n": w.n, "half_size": w.cfg.half_size}
+        nest = run.regions.regions[run.regions.index("nest")].radius
+        ids = run.objects[seeds_set]
+        heavy = ids[w.objects.type_id.numpy()[ids] == 1]
+        self.scene = ForagingScene(w, run.regions, run.sensors["home"], run.sensors["objects"], run.sensors["rab"],
+                                   nest, p, ids, heavy)
+        self.decide = CONTROLLERS[controller](self.scene, p, run.seed)
         self.every = float(p["decide_every"])
-        self.n_seeds = len(self.scene.seed_ids)
+        self.end = int(round(run.spec.duration * run.world.cfg.physics_hz))
 
     def on_step(self, run) -> None:
-        self.decide()
+        if run.world.tick < self.end:
+            self.decide()
 
     def sample(self, run) -> dict:
-        return {"delivered": self.scene.regions.delivered("nest"),
-                "carrying": float(np.mean(run.world.objects.held.numpy() >= 0)), "messages": self.scene.messages}
+        return {"messages": self.scene.messages}
 
     def result(self, run) -> dict:
-        t = max(run.world.time, 1e-9)
-        got = self.scene.regions.delivered("nest")
-        log = self.scene.regions.log()
-        half_n = int(np.ceil(0.5 * self.n_seeds))
-        return {"delivered": got, "delivered_per_min": 60.0 * got / t, "per_robot_per_min": 60.0 * got / t / run.world.n,
-                "time_to_50": log[half_n - 1]["time"] if len(log) >= half_n > 0 else None, "messages": self.scene.messages}
+        return {"messages": self.scene.messages}

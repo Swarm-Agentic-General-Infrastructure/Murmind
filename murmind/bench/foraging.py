@@ -63,11 +63,10 @@ class ForagingScene:
 
 
 def start_positions(n: int, spacing: float = 0.8, center=(0.0, 0.0)) -> np.ndarray:
-    """n positions packed in a disc (sunflower spiral), about `spacing` apart."""
-    k = np.arange(n) + 0.5
-    r = spacing * np.sqrt(k / np.pi)
-    a = k * np.pi * (3.0 - np.sqrt(5.0))
-    return np.c_[center[0] + r * np.cos(a), center[1] + r * np.sin(a)].astype(np.float32)
+    """n positions packed in a disc (sunflower spiral), about `spacing` apart (murmind.placement.sunflower)."""
+    from murmind.placement import sunflower
+
+    return sunflower(n, spacing, center)
 
 
 def build_scene(p: dict, seed: int, device: str) -> ForagingScene:

@@ -11,6 +11,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from murmind import registry
 from murmind.inference import count_tokens
 
 
@@ -81,3 +82,12 @@ class LocalChannel:
         self.inbox = [[] for _ in range(len(self.inbox))]
         for a, box in d["inbox"].items():
             self.inbox[int(a)] = [_Mail(**m) for m in box]
+
+
+def local_channel(n_agents: int, seed: int = 0, range: float = 3.0, delay: float = 0.1, drop: float = 0.0,
+                  max_tokens: int = 64) -> LocalChannel:
+    """A LocalChannel for n_agents with the given ChannelConfig."""
+    return LocalChannel(n_agents, ChannelConfig(range, delay, drop, max_tokens), seed=seed)
+
+
+registry.register("channel", "local", local_channel, description="text messages to neighbors in range, late and lossy")

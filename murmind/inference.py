@@ -834,6 +834,9 @@ def mock_backend(respond: Callable[[str], str], server: ServerModel | None = Non
 registry.register("backend", "mock", mock_backend, description="rule-written answers timed by a GPU server cost model")
 registry.register("backend", "openai", RemoteGateway, description="OpenAI-compatible chat servers (vLLM, SGLang, ...)")
 registry.register("backend", "function", FunctionBackend, description="any blocking Python call")
+registry.register("latency", "fixed", FixedLatency, description="every answer takes `seconds`")
+registry.register("latency", "tokens", TokenLatency, description="`base` + `per_token` x output tokens")
+registry.register("latency", "recorded", RecordedLatency.from_log, description="drawn from the latencies of a decision log")
 
 
 def decision_schema(names: list[str] | None = None, strict_args: bool = False, max_calls: int = 3, max_messages: int = 2,

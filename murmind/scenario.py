@@ -8,9 +8,10 @@
 or from the command line: `murmind run flocking.yaml --set vars.n=2000 --out runs/flocking` (see murmind.cli).
 
 A scenario is YAML (with PyYAML installed) or JSON. Everything that has a registry name (scene
-generators, field generators, skills, sensors, backends, formatters, parsers, metrics) is referred
-to by that name, so third-party plugins listed under `plugins` work without code changes. Unknown
-keys and names are errors, with a suggestion.
+generators, field generators, placements, skills, sensors, extensions, channels, backends, latency
+models, formatters, parsers, controllers, wake events, metrics, library operators, selection rules
+and scores) is referred to by that name, so third-party plugins listed under `plugins` work
+without code changes. Unknown keys and names are errors, with a suggestion.
 
 Values: `vars` holds named values; any string "${expr}" elsewhere is replaced by the value of the
 arithmetic expression (vars, `seed`, pi, sqrt, min, max, radians, ...). Overrides are dotted keys
@@ -18,9 +19,21 @@ into the file (`vars.n`, `environment.resources.length`, `agents.0.count` or `ag
 
 Random draws use one generator, numpy.random.default_rng(seed), in a fixed order: for each agent
 group in turn, first the `fraction` subsets (one rng.random(count) each), then random initial skill
-parameters, then the placement, then the `count` subsets (rng.choice); objects built later with
-`{call: ...}` that take an `rng` argument get this generator. Scene and resource generators get
-`seed` unless it is given.
+parameters, then the placement, then the `count` subsets (rng.choice); then the placements of the
+object sets in order; objects built later with `{call: ...}` that take an `rng` argument get this
+generator (and the `run` while it is built, if they take it). Scene, resource and placement
+generators get `seed` unless it is given.
+
+Build order: scene and resources, agents, the world, fields, initial skills, objects, regions,
+extensions, sensors, lifecycle, libraries, controllers and cognition (backends, channel, wake
+events), recorder, hooks.
+
+Generations (`generations`): the episode runs `count` times with seeds from an expression, sharing
+the backends and the per-agent skill libraries (`libraries`); between episodes each agent slot gets
+a parent by a selection rule on a per-agent score, inherits its library and operators vary it.
+Checkpoints (`checkpoint`) are saved after measurements; `murmind run --resume` continues from one
+(murmind.checkpoint saves the world and what is attached to it; hooks are saved if they have
+state_dict / load_state_dict).
 
 What does not fit a declarative file goes into a hook (`hooks`): a Python object with optional
 `every` (simulated seconds) and `on_step(run)`, `sample(run) -> dict` (added to each measurement),
@@ -117,13 +130,50 @@ class Body:
 
 @dataclass
 class Placement:
-    shape: str = _doc("uniform", "uniform | disc | free | points")
+    shape: str = _doc("uniform", "uniform | disc | free | points | a registered placement (kind placement: sunflower, "
+                                 "distribution, scatter, random_field, piles)")
     extent: float = _doc(1.0, "uniform: square of this fraction of half_size")
     box: list | None = _doc(None, "uniform / free: [x0, y0, x1, y1] instead")
     center: list = _doc(doc="disc / free: center [x, y]", factory=lambda: [0.0, 0.0])
     radius: float | None = _doc(None, "disc / free: radius")
     clearance: float = _doc(0.3, "free: distance kept from obstacles and walls")
     points: list | str | None = _doc(None, "points: [[x, y], ...] or a .npy file")
+    options: dict = _doc(doc="registered placement: its options (any other key); it gets n, half_size, seed and rng "
+                             "unless given", factory=dict)
+
+
+@dataclass
+class ObjectSet:
+    count: int = _doc(doc="objects in this set")
+    name: str | None = _doc(None, "default objects<k>; run.objects[name] holds their indices")
+    shape: str = _doc("disc", "disc | box")
+    radius: float | list = _doc(0.2, "disc radius [m] (one value or one per object)")
+    size: list | None = _doc(None, "box half extents [hx, hy] (or one pair per object)")
+    mass: float | list = _doc(1.0, "[kg]")
+    friction: float | list = _doc(0.5, "Coulomb coefficient against the ground")
+    damping: float | list = _doc(1.0, "viscous [1/s]")
+    angle: float | list = _doc(0.0, "[rad]")
+    fixed: bool = _doc(False, "fixed objects do not move")
+    type_id: int | list = _doc(0, "object type (regions and sensors can tell types apart)")
+    placement: Placement = _doc(doc="as for agents; drawn after the agents' placements", factory=Placement)
+
+
+@dataclass
+class RegionArea:
+    name: str = _doc(doc="unique; at most 31 regions")
+    center: list = _doc(doc="disc center [x, y]", factory=lambda: [0.0, 0.0])
+    radius: float = _doc(1.0, "disc radius [m]")
+    box: list | None = _doc(None, "[x0, y0, x1, y1]: a box instead of a disc")
+    deliver: str | None = _doc(None, "null | count (count objects that enter) | remove (count and remove them)")
+    released: bool = _doc(False, "deliver only objects nobody holds")
+    types: list | None = _doc(None, "object types delivered (default all)")
+
+
+@dataclass
+class RegionsSpec:
+    areas: list[RegionArea] = _doc(doc="the regions (a list given for `regions` is this list)", factory=list)
+    credit_window: float = _doc(2.0, "a delivery is credited to the agents that held the object this recently [s]")
+    log_capacity: int = _doc(1 << 16, "deliveries logged on the device between reads")
 
 
 @dataclass
@@ -135,7 +185,8 @@ class SkillRef:
 
 @dataclass
 class Controller:
-    type: str = _doc("model", "model | rule")
+    type: str = _doc("model", "model | rule | a registered controller (kind controller; its options are the other "
+                              "keys, and it gets run if it takes it)")
     backend: str | Component | None = _doc(None, "model: name in `backends` or a backend {type: mock|openai|function, ...}")
     formatter: Component | None = _doc(None, "model: observation formatter (kind formatter: json, text, chat); default json")
     parser: Component | None = _doc(None, "model: decision parser (kind parser: json, tool_calls); default plain JSON")
@@ -145,6 +196,7 @@ class Controller:
     version: str | None = None
     call: str | None = _doc(None, "rule: 'module:fn', fn(agent_id, event, obs) -> Decision")
     skill: str | None = _doc(None, "rule: always answer with this skill call")
+    options: dict = _doc(doc="registered controller: its options (any other key)", factory=dict)
 
 
 @dataclass
@@ -182,6 +234,9 @@ class Skills:
     presets: list = _doc(doc="skillkit.preset arguments: {name, base, values, description, expose}", factory=list)
     composites: list = _doc(doc="skillkit.composite arguments: {name, steps, params, description}; a step may name a composite listed before it", factory=list)
     library: list = _doc(doc="skill library files (JSON lines, skillkit.save_library)", factory=list)
+    playbooks: list = _doc(doc="skillkit.playbook arguments: {name, description, instructions, uses}", factory=list)
+    folders: list = _doc(doc="Agent Skills folders (SKILL.md): a folder of skill folders, one skill folder or a SKILL.md",
+                         factory=list)
 
 
 @dataclass
@@ -195,11 +250,18 @@ class Cognition:
     neighbor_change: int = 3
     max_retries: int = 2
     max_neighbors_in_obs: int = 8
-    log: bool | str = _doc(False, "decision log: true (decisions.jsonl in the output dir) or a path")
-    channel: dict | None = _doc(None, "local message channel (comm.ChannelConfig: range, delay, drop, max_tokens)")
+    log: bool | str | dict = _doc(False, "decision log: true (decisions.jsonl in the output dir), a path, or {path, "
+                                         "observations, outcomes, meta} (records.DecisionLog)")
+    channel: dict | None = _doc(None, "message channel: comm.ChannelConfig fields (range, delay, drop, max_tokens), or "
+                                      "{type: <kind channel>, ...}; it gets n_agents and seed")
     max_speed: float = 1.0
     skill_defaults: dict = _doc(doc="skill -> parameters used when a model omits them", factory=dict)
     observe_sensors: list = _doc(doc="sensors whose readings go into observations", factory=list)
+    events: list = _doc(doc="wake sources (kind event: regions, object_seen, ...), in order; each gets run", factory=list)
+    offer: dict | None = _doc(None, "skills offered per decision: {call: ...} or {ref: ...}, fn(agent, obs, event) -> "
+                                    "names; default every tool, or the agent's library (libraries)")
+    playbooks: str = _doc("full", "offered playbooks: full (their text) | progressive (read_skill on request)")
+    playbook_keep: float = _doc(0.0, "progressive: seconds a read playbook stays in observations")
 
 
 @dataclass
@@ -228,6 +290,8 @@ class Record:
     fields: list | None = _doc(None, "recorded fields (default: recording.DEFAULT_FIELDS and recorded attributes)")
     sensors: list = _doc(doc="sensors whose outputs are recorded", factory=list)
     path: str = _doc("run.mrec", "relative to the output dir")
+    maps: list = _doc(doc="world fields snapshotted (float16) with the frames", factory=list)
+    map_every: int = _doc(1, "a map snapshot every this many frames")
 
 
 @dataclass
@@ -236,6 +300,42 @@ class Failure:
     fraction: float = _doc(doc="share of the agents that fail")
     agents: list | None = _doc(None, "group or subset names (default all)")
     action: str = _doc("stop", "stop (skill STOP) | kill")
+
+
+@dataclass
+class Libraries:
+    base: list = _doc(doc="tools and playbooks every agent is offered")
+    initial: list = _doc(doc="learned skills every library starts with", factory=list)
+    max_skills: int = _doc(8, "most learned skills per library")
+    memory: int = _doc(2, "generations of a lineage's own evidence the operators see")
+    operators: list | None = _doc(None, "variation operators (kind operator: forget, summarize, chain), applied in "
+                                        "order; default [forget, summarize, chain]")
+    selection: Component | None = _doc(None, "generations: parent selection (kind selection: tournament, truncation); "
+                                             "default tournament (k 3)")
+    score: Component | None = _doc(None, "generations: each agent's score (kind score: deliveries, attribute); "
+                                         "default deliveries")
+    seed: int | None = _doc(None, "random draws of selection and operators (default the scenario seed)")
+    near: float = _doc(0.05, "proposals closer than this to a registered skill are duplicates")
+    bounds: dict | None = _doc(None, "parameter bounds for validating proposals")
+    max_name: int = 64
+    prune: bool = _doc(True, "unregister skills no library holds")
+    log: bool | str = _doc(True, "one line per generation: true (generations.jsonl in the output dir), a path or false")
+    tree: bool | str = _doc(True, "every skill that enters the pool: true (skill_tree.jsonl), a path or false")
+
+
+@dataclass
+class Generations:
+    count: int = _doc(doc="episodes; libraries are selected, inherited and varied between them")
+    seed: str | int = _doc("seed * 100000 + generation", "episode seed, an expression over seed, generation and vars")
+    keep: bool = _doc(False, "write each episode's outputs (record, decision log) to g<k>/ in the output dir")
+
+
+@dataclass
+class Checkpoint:
+    every: float | None = _doc(None, "save every this many simulated seconds (a multiple of metrics.every)")
+    at: list = _doc(doc="save at these simulated times (multiples of metrics.every)", factory=list)
+    path: str = _doc("checkpoints/t{t}.mckpt", "relative to the output dir; {t} is the time in seconds")
+    in_flight: str = _doc("error", "model requests in flight at a real backend: error | drop (murmind.checkpoint)")
 
 
 @dataclass
@@ -260,12 +360,24 @@ class Spec:
     plugins: list = _doc(doc="modules (or .py files) to import first; they register their plugins", factory=list)
     environment: Environment = _doc(doc="", factory=Environment)
     fields: dict[str, FieldSpec] = _doc(doc="extra fields over the arena, name -> field", factory=dict)
+    objects: list[ObjectSet] = _doc(doc="objects agents push, grasp and carry (murmind.objects), in index order",
+                                    factory=list)
+    object_config: dict | None = _doc(None, "objects.ObjectConfig fields (capacity defaults to the objects declared)")
+    regions: RegionsSpec | None = _doc(None, "named areas with membership events and object delivery (murmind.regions); "
+                                             "a list is the areas")
+    extensions: list = _doc(doc="world extensions (kind extension), installed in order; each gets run if it takes it",
+                            factory=list)
     skills: Skills = _doc(doc="presets, composites and libraries to register", factory=Skills)
     sensors: list = _doc(doc="sensors; components with extra keys agents (names) or types (type ids)", factory=list)
     backends: dict[str, Component] = _doc(doc="named model backends shared by controllers", factory=dict)
     cognition: Cognition | None = _doc(None, "event-driven controllers (created when some agents have a controller)")
     ecology: dict | None = _doc(None, "ecology.EcologyConfig fields (energy); {} for the defaults")
     lifecycle: Lifecycle | None = None
+    libraries: Libraries | None = _doc(None, "per-agent skill libraries (murmind.skilllearn.SkillLibraries), offered "
+                                             "to the model controllers; inherited at births with a lifecycle")
+    generations: Generations | None = _doc(None, "repeat the episode; libraries evolve between episodes")
+    checkpoint: Checkpoint | None = _doc(None, "save the world at measurement times (murmind.checkpoint); "
+                                               "`murmind run --resume` continues from one")
     metrics: Metrics = _doc(doc="", factory=Metrics)
     record: Record | None = None
     failures: list[Failure] = _doc(doc="", factory=list)
@@ -355,7 +467,9 @@ def _make(cls, d, path: str):
     for f in fields(cls):
         if f.name not in d and f.default is MISSING and f.default_factory is MISSING:
             raise ScenarioError(f"{path or 'scenario'}: missing required key {f.name!r}")
-    return cls(**{k: _check(hints[k], v, _join(path, k)) for k, v in d.items()})
+    obj = cls(**{k: _check(hints[k], v, _join(path, k)) for k, v in d.items()})
+    obj.__dict__["_given"] = tuple(d)  # the keys the file gave (not defaults)
+    return obj
 
 
 def _component(v, path: str) -> Component:
@@ -398,12 +512,16 @@ def _lookup(kind: str, name: str, path: str, aliases: tuple = ()):
     raise ScenarioError(f"{path}: no {kind} named {name!r}{_hint(name, registry.names(kind))}")
 
 
-def _import(target: str, path: str):
+def _import(target: str, path: str, base: Path | None = None):
     mod, _, attr = target.partition(":")
-    try:
-        m = importlib.import_module(mod)
-    except ImportError as e:
-        raise ScenarioError(f"{path}: cannot import {mod!r} ({e})") from None
+    if mod.endswith(".py"):  # a file, relative to the scenario file
+        _import_plugin(mod, base or Path.cwd(), path)
+        m = sys.modules[f"murmind_plugin_{Path(mod).stem}"]
+    else:
+        try:
+            m = importlib.import_module(mod)
+        except ImportError as e:
+            raise ScenarioError(f"{path}: cannot import {mod!r} ({e})") from None
     if not attr:
         return m
     obj = m
@@ -617,6 +735,8 @@ class Scenario:
         for i, p in enumerate(raw.get("plugins") or []):
             _import_plugin(p, self.base_dir, f"plugins.{i}")
         values, self.names = resolve(raw)
+        if isinstance(values.get("regions"), list):
+            values["regions"] = {"areas": values["regions"]}
         self.spec: Spec = _make(Spec, values, "")
         _validate(self)
 
@@ -641,14 +761,24 @@ class Scenario:
     def task(self, keys=()) -> ScenarioTask:
         return ScenarioTask(self, keys)
 
-    def run(self, out: str | Path | None = None, device: str | None = None, verbose: bool = False) -> dict:
-        """Run once (murmind.bench.run) and return its time series and final numbers; with `out`, write them."""
+    def run(self, out: str | Path | None = None, device: str | None = None, verbose: bool = False,
+            resume: str | Path | None = None) -> dict:
+        """Run once (murmind.bench.run) and return its time series and final numbers; with `out`, write them.
+        With `generations`, run every generation (see run_generations). `resume`: a checkpoint to continue from."""
         from murmind import bench
 
         out = out if out is not None else self.spec.outputs.dir
+        device = device or self.spec.world.get("device", "cuda:0")
+        if self.spec.generations is not None:
+            if resume is not None:
+                raise ScenarioError("resume: not with generations")
+            return self.run_generations(out, device, verbose)
         task = ScenarioTask(self, (), out=out)
-        r = bench.run(task, {}, seed=self.spec.seed, device=device or self.spec.world.get("device", "cuda:0"),
-                      sample_every=self.spec.metrics.every, verbose=verbose)
+        if resume is not None:
+            r = task.resume(str(resume), device, verbose)
+        else:
+            r = bench.run(task, {}, seed=self.spec.seed, device=device, sample_every=self.spec.metrics.every,
+                          verbose=verbose)
         if out is not None:
             o = Path(out)
             o.mkdir(parents=True, exist_ok=True)
@@ -660,12 +790,110 @@ class Scenario:
         return r
 
 
+    def run_generations(self, out: str | Path | None = None, device: str = "cuda:0", verbose: bool = False) -> dict:
+        """Episodes one after the other (generations.count), each with seed generations.seed, sharing the backends and
+        the per-agent skill libraries. After each: every agent's decisions join its lineage's evidence, one line goes
+        to the libraries' log (the episode's final numbers as `metric`, decisions, wakes, scores, timing), and each
+        agent slot of the next episode gets a parent by `libraries.selection` on `libraries.score`, inherits its
+        library and the operators vary it."""
+        import time
+
+        from murmind import bench
+
+        s, G = self.spec, self.spec.generations
+        o = Path(out) if out is not None else None
+        if o is not None:
+            o.mkdir(parents=True, exist_ok=True)
+            (o / "scenario.json").write_text(json.dumps(self.raw, indent=1))
+        n = sum(g.count for g in s.agents)
+        libs = make_libraries(self, n, o)
+        sel = s.libraries.selection
+        select = registry.get("selection", sel.type)(**_resolve_options(self, sel.options, None)) if sel is not None \
+            else registry.get("selection", "tournament")()
+        shared = {"libraries": libs, "backends": {}, "seed": s.seed}
+        curve, t_run, r = [], time.perf_counter(), None
+        try:
+            for g in range(G.count):
+                t0 = time.perf_counter()
+                seed_g = _episode_seed(self, g)
+                shared["generation"] = g
+                task = ScenarioTask(self, (), out=(o / f"g{g:04d}") if (o is not None and G.keep) else None, shared=shared)
+                r = bench.run(task, {}, seed=seed_g, device=device, sample_every=s.metrics.every)
+                run = task.last_run
+                scores = np.asarray(_score(self, run), float)
+                cog = run.cognition
+                stats = dict(cog.stats) if cog is not None else {}
+                if run.decision_log is not None and run.decision_log.rows is not None:
+                    libs.observe(run.decision_log.rows)
+                timing = next((b.timing for b in shared["backends"].values() if hasattr(b, "timing")), None)
+                row = libs.record(metric=r["result"], decisions=stats.get("decisions"), wakes=stats.get("wakes"),
+                                  invalid=stats.get("invalid"), by_event=stats.get("by_event"),
+                                  score={"mean": round(float(scores.mean()), 3), "max": float(scores.max()) if
+                                         not float(scores.max()).is_integer() else int(scores.max()),
+                                         "zero": int((scores == 0).sum())},
+                                  sim_seconds=s.duration, wall_s=round(time.perf_counter() - t0, 2), timing=timing)
+                curve.append({"generation": g, "seed": seed_g, **r["result"], "decisions": stats.get("decisions"),
+                              "distinct_skills": row["library"]["distinct"], "mean_library": row["library"]["mean_size"]})
+                if verbose:
+                    print(json.dumps({"generation": g, **r["result"], "library": row["library"]["mean_size"],
+                                      "distinct": row["library"]["distinct"], "new": len(row["new"])}), flush=True)
+                if g < G.count - 1:
+                    libs.next_generation(scores, select)
+        finally:
+            libs.close()
+            for b in shared["backends"].values():
+                if hasattr(b, "close"):
+                    b.close()
+        wall = time.perf_counter() - t_run
+        summary = {"generations": G.count, "curve": curve, "final_library": dict(libs.frequencies().most_common()),
+                   "pool": len(libs.pool)}
+        if o is not None:
+            (o / "summary.json").write_text(json.dumps(summary, indent=1, default=float))
+            (o / s.outputs.result).write_text(json.dumps({"result": r["result"], **summary}, indent=1, default=float))
+        return {"task": self.name, "seed": s.seed, "result": r["result"], "series": curve, "generations": G.count,
+                "wall_s": round(wall, 2), "realtime_factor": round(G.count * s.duration / max(wall, 1e-9), 2)}
+
+
+def make_libraries(sc: Scenario, n: int, out: Path | None):
+    """The per-agent skill libraries of the `libraries` section (murmind.skilllearn.SkillLibraries)."""
+    from murmind.skilllearn import SkillLibraries
+
+    L = sc.spec.libraries
+    ops = None
+    if L.operators is not None:
+        ops = []
+        for o in L.operators:
+            c = _check(Component, o, "operator")
+            ops.append(registry.get("operator", c.type)(**_resolve_options(sc, c.options, None)))
+
+    def path(v, default):
+        if not v or out is None and not (isinstance(v, str) and Path(v).is_absolute()):
+            return None
+        p = default if v is True else v
+        out.mkdir(parents=True, exist_ok=True)
+        return str(out / p) if not Path(p).is_absolute() else p
+
+    return SkillLibraries(n, L.base, operators=ops, max_skills=L.max_skills, memory=L.memory,
+                          seed=sc.spec.seed if L.seed is None else L.seed, initial=L.initial, near=L.near, bounds=L.bounds,
+                          log_path=path(L.log, "generations.jsonl"), tree_path=path(L.tree, "skill_tree.jsonl"),
+                          max_name=L.max_name, prune=L.prune)
+
+
+def _score(sc: Scenario, run) -> np.ndarray:
+    c = sc.spec.libraries.score or Component("deliveries")
+    fn = registry.get("score", c.type)
+    return fn(run, **_resolve_options(sc, c.options, None, run))
+
+
 def _builtins() -> None:
     import murmind.inference  # noqa: F401  (registers backends)
     import murmind.models  # noqa: F401  (formatters, parsers)
     import murmind.scenes  # noqa: F401
     import murmind.sensors  # noqa: F401
     import murmind.world  # noqa: F401  (skills, ecology)
+    import murmind.comm  # noqa: F401  (channels)
+    import murmind.placement  # noqa: F401  (placements)
+    import murmind.regions  # noqa: F401
 
 
 def _skill(ref, path: str):
@@ -724,13 +952,23 @@ def _validate(sc: Scenario) -> None:
         skillkit.composite(**c)
     for i, lib in enumerate(s.skills.library):
         skillkit.load_library(str(sc.path(lib)))
+    for i, pb in enumerate(s.skills.playbooks):
+        _check_options(skillkit.playbook, pb, f"skills.playbooks.{i}")
+        for k in ("name", "description", "instructions"):
+            if k not in pb:
+                raise ScenarioError(f"skills.playbooks.{i}: missing required key {k!r}")
+        try:
+            skillkit.playbook(**pb)
+        except skillkit.SkillError as e:
+            raise ScenarioError(f"skills.playbooks.{i}: {e}") from None
+    for i, folder in enumerate(s.skills.folders):
+        _register_folders(sc.path(folder), f"skills.folders.{i}")
     names = set()
     for path, g, depth in _walk_groups(s):
         if depth == 0:
             if g.alive is not None and not 0 <= g.alive <= g.count:
                 raise ScenarioError(f"{path}.alive: must be between 0 and count ({g.count})")
-            if g.placement.shape not in ("uniform", "disc", "free", "points"):
-                raise ScenarioError(f"{path}.placement.shape: {g.placement.shape!r}{_hint(g.placement.shape, ['uniform', 'disc', 'free', 'points'])}")
+            _validate_placement(g.placement, f"{path}.placement")
         else:
             if (g.count is None) == (g.fraction is None):
                 raise ScenarioError(f"{path}: give count or fraction")
@@ -762,13 +1000,14 @@ def _validate(sc: Scenario) -> None:
             _sensor_component(x, f"{path}.sensors.{j}", group=True)
         if g.controller is not None:
             _validate_controller(sc, g.controller, f"{path}.controller")
+    _validate_world_parts(sc)
     for j, x in enumerate(s.sensors):
         c = _sensor_component(x, f"sensors.{j}")
         for a in c.options.get("agents") or []:
             if a not in names:
                 raise ScenarioError(f"sensors.{j}.agents: no group or subset {a!r}{_hint(a, names)}")
     for k, b in s.backends.items():
-        _check_options(_lookup("backend", b.type, f"backends.{k}.type"), b.options, f"backends.{k}")
+        _validate_backend(sc, b, f"backends.{k}")
     for j, m in enumerate(s.metrics.log):
         c = _check(Component, m, f"metrics.log.{j}")
         _check_options(_lookup("metric", c.type, f"metrics.log.{j}"), c.options, f"metrics.log.{j}", ("run",))
@@ -781,16 +1020,224 @@ def _validate(sc: Scenario) -> None:
     if s.cognition is not None:
         from murmind.comm import ChannelConfig
 
-        if s.cognition.channel is not None:
+        if s.cognition.channel is not None and "type" not in s.cognition.channel:
             _check_options(ChannelConfig, s.cognition.channel, "cognition.channel")
         if s.cognition.mode not in ("async", "sync"):
             raise ScenarioError(f"cognition.mode: {s.cognition.mode!r}{_hint(s.cognition.mode, ['async', 'sync'])}")
         for k in s.cognition.skill_defaults:
             _skill(k, f"cognition.skill_defaults.{k}")
+        _validate_cognition(sc, s.cognition)
     if s.lifecycle is not None:
         _skill(s.lifecycle.skill, "lifecycle.skill")
+    _validate_learning(sc)
     for j, h in enumerate(s.hooks):
         _hook_target(sc, h, f"hooks.{j}")
+
+
+_SHAPES = ("uniform", "disc", "free", "points")
+
+
+def _placement_options(p: Placement) -> dict:
+    """A registered placement's options: the keys the file gave (besides shape) and the free ones."""
+    return {**{k: getattr(p, k) for k in getattr(p, "_given", ()) if k not in ("shape", "options")}, **p.options}
+
+
+def _validate_placement(p: Placement, path: str) -> None:
+    if p.shape in _SHAPES:
+        if p.options:
+            k = next(iter(p.options))
+            raise ScenarioError(f"{path}: unknown key {k!r}{_hint(k, [f.name for f in fields(Placement) if f.name != 'options'])}")
+        return
+    if not registry.has("placement", p.shape):
+        raise ScenarioError(f"{path}.shape: {p.shape!r}{_hint(p.shape, [*_SHAPES, *registry.names('placement')])}")
+    _check_options(registry.get("placement", p.shape), _placement_options(p), path, ("n", "half_size"))
+
+
+def _register_folders(folder: Path, path: str) -> list:
+    """Register the skills of Agent Skills folders (presets, composites, playbooks), composites after what they use."""
+    from murmind.skilllearn.skillmd import read_entry, skill_folders
+
+    if not folder.exists():
+        raise ScenarioError(f"{path}: no folder {folder}")
+    read = [read_entry(f) for f in skill_folders(folder)]
+    if not read:
+        raise ScenarioError(f"{path}: no SKILL.md in {folder}")
+    from murmind import skillkit
+
+    read = skillkit.dependency_order(read, lambda x: {"name": x[0].name, "kind": x[0].kind, **x[0].definition})
+    out = []
+    for prop, _, _ in read:
+        if prop.kind == "playbook" and prop.name in skillkit.PLAYBOOKS:
+            continue
+        try:
+            out.append(prop.register())
+        except (skillkit.SkillError, NotImplementedError, TypeError, ValueError) as e:
+            raise ScenarioError(f"{path}: {prop.name}: {e}") from None
+    return out
+
+
+def _validate_world_parts(sc: Scenario) -> None:
+    from murmind.objects import SHAPES, ObjectConfig
+
+    s = sc.spec
+    seen = set()
+    for j, o in enumerate(s.objects):
+        p = f"objects.{j}"
+        if o.shape not in SHAPES:
+            raise ScenarioError(f"{p}.shape: {o.shape!r}{_hint(o.shape, list(SHAPES))}")
+        if o.shape == "box" and o.size is None:
+            raise ScenarioError(f"{p}.size: a box needs size [hx, hy]")
+        if o.count < 0:
+            raise ScenarioError(f"{p}.count: must not be negative")
+        name = o.name or f"objects{j}"
+        if name in seen:
+            raise ScenarioError(f"{p}.name: {name!r} is used twice")
+        seen.add(name)
+        _validate_placement(o.placement, f"{p}.placement")
+    if s.object_config is not None:
+        _check_options(ObjectConfig, s.object_config, "object_config")
+    if s.regions is not None:
+        areas = s.regions.areas
+        if not 1 <= len(areas) <= 31:
+            raise ScenarioError("regions: between 1 and 31 regions")
+        names = set()
+        for j, a in enumerate(areas):
+            if a.name in names:
+                raise ScenarioError(f"regions.areas.{j}.name: {a.name!r} is used twice")
+            names.add(a.name)
+            if a.deliver not in (None, "count", "remove"):
+                raise ScenarioError(f"regions.areas.{j}.deliver: {a.deliver!r}{_hint(a.deliver, ['count', 'remove'])}")
+            if a.box is not None and len(a.box) != 4:
+                raise ScenarioError(f"regions.areas.{j}.box: expected [x0, y0, x1, y1]")
+    for j, e in enumerate(s.extensions):
+        c = _check(Component, e, f"extensions.{j}")
+        if c.type == "regions":
+            raise ScenarioError(f"extensions.{j}: declare regions in the `regions` section")
+        _check_options(_lookup("extension", c.type, f"extensions.{j}.type"), c.options, f"extensions.{j}", ("run",))
+
+
+def _latency_spec(v, path: str):
+    """(registered latency name, options) of a backend's `latency`: "fixed:2", "tokens:0.3,0.02",
+    "recorded:<log>[,scale]", "paced" / null, or {type: name, ...}."""
+    if v is None or v in ("", "paced"):
+        return None
+    if isinstance(v, (int, float)) and not isinstance(v, bool):
+        return "fixed", {"seconds": float(v)}
+    if isinstance(v, str):
+        kind, _, arg = v.partition(":")
+        try:
+            if kind == "fixed":
+                return "fixed", {"seconds": float(arg or 1.0)}
+            if kind == "tokens":
+                a = [float(x) for x in arg.split(",") if x] or [0.3, 0.02]
+                return "tokens", dict(zip(("base", "per_token"), a))
+            if kind == "recorded":
+                log, _, scale = arg.partition(",")
+                return "recorded", {"path": log, "scale": float(scale or 1.0)}
+        except ValueError:
+            pass
+        raise ScenarioError(f"{path}: cannot read latency {v!r}; use fixed:<s>, tokens:<base>,<per token>, "
+                            "recorded:<log>[,scale], paced or {type: name, ...}")
+    c = _check(Component, v, path)
+    _check_options(_lookup("latency", c.type, f"{path}.type"), c.options, path, ("seed",))
+    return c.type, c.options
+
+
+def _validate_backend(sc: Scenario, b: Component, path: str) -> None:
+    _check_options(_lookup("backend", b.type, f"{path}.type"), b.options, path, ("run",))
+    if "latency" in b.options:
+        spec = _latency_spec(b.options["latency"], f"{path}.latency")
+        if spec is not None and spec[0] == "recorded" and isinstance(spec[1].get("path"), str) \
+                and not sc.path(spec[1]["path"]).exists():
+            raise ScenarioError(f"{path}.latency: no decision log {sc.path(spec[1]['path'])}")
+
+
+def _validate_cognition(sc: Scenario, cs: Cognition) -> None:
+    if isinstance(cs.channel, dict) and "type" in cs.channel:
+        c = _check(Component, cs.channel, "cognition.channel")
+        _check_options(_lookup("channel", c.type, "cognition.channel.type"), c.options, "cognition.channel",
+                       ("n_agents", "seed", "run"))
+    if isinstance(cs.log, dict):
+        for k in cs.log:
+            if k not in ("path", "observations", "outcomes", "meta"):
+                raise ScenarioError(f"cognition.log: unknown key {k!r}{_hint(k, ['path', 'observations', 'outcomes', 'meta'])}")
+    if cs.playbooks not in ("full", "progressive"):
+        raise ScenarioError(f"cognition.playbooks: {cs.playbooks!r}{_hint(cs.playbooks, ['full', 'progressive'])}")
+    for j, e in enumerate(cs.events):
+        c = _check(Component, e, f"cognition.events.{j}")
+        _check_options(_lookup("event", c.type, f"cognition.events.{j}.type"), c.options, f"cognition.events.{j}", ("run",))
+        if c.type in ("regions",) and sc.spec.regions is None:
+            raise ScenarioError(f"cognition.events.{j}: the regions event source needs a regions section")
+    if cs.offer is not None:
+        if not ("call" in cs.offer or set(cs.offer) == {"ref"}):
+            raise ScenarioError("cognition.offer: expected {call: 'module:fn', ...} or {ref: 'module:fn'}")
+        if sc.spec.libraries is not None:
+            raise ScenarioError("cognition.offer: with libraries, each agent is offered its own library")
+
+
+def _validate_learning(sc: Scenario) -> None:
+    from murmind import skillkit
+
+    s = sc.spec
+    L = s.libraries
+    if L is not None:
+        import murmind.skilllearn  # noqa: F401  (registers operators and selection rules)
+
+        if s.cognition is None and not any(c.type == "model" for _, c in _controllers(s)):
+            raise ScenarioError("libraries: they are offered to model controllers; no agent has one")
+        tools = set(skillkit.REGISTRY) | {x.tool for x in skillkit.REGISTRY.values() if x.tool} | set(skillkit.PLAYBOOKS)
+        for j, b in enumerate(L.base + L.initial):
+            if b not in tools:
+                key = "base" if j < len(L.base) else "initial"
+                raise ScenarioError(f"libraries.{key}: unknown skill or playbook {b!r}{_hint(b, tools)}")
+        for j, o in enumerate(L.operators or []):
+            c = _check(Component, o, f"libraries.operators.{j}")
+            _check_options(_lookup("operator", c.type, f"libraries.operators.{j}.type"), c.options,
+                           f"libraries.operators.{j}", ("run",))
+        if L.selection is not None:
+            _check_options(_lookup("selection", L.selection.type, "libraries.selection.type"), L.selection.options,
+                           "libraries.selection")
+        if L.score is not None:
+            _check_options(_lookup("score", L.score.type, "libraries.score.type"), L.score.options, "libraries.score",
+                           ("run",))
+        elif s.generations is not None and s.regions is None:
+            raise ScenarioError("libraries.score: the default score (deliveries) needs a regions section")
+    if s.generations is not None:
+        if L is None:
+            raise ScenarioError("generations: needs a libraries section (what evolves between episodes)")
+        if s.generations.count < 1:
+            raise ScenarioError("generations.count: must be at least 1")
+        if s.lifecycle is not None:
+            raise ScenarioError("generations: with a lifecycle, libraries are inherited at births inside one run")
+        _episode_seed(sc, 0)
+    ck = s.checkpoint
+    if ck is not None:
+        if ck.in_flight not in ("error", "drop"):
+            raise ScenarioError(f"checkpoint.in_flight: {ck.in_flight!r}{_hint(ck.in_flight, ['error', 'drop'])}")
+        every = s.metrics.every
+        for t in ([ck.every] if ck.every else []) + list(ck.at):
+            if not isinstance(t, (int, float)) or t <= 0 or abs(t / every - round(t / every)) > 1e-6:
+                raise ScenarioError(f"checkpoint: {t!r} is not a positive multiple of metrics.every ({every})")
+        if s.generations is not None:
+            raise ScenarioError("checkpoint: not with generations (each generation is a new episode)")
+
+
+def _controllers(s: Spec):
+    for path, g, _ in _walk_groups(s):
+        if g.controller is not None:
+            yield path, g.controller
+
+
+def _episode_seed(sc: Scenario, g: int) -> int:
+    expr = sc.spec.generations.seed
+    if isinstance(expr, int):
+        return expr + g
+    v = evaluate(expr, {**sc.names, "generation": g}, "generations.seed")
+    if isinstance(v, float) and v.is_integer():
+        v = int(v)
+    if not isinstance(v, int) or isinstance(v, bool):
+        raise ScenarioError(f"generations.seed: {expr!r} gives {v!r}, not an integer")
+    return v
 
 
 def _sensor_component(x, path: str, group: bool = False) -> Component:
@@ -808,7 +1255,7 @@ def _validate_controller(sc: Scenario, c: Controller, path: str) -> None:
         if (c.call is None) == (c.skill is None):
             raise ScenarioError(f"{path}: a rule controller needs call or skill")
         if c.call:
-            _import(c.call, f"{path}.call")
+            _import(c.call, f"{path}.call", sc.base_dir)
         if c.skill:
             _skill(c.skill, f"{path}.skill")
     elif c.type == "model":
@@ -818,14 +1265,19 @@ def _validate_controller(sc: Scenario, c: Controller, path: str) -> None:
             if c.backend not in sc.spec.backends:
                 raise ScenarioError(f"{path}.backend: no backend {c.backend!r} in backends{_hint(c.backend, sc.spec.backends)}")
         else:
-            _check_options(_lookup("backend", c.backend.type, f"{path}.backend.type"), c.backend.options, f"{path}.backend")
+            _validate_backend(sc, c.backend, f"{path}.backend")
         if c.formatter is not None:
             _check_options(_lookup("formatter", c.formatter.type, f"{path}.formatter.type"), c.formatter.options,
                            f"{path}.formatter")
         if c.parser is not None:
             _check_options(_lookup("parser", c.parser.type, f"{path}.parser.type"), c.parser.options, f"{path}.parser")
+    elif registry.has("controller", c.type):
+        _check_options(registry.get("controller", c.type), c.options, path, ("run",))
     else:
-        raise ScenarioError(f"{path}.type: {c.type!r}{_hint(c.type, ['model', 'rule'])}")
+        raise ScenarioError(f"{path}.type: {c.type!r}{_hint(c.type, ['model', 'rule', *registry.names('controller')])}")
+    if c.type in ("model", "rule") and c.options:
+        k = next(iter(c.options))
+        raise ScenarioError(f"{path}: unknown key {k!r}{_hint(k, [f.name for f in fields(Controller) if f.name != 'options'])}")
 
 
 def _hook_target(sc: Scenario, h, path: str):
@@ -846,19 +1298,22 @@ def _hook_target(sc: Scenario, h, path: str):
 
 
 # ---- building ----------------------------------------------------------------------------------
-def _resolve_options(sc: Scenario, opts: dict, rng) -> dict:
-    """Options with {call: ...} / {ref: ...} objects made and <name>_file read."""
+def _resolve_options(sc: Scenario, opts: dict, rng, run=None) -> dict:
+    """Options with {call: ...} / {ref: ...} objects made and <name>_file read. A called object gets the
+    scenario's `rng` and, while a run is built, the `run` if it takes them."""
 
     def make(v, path):
         if isinstance(v, dict) and "call" in v:
-            fn = _import(v["call"], path)
+            fn = _import(v["call"], path, sc.base_dir)
             kw = {k: make(x, f"{path}.{k}") for k, x in v.items() if k != "call"}
             names, _ = _accepts(fn)
             if "rng" in names and "rng" not in kw:
                 kw["rng"] = rng
+            if "run" in names and "run" not in kw and run is not None:
+                kw["run"] = run
             return fn(**kw)
         if isinstance(v, dict) and set(v) == {"ref"}:
-            return _import(v["ref"], path)
+            return _import(v["ref"], path, sc.base_dir)
         if isinstance(v, dict):
             return {k: make(x, f"{path}.{k}") for k, x in v.items()}
         if isinstance(v, list):
@@ -883,12 +1338,17 @@ def _with_injected(fn, opts: dict, **values) -> dict:
 class Run:
     """A built scenario: the world and what is attached to it. Hooks and metrics get this object.
 
-    world, scene, env, rng (the scenario's generator), groups (name -> agent ids), sensors (name ->
-    Sensor), backends (name -> backend), cognition, lifecycle, recorder, resources (ResourceField
-    or None), vars (resolved), spec, scenario, out (output dir or None).
+    world, scene, env, rng (the scenario's generator), groups (name -> agent ids), objects (name ->
+    object ids), regions (murmind.regions.Regions or None), extensions (list), sensors (name ->
+    Sensor), backends (name -> backend), cognition, decision_log (records.DecisionLog or None),
+    libraries (SkillLibraries or None), lifecycle, recorder, resources (ResourceField or None),
+    vars (resolved), spec, scenario, out (output dir or None).
+
+    `shared` carries what outlives one episode (murmind.scenario generations): "libraries", "backends"
+    (built once, closed by the owner) and "seed" (the run's seed, for latency models).
     """
 
-    def __init__(self, sc: Scenario, out, write: bool = True):
+    def __init__(self, sc: Scenario, out, write: bool = True, shared: dict | None = None):
         from murmind import skillkit
         from murmind.ecology import EcologyConfig
         from murmind.environment import Environment as Env, nav_fields
@@ -899,6 +1359,7 @@ class Run:
         self.scenario, self.spec, self.vars = sc, s, dict(sc.names)
         self.out = Path(out) if out is not None and write else None
         self.write = write
+        self.shared = shared
         self.seed = seed = s.seed
         self.rng = rng = np.random.default_rng(seed)
         half = s.world["half_size"]
@@ -933,6 +1394,7 @@ class Run:
             world.set_skill(ids, skill, params)
         for ids in plan["dead"]:
             world.kill(ids)
+        self._objects(sc, half)
 
         self.sensors = {}
         masks: dict = {}
@@ -972,7 +1434,13 @@ class Run:
         self.lifecycle = None
         if s.lifecycle is not None:
             self.lifecycle = self._lifecycle(sc)
-        self.backends, self.cognition = {}, None
+        self.libraries = None
+        if s.libraries is not None:
+            self.libraries = shared["libraries"] if shared and shared.get("libraries") is not None else \
+                make_libraries(sc, world.n, self.out)
+            if self.lifecycle is not None:
+                self.libraries.attach(self.lifecycle)
+        self.backends, self.cognition, self.decision_log = {}, None, None
         if plan["controllers"] or s.cognition is not None:
             self._cognition(sc, plan)
         self.recorder = None
@@ -984,13 +1452,14 @@ class Run:
                 extra.update(self.sensors[name].record_fields())
             self.recorder = Recorder(world, self._file(s.record.path), fps=s.record.fps, fields=s.record.fields,
                                      extra=extra or None, info={"scenario": s.name, "seed": seed, "vars": s.vars,
-                                                                "source": sc.source, "scene": self.scene.params})
+                                                                "source": sc.source, "scene": self.scene.params},
+                                     maps=tuple(s.record.maps), map_every=s.record.map_every)
         self.metrics = [(registry.get("metric", c.type), c.options)
                         for c in (_check(Component, m, "metric") for m in s.metrics.log)]
         self.hooks = []
         for j, h in enumerate(s.hooks):
             obj, opts = _hook_target(sc, h, f"hooks.{j}")
-            self.hooks.append(obj if isinstance(obj, types.ModuleType) else obj(self, **_resolve_options(sc, opts, rng)))
+            self.hooks.append(obj if isinstance(obj, types.ModuleType) else obj(self, **_resolve_options(sc, opts, rng, self)))
         self._skillkit = skillkit
 
     def _file(self, p: str) -> str:
@@ -1084,6 +1553,15 @@ class Run:
 
     def _positions(self, p: Placement, n: int, half: float) -> np.ndarray:
         rng = self.rng
+        if p.shape not in _SHAPES:
+            fn = registry.get("placement", p.shape)
+            opts = _resolve_options(self.scenario, _placement_options(p), rng)
+            names, _ = _accepts(fn)
+            given = {k: v for k, v in (("half_size", half), ("seed", self.seed), ("rng", rng)) if k in names and k not in opts}
+            xy = np.asarray(fn(n=n, **given, **opts))
+            if xy.shape != (n, 2):
+                raise ScenarioError(f"placement {p.shape}: expected ({n}, 2), got {xy.shape}")
+            return xy
         if p.shape == "uniform":
             if p.box is None:
                 return rng.uniform(-p.extent * half, p.extent * half, (n, 2))
@@ -1104,6 +1582,39 @@ class Run:
         if pts.shape != (n, 2):
             raise ScenarioError(f"placement points: expected ({n}, 2), got {pts.shape}")
         return pts
+
+    def _objects(self, sc: Scenario, half: float) -> None:
+        """Objects (after the agents' placements, in order), then regions, then extensions."""
+        s, world = sc.spec, self.world
+        self.objects: dict[str, np.ndarray] = {}
+        if s.objects:
+            from murmind.objects import ObjectConfig
+
+            cfg = ObjectConfig(**{"capacity": max(1, sum(o.count for o in s.objects)), **(s.object_config or {})})
+
+            def col(v):
+                return np.asarray(v) if isinstance(v, list) else v
+
+            for j, o in enumerate(s.objects):
+                xy = self._positions(o.placement, o.count, half)
+                size = None if o.size is None else np.asarray(o.size, float)
+                self.objects[o.name or f"objects{j}"] = world.add_objects(
+                    xy, shape=o.shape, radius=col(o.radius), size=size, mass=col(o.mass), friction=col(o.friction),
+                    damping=col(o.damping), angle=col(o.angle), fixed=o.fixed, type_id=col(o.type_id), config=cfg)
+        self.regions = None
+        if s.regions is not None:
+            from murmind.regions import Region, Regions
+
+            rs = [Region(a.name, tuple(a.center), a.radius, None if a.box is None else tuple(a.box), a.deliver, a.released,
+                         None if a.types is None else tuple(a.types)) for a in s.regions.areas]
+            self.regions = world.use(Regions(rs, credit_window=s.regions.credit_window,
+                                             log_capacity=s.regions.log_capacity))
+        self.extensions = []
+        for e in s.extensions:
+            c = _check(Component, e, "extension")
+            fn = registry.get("extension", c.type)
+            ext = fn(**_with_injected(fn, _resolve_options(sc, c.options, self.rng, self), run=self))
+            self.extensions.append(world.use(ext) or ext)
 
     def _fields(self, sc: Scenario) -> None:
         from murmind.ecology import ResourceField
@@ -1132,7 +1643,7 @@ class Run:
             elif isinstance(g, dict):
                 self.genome = _resolve_options(sc, {"g": g}, self.rng)["g"]
             else:
-                self.genome = _import(g, "lifecycle.genome")()
+                self.genome = _import(g, "lifecycle.genome", sc.base_dir)()
         return self.genome
 
     def _lifecycle(self, sc: Scenario):
@@ -1141,7 +1652,7 @@ class Run:
         lc = sc.spec.lifecycle
         rep = lc.reproduce
         if isinstance(rep, str):
-            rep = _import(rep, "lifecycle.reproduce")
+            rep = _import(rep, "lifecycle.reproduce", sc.base_dir)
         elif isinstance(rep, dict):
             rep = _resolve_options(sc, {"r": rep}, self.rng)["r"]
         log = None
@@ -1161,62 +1672,123 @@ class Run:
         except ValueError:
             return sid
 
-    def _backend(self, sc: Scenario, c: Component):
+    def _backend(self, sc: Scenario, key: str, c: Component):
+        shared = self.shared.setdefault("backends", {}) if self.shared is not None else None
+        if shared is not None and key in shared:
+            return shared[key]
         fn = registry.get("backend", c.type)
-        return fn(**_resolve_options(sc, c.options, self.rng))
+        opts = _resolve_options(sc, c.options, self.rng, self)
+        if "latency" in c.options:
+            spec = _latency_spec(c.options["latency"], "latency")
+            if spec is None:
+                opts["latency"] = None
+            else:
+                lfn = registry.get("latency", spec[0])
+                lo = dict(spec[1])
+                if spec[0] == "recorded" and isinstance(lo.get("path"), str):
+                    lo["path"] = str(sc.path(lo["path"]))
+                base_seed = self.shared.get("seed", self.seed) if self.shared is not None else self.seed
+                opts["latency"] = lfn(**_with_injected(lfn, lo, seed=base_seed))
+        b = fn(**_with_injected(fn, opts, run=self))
+        if shared is not None:
+            shared[key] = b
+        return b
 
     def _cognition(self, sc: Scenario, plan: dict) -> None:
         from murmind.agents import Decision, RuleController, SkillCall
-        from murmind.cognition import Cognition, CognitionConfig
+        from murmind.cognition import Cognition as CognitionLayer, CognitionConfig
         from murmind.comm import ChannelConfig, LocalChannel
         from murmind.inference import ModelController, parse_json_decision
 
         cs = sc.spec.cognition or Cognition()
         for k, b in sc.spec.backends.items():
-            self.backends[k] = self._backend(sc, b)
+            self.backends[k] = self._backend(sc, k, b)
         ctrls, first, made = [], None, {}
         for ids, c in plan["controllers"]:
             key = id(c)
             if key not in made:
                 if c.type == "rule":
                     if c.call:
-                        fn = _import(c.call, "controller.call")
+                        fn = _import(c.call, "controller.call", sc.base_dir)
                     else:
                         fn = (lambda name: lambda i, e, o: Decision([SkillCall(name)]))(c.skill)
                     made[key] = RuleController(fn)
-                else:
+                elif c.type == "model":
                     if isinstance(c.backend, str):
                         b = self.backends[c.backend]
                     else:
-                        b = self.backends[f"_{len(self.backends)}"] = self._backend(sc, c.backend)
+                        k = f"_{len(self.backends)}"
+                        b = self.backends[k] = self._backend(sc, k, c.backend)
                     first = first or b
                     fc = c.formatter or Component("json")
-                    fmt = registry.get("formatter", fc.type)(**_resolve_options(sc, fc.options, self.rng))
-                    parse = parse_json_decision if c.parser is None else \
-                        registry.get("parser", c.parser.type)(**_resolve_options(sc, c.parser.options, self.rng))
+                    ffn = registry.get("formatter", fc.type)
+                    fmt = ffn(**_with_injected(ffn, _resolve_options(sc, fc.options, self.rng, self), run=self))
+                    if c.parser is None:
+                        parse = parse_json_decision
+                    else:
+                        pfn = registry.get("parser", c.parser.type)
+                        parse = pfn(**_with_injected(pfn, _resolve_options(sc, c.parser.options, self.rng, self), run=self))
                     made[key] = ModelController(b, fmt, max_tokens=c.max_tokens, parse=parse, model=c.model,
                                                 version=c.version, name=c.name)
+                else:
+                    fn = registry.get("controller", c.type)
+                    made[key] = fn(**_with_injected(fn, _resolve_options(sc, c.options, self.rng, self), run=self))
             ctrls.append((ids, made[key]))
         own = np.full(self.world.n, -1)
         for k, (ids, _) in enumerate(ctrls):
             own[ids] = k
         objs = [c for _, c in ctrls]
         controllers = [(np.nonzero(own == k)[0], objs[k]) for k in range(len(objs)) if (own == k).any()]
-        log = None
-        if cs.log and self.write:
+        log, dlog = None, None
+        if isinstance(cs.log, dict) or self.libraries is not None:
+            from murmind.records import DecisionLog
+
+            d = cs.log if isinstance(cs.log, dict) else {"path": cs.log}
+            path = d.get("path")
+            path = None if not path else ("decisions.jsonl" if path is True else path)
+            meta = d.get("meta")
+            if self.shared is not None and "generation" in self.shared:
+                meta = {**(meta or {}), "generation": self.shared["generation"]}
+            # with libraries the rows stay in memory (libraries.observe) and are written at close
+            self._log_file = self._file(path) if path and self.write else None
+            in_memory = self.libraries is not None
+            dlog = DecisionLog(None if in_memory else self._log_file, observations=d.get("observations", True),
+                               outcomes=d.get("outcomes", True), meta=meta)
+            if not in_memory:
+                self._log_file = None
+        elif cs.log and self.write:
             log = self._file("decisions.jsonl" if cs.log is True else cs.log)
         cfg = CognitionConfig(mode=cs.mode, check_hz=cs.check_hz, heartbeat=cs.heartbeat, heartbeat_max=cs.heartbeat_max,
                               heartbeat_growth=cs.heartbeat_growth, cooldown=cs.cooldown,
                               neighbor_change=cs.neighbor_change, max_retries=cs.max_retries,
-                              max_neighbors_in_obs=cs.max_neighbors_in_obs, log_path=log)
-        channel = LocalChannel(self.world.n, ChannelConfig(**cs.channel), seed=self.seed) if cs.channel is not None else None
+                              max_neighbors_in_obs=cs.max_neighbors_in_obs, log_path=log, playbooks=cs.playbooks,
+                              playbook_keep=cs.playbook_keep)
+        channel = None
+        if isinstance(cs.channel, dict) and "type" in cs.channel:
+            c = _check(Component, cs.channel, "cognition.channel")
+            fn = registry.get("channel", c.type)
+            channel = fn(**_with_injected(fn, _resolve_options(sc, c.options, self.rng, self), n_agents=self.world.n,
+                                          seed=self.seed, run=self))
+        elif cs.channel is not None:
+            channel = LocalChannel(self.world.n, ChannelConfig(**cs.channel), seed=self.seed)
         obs = {}
         for name in cs.observe_sensors:
             sen = self.sensors[name]
             obs[name] = getattr(sen, "describe", None) or getattr(sen, "received", None) or \
                 (lambda i, sen=sen: [{k: np.asarray(v).tolist() for k, v in sen.readings(i).items()}])
-        self.cognition = cog = Cognition(self.world, controllers, cfg, gateway=first, channel=channel,
-                                         max_speed=cs.max_speed, skill_defaults=cs.skill_defaults, sensors=obs or None)
+        offer = None
+        if self.libraries is not None:
+            offer = self.libraries.offer
+        elif cs.offer is not None:
+            offer = _resolve_options(sc, {"offer": cs.offer}, self.rng, self)["offer"]
+        self.cognition = cog = CognitionLayer(self.world, controllers, cfg, gateway=first, channel=channel,
+                                         max_speed=cs.max_speed, skill_defaults=cs.skill_defaults, sensors=obs or None,
+                                         log=dlog, offer=offer)
+        self.decision_log = cog.log
+        for e in cs.events:
+            c = _check(Component, e, "event")
+            fn = registry.get("event", c.type)
+            cog.add_event_source(fn(**_with_injected(fn, _resolve_options(sc, c.options, self.rng, self), run=self)))
         for ids, mem in plan["memory"]:
             for i in ids:
                 cog.memory[i].update(copy.deepcopy(mem))
@@ -1250,9 +1822,16 @@ class Run:
                 self._skillkit.save_library(self._file("skills.jsonl"))
         if self.cognition is not None:
             self.cognition.close()
-        for b in self.backends.values():
-            if hasattr(b, "close"):
-                b.close()
+            if getattr(self, "_log_file", None) and self.decision_log is not None:
+                with open(self._log_file, "w") as f:
+                    for row in self.decision_log.rows:
+                        f.write(json.dumps(row) + "\n")
+        if self.shared is None:
+            for b in self.backends.values():
+                if hasattr(b, "close"):
+                    b.close()
+            if self.libraries is not None:
+                self.libraries.close()
         if self.lifecycle is not None:
             self.lifecycle.close()
         if self.recorder is not None:
@@ -1289,12 +1868,13 @@ class ScenarioTask:
 
     description = ""
 
-    def __init__(self, scenario: Scenario, keys=(), out=None):
+    def __init__(self, scenario: Scenario, keys=(), out=None, shared: dict | None = None):
         self.scenario = scenario
         self.name = scenario.name
         self.description = scenario.spec.description
         self.defaults = {k: scenario.get(k) for k in keys}
         self.out = out
+        self.shared = shared
 
     def build(self, p: dict, seed: int, device: str):
         from murmind.bench import Episode
@@ -1303,7 +1883,7 @@ class ScenarioTask:
             raise ScenarioError("give failures in the scenario (failures: [{at, fraction}]), not fail_fraction")
         ov = {k: v for k, v in p.items() if k not in ("fail_fraction", "fail_at")}
         sc = self.scenario.with_overrides({**ov, "seed": seed, "world.device": device})
-        run = sc.build(self.out, write=self.out is not None)
+        run = Run(sc, self.out, self.out is not None, self.shared)
         s, world = sc.spec, run.world
         hz = world.cfg.physics_hz
         every = max(1, int(round(s.metrics.every * hz)))
@@ -1338,11 +1918,89 @@ class ScenarioTask:
         def summarize(series):  # bench.run calls it before close
             return {**_summary(series, s.metrics.summary), **run.results()}
 
-        ep = Episode(world, s.duration, run.sample, summarize, step=step, close=run.close,
+        sample = run.sample
+        ck = s.checkpoint
+        self._state = _RunState(frng)
+        if ck is not None:  # saved after the measurement at these ticks, with the series so far
+            from murmind.bench.core import _round
+
+            times = set(ck.at) | ({k * ck.every for k in range(1, int(s.duration / ck.every + 1e-9) + 1)} if ck.every else set())
+            ticks = {int(round(t * hz)) for t in times if t <= s.duration + 1e-9}
+            state = self._state
+
+            def sample():
+                row = run.sample()
+                state.series.append({"t": round(world.time, 3) if state.series else 0.0, **_round(row)})
+                if world.tick in ticks:
+                    t = round(world.tick / hz, 6)
+                    path = run._file(ck.path.format(t=f"{t:g}"))
+                    Path(path).parent.mkdir(parents=True, exist_ok=True)
+                    world.save(path, extra=self._extra(run), in_flight=ck.in_flight)
+                return row
+
+        ep = Episode(world, s.duration, sample, summarize, step=step, close=run.close,
                      info={"scenario": s.name, "scene": run.scene.params, "source": sc.source})
         holder["ep"] = ep
+        self._fails = fails
         self.last_run = run
         return ep
+
+    def _extra(self, run) -> dict:
+        """What a checkpoint holds besides the world (murmind.checkpoint saves the world, its objects, regions,
+        cognition, channel, backends in fast mode and the libraries offered): the series so far, the failure
+        generator, the scenario's generator and the hooks that have state_dict / load_state_dict."""
+        out = {"scenario": self._state, "rng": run.rng}  # rng: objects built with {call: ...} may draw from it
+        for j, h in enumerate(run.hooks):
+            if hasattr(h, "state_dict") and hasattr(h, "load_state_dict"):
+                out[f"hook{j}"] = h
+        return out
+
+    def resume(self, path: str, device: str, verbose: bool = False) -> dict:
+        """Build the run, restore a checkpoint into it and run to the end; same return value as murmind.bench.run."""
+        import time
+
+        from murmind.bench.core import _round
+
+        seed = self.scenario.spec.seed
+        ep = self.build({}, seed, device)
+        run, world = self.last_run, ep.world
+        world.restore(path, extra=self._extra(run))
+        self._fails[:] = [x for x in self._fails if x[0] > world.tick]
+        series = list(self._state.series)
+        every = self.scenario.spec.metrics.every
+        t_start, t0 = world.time, time.perf_counter()
+        while world.time < ep.seconds - 1e-9:
+            ep.step(min(every, ep.seconds - world.time))
+            world.sync()
+            row = {"t": round(world.time, 3), **_round(ep.sample())}
+            series.append(row)
+            if verbose:
+                print(json.dumps(row), flush=True)
+        wall = time.perf_counter() - t0
+        result = _round(ep.summarize(series))
+        ep.close()
+        return {"task": self.name, "params": {"fail_fraction": 0.0, "fail_at": 0.0}, "seed": seed, "result": result, "series": series,
+                "wall_s": round(wall, 2), "realtime_factor": round((ep.seconds - t_start) / max(wall, 1e-9), 2),
+                "resumed_from": str(path), **ep.info}
+
+
+class _RunState:
+    """Checkpointed with the world: the measurements so far and the failure generator."""
+
+    def __init__(self, frng):
+        self.series: list[dict] = []
+        self.frng = frng
+
+    def state_dict(self) -> dict:
+        from murmind.checkpoint import rng_state
+
+        return {"series": copy.deepcopy(self.series), "frng": rng_state(self.frng)}
+
+    def load_state_dict(self, d: dict) -> None:
+        from murmind.checkpoint import set_rng_state
+
+        self.series = list(d["series"])
+        set_rng_state(self.frng, d["frng"])
 
 
 # ---- built-in metrics --------------------------------------------------------------------------
@@ -1410,13 +2068,96 @@ def cognition(run, memory_key: str | None = None) -> dict:
     return out
 
 
+@registry.register("metric", "deliveries")
+def deliveries(run, region: str | None = None, objects: str | None = None, types: list | None = None,
+               prefix: str = "") -> dict:
+    """Objects delivered to a region (default: all delivering regions), per minute, per agent and minute; with
+    `objects` (an object set) the delivered share and time_to_half (when half of the set was in); with `types` the
+    deliveries of each of those object types (delivered_type<k>)."""
+    reg, w = run.regions, run.world
+    if reg is None:
+        return {}
+    got = reg.delivered(region) if region is not None else sum(reg.delivered().values())
+    t = max(w.time, 1e-9)
+    out = {"delivered": got, "delivered_per_min": 60.0 * got / t, "per_robot_per_min": 60.0 * got / t / max(w.n, 1)}
+    log = None
+    if objects is not None or types:
+        log = [e for e in reg.log() if region is None or e["region"] == region]
+    if objects is not None:
+        m = len(run.objects[objects])
+        half_n = int(np.ceil(0.5 * m))
+        out["delivered_fraction"] = got / max(m, 1)
+        out["time_to_half"] = log[half_n - 1]["time"] if len(log) >= half_n > 0 else None
+    for k in types or []:
+        out[f"delivered_type{k}"] = sum(1 for e in log if e["type"] == k)
+    return {prefix + k: v for k, v in out.items()}
+
+
+@registry.register("metric", "holding")
+def holding(run, key: str = "carrying") -> dict:
+    """Share of the agent slots holding an object."""
+    o = run.world.objects
+    return {key: float(np.mean(o.held.numpy() >= 0))} if o is not None else {}
+
+
+@registry.register("metric", "libraries")
+def libraries(run) -> dict:
+    """Mean and largest library size and the number of distinct learned skills held (per-agent libraries)."""
+    libs = run.libraries
+    if libs is None:
+        return {}
+    alive = run.world.alive.numpy().astype(bool)
+    sizes = [len(lib) for a, lib in enumerate(libs.libs) if alive[a]]
+    return {"library_mean": float(np.mean(sizes)) if sizes else 0.0, "library_max": max(sizes, default=0),
+            "library_distinct": len(libs.frequencies(alive))}
+
+
+@registry.register("event", "regions")
+def regions_event(run, kinds: list | None = None):
+    """Wakes agents that entered or left a region or were credited with a delivery (murmind.regions); `kinds` picks
+    among delivered, entered, left."""
+    return run.regions.event_source(tuple(kinds) if kinds is not None else ("delivered", "entered", "left"))
+
+
+@registry.register("event", "object_seen")
+class ObjectSeen:
+    """Wakes agents that hold nothing and now see a free object (nobody holds it) after seeing none, through the
+    object sensor `sensor`; the event carries {"event": event}."""
+
+    def __init__(self, run, sensor: str = "objects", event: str = "object_seen"):
+        self.sensor, self.world, self.event = run.sensors[sensor], run.world, event
+        self.saw = np.zeros(run.world.n, bool)
+
+    def __call__(self, now: float) -> list:
+        s = self.sensor
+        free = ((s.read("id") >= 0) & (s.read("holders") == 0)).any(1)
+        free &= self.world.objects.held.numpy() < 0
+        new = np.flatnonzero(free & ~self.saw)
+        self.saw = free
+        return [(new, {"event": self.event})] if len(new) else []
+
+
+@registry.register("score", "deliveries")
+def deliveries_score(run) -> np.ndarray:
+    """Objects each agent delivered (credited to the holders, murmind.regions)."""
+    return run.regions.deliveries()
+
+
+@registry.register("score", "attribute")
+def attribute_score(run, name: str) -> np.ndarray:
+    """A per-agent attribute or world array, e.g. energy."""
+    return np.asarray(getattr(run.world, name).numpy(), float)
+
+
 # ---- schema reference --------------------------------------------------------------------------
 def reference() -> str:
     """The schema as Markdown tables, generated from the dataclasses above."""
     hints_name = {Spec: "top level", Environment: "environment", FieldSpec: "fields.<name>", Group: "agents[]",
                   Body: "agents[].body", Placement: "agents[].placement", SkillRef: "skill (mapping form)",
-                  Subset: "agents[].subsets[]", Controller: "controller", Skills: "skills", Cognition: "cognition",
-                  Lifecycle: "lifecycle", Metrics: "metrics", Record: "record", Failure: "failures[]", Outputs: "outputs"}
+                  Subset: "agents[].subsets[]", Controller: "controller", ObjectSet: "objects[]",
+                  RegionsSpec: "regions", RegionArea: "regions.areas[]", Skills: "skills", Cognition: "cognition",
+                  Lifecycle: "lifecycle", Libraries: "libraries", Generations: "generations", Metrics: "metrics",
+                  Record: "record", Failure: "failures[]", Checkpoint: "checkpoint", Outputs: "outputs"}
     out = []
     for cls, title in hints_name.items():
         out.append(f"#### {title}\n\n| key | type | default | |\n|---|---|---|---|")

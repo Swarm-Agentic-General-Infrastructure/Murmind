@@ -18,6 +18,14 @@ Kinds and what is registered under them:
     parser     a decision parser for model controllers (murmind.models)
     scene      a scene generator, generator(half_size, ..., seed) -> Scene (murmind.scenes)
     metric     an observer-side measurement for scenario runs, fn(run, **options) -> dict (murmind.scenario)
+    placement  positions for agents or objects, fn(n, [half_size, seed, rng,] **options) -> (n, 2) (murmind.placement)
+    controller a controller factory for scenario files, factory([run,] **options) -> controller (murmind.agents)
+    event      a wake source for model controllers, factory([run,] **options) -> fn(now) -> [(agents, info)]
+               (murmind.cognition.Cognition.add_event_source)
+    latency    a latency model for fast mode, factory(**options) -> model (murmind.inference)
+    operator   a variation operator of per-agent skill libraries (murmind.skilllearn.libraries)
+    selection  a selection rule of per-agent skill libraries, rule(scores, rng, alive) -> parents
+    score      a per-agent score for selection, fn(run, **options) -> (N,) array (murmind.scenario)
 
 Registering:
 
@@ -53,7 +61,7 @@ from importlib.metadata import entry_points
 from typing import Any, Callable
 
 KINDS = ("attribute", "field", "extension", "skill", "sensor", "channel", "backend", "formatter", "parser", "scene",
-         "metric")
+         "metric", "placement", "controller", "event", "latency", "operator", "selection", "score")
 GROUP = "murmind.plugins"
 
 

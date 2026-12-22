@@ -35,6 +35,13 @@ python examples/skill_evolution/skill_evolution.py --urls $(cat urls.txt) --mode
     --distribution clustered --generations 300 --seconds 300 --out runs/evo_clustered
 ```
 
+The same experiment as a scenario file, with the same results: `examples/scenarios/skill_evolution.yaml`.
+
+```
+murmind run examples/scenarios/skill_evolution.yaml --set vars.n=50 vars.half=12.0 vars.seeds=300 duration=60 world.device=cpu --out runs/evo_mock
+murmind sweep examples/scenarios/skill_evolution.yaml --grid vars.distribution=random,power_law,clustered --seeds 3 --out evo.jsonl
+```
+
 Several populations run side by side, one process each, against the same servers: `--distribution random power_law clustered --replicates 3` runs nine, in `<out>/<distribution>_seed<k>/`.
 
 ## Speed

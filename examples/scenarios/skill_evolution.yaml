@@ -1,0 +1,86 @@
+# Skill libraries that evolve over generations (examples/skill_evolution/skill_evolution.py with the mock model).
+# Every robot is controlled by the model and carries its own skill library; between episodes each robot slot
+# gets a parent by tournament on the robots' own deliveries, inherits its library, and the operators vary it.
+#   murmind run examples/scenarios/skill_evolution.yaml --out runs/evo_mock
+#   murmind run examples/scenarios/skill_evolution.yaml --set vars.distribution=clustered generations.count=100
+# For a real model: backends.model: {type: openai, servers: [http://h1:8000/v1], model: Qwen/Qwen3-8B, latency: "fixed:2",
+#   extra_body: {chat_template_kwargs: {enable_thinking: false}}}
+name: skill_evolution
+description: Model-controlled foragers whose own skill libraries are inherited and varied between generations.
+seed: 0
+vars:
+  n: 100
+  half: 25.0
+  seeds: 400
+  distribution: random                # random | clustered | power_law
+  nest: ${max(2.0, 0.8 * sqrt((n - 0.5) / pi) + 0.3)}
+  sense_range: 1.0
+  comm_range: 3.0
+  speed: 0.5
+  base: [explore, search, pick_up, bring_home, go_to_site]
+plugins: [murmind.foraging, skill_evolution_plugin.py]
+world: {half_size: "${half}"}
+agents:
+  - name: robots
+    count: ${n}
+    body: {radius: 0.15, mass: 1.0, k_nearest: 7, sense_radius: "${max(sense_range, min(comm_range, 5.0))}"}
+    placement: {shape: sunflower, spacing: 0.8}
+    skill: stop
+    controller:
+      backend: model
+      formatter: {type: forager, base: "${base}", sense_range: "${sense_range}", comm_range: "${comm_range}"}
+      parser: {type: json, schema: true}
+      max_tokens: 160
+      name: forager
+objects:
+  - name: seeds
+    count: ${seeds}
+    radius: 0.1
+    mass: 2.0
+    friction: 0.08
+    placement: {shape: distribution, name: "${distribution}", clusters: 4, seed: "${seed * 7919 + 1}",
+                keep_out: [[0.0, 0.0], "${nest + 1.0}"], margin: 0.6, min_dist: 0.22}
+regions:
+  - {name: nest, center: [0.0, 0.0], radius: "${nest}", deliver: remove, released: true}
+sensors:
+  - {type: home_vector, home: [0.0, 0.0], beacon_range: "${nest}", home_radius: "${nest}"}
+  - {type: objects, k: 8, max_range: "${sense_range}", rate_hz: 5.0}
+  - {type: range_bearing, dim: 4, k: 4, max_range: "${comm_range}", rate_hz: 5.0}
+backends:
+  model:                              # fast mode: every answer lands 2 simulated seconds after its request
+    type: function
+    fn: {call: "skill_evolution_plugin.py:mock_model", nest_radius: "${nest}", half_size: "${half}"}
+    max_concurrency: 8
+    model: mock
+    latency: "fixed:2"
+cognition:
+  heartbeat: 60.0
+  cooldown: 1.0
+  neighbor_change: 1073741824         # no wake on encounters
+  channel: {range: "${comm_range}"}
+  max_speed: ${speed / 0.8}
+  observe_sensors: [home, objects]
+  skill_defaults: {search: {sense: "${sense_range}", min_home: "${nest}"}, pick_up: {sense: "${sense_range}", min_home: "${nest}"}}
+  events:
+    - {type: regions, kinds: [delivered]}
+    - {type: object_seen, sensor: objects, event: seed_seen}
+  log: {observations: false, meta: {scene: {task: foraging, distribution: "${distribution}", n: "${n}", seeds: "${seeds}"}}}
+libraries:
+  base: ${base}
+  max_skills: 8
+  memory: 2
+  operators: [{type: forget, after: 3}, {type: summarize, p: 0.1}, {type: chain, p: 0.1}]
+  selection: {type: tournament, k: 3}
+  score: deliveries                   # each robot's own deliveries in the episode
+  tree: skills.jsonl
+generations:
+  count: 20
+  seed: seed * 100000 + generation    # fresh seed positions every generation
+hooks:
+  - {call: "skill_evolution_plugin.py:PickupNotes", every: 0.24}
+duration: 120
+metrics:
+  every: 10.0
+  log: [{type: deliveries, region: nest, objects: seeds, types: [1]}, holding, libraries]
+  summary: {delivered: last, delivered_fraction: last, delivered_per_min: last, per_robot_per_min: last,
+            time_to_50: {metric: time_to_half}, heavy_delivered: {metric: delivered_type1}, carrying: mean}

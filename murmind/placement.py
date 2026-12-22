@@ -6,7 +6,7 @@
 `scatter` is a Poisson cluster process (Thomas process) with one knob: `clustering` in [0, 1] is the
 share of the points that lie in clusters; the rest are uniform. 0 is uniform (complete spatial
 randomness), 1 puts every point into `clusters` Gaussian piles of standard deviation `spread`.
-`distribution` gives the three seed distributions of Hecker and Moses (2015, the CPFA): "random"
+`sunflower` packs points in a disc (e.g. robots in a nest). `distribution` gives the three seed distributions of Hecker and Moses (2015, the CPFA): "random"
 (uniform), "clustered" (`clusters` large dense piles, default 4) and "power_law" (pile sizes 1, 4,
 16, 64, ... with the same number of seeds in every size class: many single seeds, a few large
 piles). `from_density` draws points from any density over a grid, for example the capacity of
@@ -19,6 +19,8 @@ and, with `min_dist`, at least that far apart (so objects do not start overlappi
 from __future__ import annotations
 
 import numpy as np
+
+from murmind import registry
 
 
 def _ok(p: np.ndarray, half: float, margin: float, keep_out) -> np.ndarray:
@@ -189,3 +191,15 @@ def distribution(name: str, n: int, half_size: float, seed: int = 0, clusters: i
     else:
         raise ValueError(f"unknown distribution {name!r}; one of {DISTRIBUTIONS}")
     return piles(n, half_size, sizes, seed=seed, spacing=spacing, **kw)
+
+
+def sunflower(n: int, spacing: float = 0.8, center=(0.0, 0.0)) -> np.ndarray:
+    """n positions packed in a disc (sunflower spiral), about `spacing` apart."""
+    k = np.arange(n) + 0.5
+    r = spacing * np.sqrt(k / np.pi)
+    a = k * np.pi * (3.0 - np.sqrt(5.0))
+    return np.c_[center[0] + r * np.cos(a), center[1] + r * np.sin(a)].astype(np.float32)
+
+
+for _f in (scatter, distribution, random_field, piles, sunflower):
+    registry.register("placement", _f.__name__, _f, description=(_f.__doc__ or "").strip().split("\n")[0])

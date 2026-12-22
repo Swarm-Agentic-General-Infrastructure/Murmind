@@ -25,6 +25,12 @@ python examples/foraging/foraging.py --controllers model --n 100 --seconds 300
 python examples/foraging/foraging.py --set comm_range=10 heavy_fraction=0.2 carriers=2 --record foraging.mrec
 ```
 
+The same task as a scenario file (`examples/scenarios/foraging.yaml`: seeds, nest, sensors and metrics declared, the controllers of `rules.py` in a hook):
+
+```
+murmind run examples/scenarios/foraging.yaml --set vars.controller=fidelity vars.distribution=clustered --out runs/foraging
+```
+
 The same task from the benchmark runner:
 
 ```

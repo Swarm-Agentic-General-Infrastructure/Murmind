@@ -52,7 +52,7 @@ from typing import Callable
 
 import numpy as np
 
-from murmind import skillkit
+from murmind import registry, skillkit
 from murmind.skilllearn.evidence import Evidence, default_success, from_rows
 from murmind.skilllearn.proposals import SkillProposal, validate
 from murmind.skilllearn.summarizers import PresetMiner, SequenceMiner, _units, chain
@@ -561,3 +561,8 @@ class SkillLibraries:
             if f:
                 f.close()
         self._log = self._tree = None
+
+
+for _k, _o in (("operator", Summarize), ("operator", Chain), ("operator", Forget), ("selection", Tournament),
+               ("selection", Truncation)):
+    registry.register(_k, _o.__name__.lower(), _o, description=(_o.__doc__ or "").strip().split("\n")[0])
