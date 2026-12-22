@@ -9,7 +9,10 @@ The viewer shows world coordinates in meters with y up (logged as (x, -y), since
 views point y down). Entities: `arena` (floor), `obstacles`, `field/<name>` (heat map),
 `swarm/agents` (one point per alive agent; its instance id is the agent id, and every recorded
 per-agent value is attached, so selecting a point shows them), `swarm/heading`, and
-`swarm/captions` (latest skill call or message of model agents, from a DecisionLog).
+`swarm/captions` (latest skill call or message of model agents, from a DecisionLog). A recording
+with objects and regions adds `objects/discs` and `objects/boxes` (carried ones in their own
+color; instance id = object slot), `regions` and, per delivering region, the time series
+`delivered/<name>`.
 
 LiveViewer streams a running World the same way, as an observer with an integer `every`, so the
 steps in between still run as CUDA graphs:
@@ -25,7 +28,9 @@ from pathlib import Path
 import numpy as np
 
 from murmind.recording import Recording
-from murmind.viz.color import ColorRule, colormap
+from murmind.viz.color import CATEGORICAL, ColorRule, colormap, hex_rgb
+
+CARRIED = hex_rgb("#ff6056")
 
 
 def _rr():
@@ -61,6 +66,7 @@ class _Logger:
         self.captions = captions or {}
         self._cap_t = {a: np.array([x[0] for x in v]) for a, v in self.captions.items()}
         self._active = None
+        self._boxes = False
         self._field_lut = colormap("food")
         self._field_range: dict = {}
         h = half_size
@@ -89,6 +95,47 @@ class _Logger:
         rr.log(f"field/{name}", rr.Transform3D(translation=[origin[0], -top, 0], scale=[cell, cell, 1]))
         rr.log(f"field/{name}", rr.Image(img, draw_order=-8))
 
+    def regions(self, regions: list[dict]) -> None:
+        rr = self.rr
+        col = [[160, 134, 96]]
+        discs = [r for r in regions if r["shape"] != "box"]
+        boxes = [r for r in regions if r["shape"] == "box"]
+        if discs:
+            rr.log("regions/discs", rr.Ellipses2D(centers=_flip(np.array([r["center"] for r in discs])),
+                                                  half_sizes=[[r["radius"]] * 2 for r in discs], colors=col,
+                                                  labels=[r["name"] for r in discs], draw_order=-6), static=True)
+        if boxes:
+            b = np.array([r["box"] for r in boxes], np.float32)
+            rr.log("regions/boxes", rr.Boxes2D(mins=np.c_[b[:, 0], -b[:, 3]], sizes=b[:, 2:] - b[:, :2], colors=col,
+                                               labels=[r["name"] for r in boxes], draw_order=-6), static=True)
+
+    def objects(self, fr: dict, regions: list[dict]) -> None:
+        rr = self.rr
+        if "obj_pos" in fr:
+            on = fr["obj_alive"].astype(bool)
+            held = fr["obj_holders"] > 0
+            col = CATEGORICAL[(fr["obj_type"].astype(np.int64) + 5) % len(CATEGORICAL)]
+            col[held] = CARRIED
+            size = fr["obj_size"].astype(np.float32)
+            box = fr["obj_shape"] == 1
+            d, b = np.flatnonzero(on & ~box), np.flatnonzero(on & box)
+            rr.log("objects/discs", rr.Points2D(_flip(fr["obj_pos"][d]), radii=size[d, 0], colors=col[d], draw_order=5),
+                   rr.AnyValues(object=d.astype(np.int64), holders=fr["obj_holders"][d].astype(np.int64)))
+            if len(b) or self._boxes:
+                a = fr["obj_angle"][b].astype(np.float32)
+                c, s = np.cos(a), np.sin(a)
+                corners = np.array([[-1, -1], [1, -1], [1, 1], [-1, 1], [-1, -1]], np.float32)
+                loc = corners[None] * size[b, None, :]
+                pts = fr["obj_pos"][b, None, :] + np.stack([loc[..., 0] * c[:, None] - loc[..., 1] * s[:, None],
+                                                           loc[..., 0] * s[:, None] + loc[..., 1] * c[:, None]], -1)
+                pts[..., 1] *= -1
+                rr.log("objects/boxes", rr.LineStrips2D(list(pts), colors=col[b], draw_order=5))
+                self._boxes = len(b) > 0
+        if "region_count" in fr:
+            for k, r in enumerate(regions):
+                if r.get("deliver"):
+                    rr.log(f"delivered/{r['name']}", rr.Scalars(float(fr["region_count"][k])))
+
     def frame(self, rec, fr: dict, t: float, extra_values: bool = True) -> None:
         rr = self.rr
         rr.set_time("sim_time", duration=float(t))
@@ -99,8 +146,9 @@ class _Logger:
         col = np.asarray(self.color(rec, fr, idx), np.uint8)
         values = {}
         if extra_values:
+            per_agent = rec.agent_fields() if hasattr(rec, "agent_fields") else fr
             for k, v in fr.items():
-                if k in ("pos", "time") or np.ndim(v) == 0:
+                if k in ("pos", "time") or np.ndim(v) == 0 or k not in per_agent:
                     continue
                 v = np.asarray(v)[idx]
                 if v.ndim == 1:
@@ -129,11 +177,12 @@ class _Logger:
 
 def replay(recording: str | Path | Recording, color: str = "cluster", every: int = 1, start: float | None = None,
            end: float | None = None, field: str | None = None, captions: str | Path | None = None, save: str | Path | None = None,
-           heading: bool = True, spawn: bool = True, values: bool = True) -> None:
+           heading: bool = True, spawn: bool = True, values: bool = True, objects: bool = True, regions: bool = True) -> None:
     """Send a recording to the Rerun viewer (spawned as a desktop app), or to a .rrd file with `save`.
 
     color: as ColorRule. field: name of a field snapshot in the recording. captions: a DecisionLog file.
     values: attach every recorded per-agent value to the points (shown when an agent is selected).
+    objects, regions: show the recorded objects, regions and delivery counts.
     """
     rr = _rr()
     rec = recording if isinstance(recording, Recording) else Recording(recording)
@@ -146,12 +195,16 @@ def replay(recording: str | Path | Recording, color: str = "cluster", every: int
     from murmind.viz.render import read_decisions
     log = _Logger(rr, rec.half_size, rec.static["radius"], ColorRule(color), heading, rec.boxes,
                   read_decisions(captions) if captions else None)
+    if regions and rec.regions:
+        log.regions(rec.regions)
     times = rec.times()
     for i, fr in enumerate(rec):
         t = float(times[i])
         if i % every or (start is not None and t < start) or (end is not None and t > end):
             continue
         log.frame(rec, fr, t, values)
+        if objects:
+            log.objects(fr, rec.regions if regions else [])
         if len(rec.boxes):
             log.obstacles(rec.box_active_at(t))
         if field:

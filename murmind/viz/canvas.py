@@ -104,6 +104,30 @@ class Canvas:
         self._stamp((x0[:, None] + (x1 - x0)[:, None] * t).ravel(), (y0[:, None] + (y1 - y0)[:, None] * t).ravel(),
                     0.5 * width_px * self.ss, np.repeat(rgb, m, 0), alpha)
 
+    def boxes(self, xy: np.ndarray, angle: np.ndarray, half: np.ndarray, rgb, min_px: float = 1.0, alpha=None) -> None:
+        """Filled oriented boxes: centers (n, 2), angles (n,) and half extents (n, 2) in meters, each side at least
+        min_px output pixels; filled with a grid of small discs one pixel apart."""
+        n = len(xy)
+        if not n:
+            return
+        px, py = self.to_px(xy)
+        hw = np.maximum(np.asarray(half, np.float64) * self.scale, 0.5 * min_px * self.ss) - 0.5
+        step = 1.0
+        nx, ny = np.ceil(2 * hw[:, 0] / step).astype(int) + 1, np.ceil(2 * hw[:, 1] / step).astype(int) + 1
+        c, s = np.cos(angle), np.sin(angle)
+        rgb = np.broadcast_to(np.asarray(rgb, np.uint8), (n, 3))
+        if alpha is not None:
+            alpha = np.broadcast_to(np.asarray(alpha, np.float32), (n,))
+        for gx, gy in np.unique(np.c_[nx, ny], axis=0):
+            sel = np.flatnonzero((nx == gx) & (ny == gy))
+            u, v = np.meshgrid(np.linspace(-1, 1, gx), np.linspace(-1, 1, gy))
+            u, v = u.ravel()[None] * hw[sel, :1], v.ravel()[None] * hw[sel, 1:]
+            ox = u * c[sel, None] - v * s[sel, None]
+            oy = -(u * s[sel, None] + v * c[sel, None])  # pixel y points down
+            k = u.shape[1]
+            self._stamp((px[sel, None] + ox).ravel(), (py[sel, None] + oy).ravel(), 1.0, np.repeat(rgb[sel], k, 0),
+                        None if alpha is None else np.repeat(alpha[sel], k))
+
     def rects(self, boxes: np.ndarray, rgb, alpha: float | None = None) -> None:
         """Axis-aligned boxes (n, 4) = xmin, ymin, xmax, ymax in meters."""
         for b in np.asarray(boxes, np.float64).reshape(-1, 4):

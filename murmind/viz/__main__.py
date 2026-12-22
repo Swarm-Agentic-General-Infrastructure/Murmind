@@ -3,6 +3,7 @@
     python -m murmind.viz render run.mrec --out run.mp4 [--color cluster] [--trails 10] [--every 10]
     python -m murmind.viz render a.mrec --compare b.mrec --titles uniform patches --out cmp.gif
     python -m murmind.viz render run.mrec --out t30.png --at 30          # one frame
+    python -m murmind.viz render forage.mrec --out f.gif --every 25 --trail-seconds 5 --pulses sent_at
     python -m murmind.viz replay run.mrec [--save run.rrd]               # Rerun desktop viewer
     python -m murmind.viz info run.mrec                                  # what a recording holds
 """
@@ -23,7 +24,8 @@ def _field(arg: str | None):
 
 def cmd_render(a) -> None:
     from murmind.viz.color import ColorRule
-    from murmind.viz.render import Camera, Captions, FieldLayer, Follow, FovWedge, Keyframes, Panel, Rays, Renderer, Rings
+    from murmind.viz.render import (Camera, Captions, FieldLayer, Follow, FovWedge, Keyframes, Objects, Panel, Pulses, Rays,
+                                    Regions, Renderer, Rings, Trails)
 
     recs = [a.recording, *(a.compare or [])]
     titles = a.titles or ([Path(r).stem for r in recs] if len(recs) > 1 else [None])
@@ -38,6 +40,8 @@ def cmd_render(a) -> None:
             extra.append(Rings([a.follow]))
         elif a.agents and not a.rays and not a.wedge:
             extra.append(Rings(a.agents))
+        if a.pulses:
+            extra.append(Pulses(a.pulses, hold=a.pulse_hold, radius=a.pulse_radius))
         if a.captions:
             extra.append(Captions(a.captions, max_items=a.max_captions))
         cam = Camera()
@@ -47,8 +51,11 @@ def cmd_render(a) -> None:
             cam = Keyframes(np.asarray(a.keys, float).reshape(-1, 4))
         field = FieldLayer(_field(a.field), cmap=a.field_cmap) if a.field else None
         color = ColorRule(a.color, vmin=a.vmin, vmax=a.vmax, cmap=a.cmap, range_from=panels[0].color if panels else None)
-        panels.append(Panel(r, color=color, trails=a.trails, field=field, heading=a.heading, camera=cam, title=title,
-                            extra=extra))
+        trails = Trails(seconds=a.trail_seconds) if a.trail_seconds else a.trails
+        objects = not a.no_objects and Objects(a.object_color, carried=None if a.carried_color == "none" else a.carried_color)
+        regions = not a.no_regions and Regions()
+        panels.append(Panel(r, color=color, trails=trails, field=field, heading=a.heading, camera=cam, title=title,
+                            extra=extra, objects=objects, regions=regions))
     size = (a.size, a.height or a.size)
     rd = Renderer(panels, size=size, title=a.title, hud=not a.no_hud)
     out = Path(a.out)
@@ -71,7 +78,7 @@ def cmd_replay(a) -> None:
     from murmind.viz.replay import replay
 
     replay(a.recording, color=a.color, every=a.every, start=a.start, end=a.end, field=a.field, captions=a.captions,
-           save=a.save, heading=not a.no_heading)
+           save=a.save, heading=not a.no_heading, objects=not a.no_objects, regions=not a.no_regions)
     print("wrote" if a.save else "sent to the viewer", a.save or "")
 
 
@@ -87,6 +94,11 @@ def cmd_info(a) -> None:
         print(f"  {k:24s} {fr[k].dtype}  {fr[k].shape[1:]}")
     for k, m in rec.maps.items():
         print(f"  map {k:20s} grid {m['shape']} cell {m['cell']}")
+    if rec.n_objects:
+        print(f"  {rec.n_objects} object slots (obj_* fields)")
+    for r in rec.regions:
+        geom = f"box {r['box']}" if r["shape"] == "box" else f"disc at {r['center']} radius {r['radius']:g}"
+        print(f"  region {r['name']}: {geom}" + (f", delivers ({r['deliver']})" if r.get("deliver") else ""))
     traits = rec.meta.get("info", {}).get("traits")
     if traits:
         print("  traits (params columns):", ", ".join(traits))
@@ -130,6 +142,14 @@ def main() -> None:
     r.add_argument("--wedge", type=float, nargs=2, metavar=("FOV_DEG", "RANGE"), help="camera field of view of --agents")
     r.add_argument("--captions", help="DecisionLog file: show the latest skill call or message of model agents")
     r.add_argument("--max-captions", type=int, default=6)
+    r.add_argument("--trail-seconds", type=float, help="trails over this much simulated time, whatever --every")
+    r.add_argument("--no-objects", action="store_true", help="do not draw recorded objects")
+    r.add_argument("--object-color", default="type", help="type or #rrggbb")
+    r.add_argument("--carried-color", default="#ff6056", help="objects held by agents (none: as the others)")
+    r.add_argument("--no-regions", action="store_true", help="do not draw recorded regions")
+    r.add_argument("--pulses", help="recorded per-agent time of an event (e.g. a message sent): a ring after it")
+    r.add_argument("--pulse-hold", type=float, default=2.0, help="seconds a pulse ring shows")
+    r.add_argument("--pulse-radius", type=float, default=3.0, help="radius the ring grows to [m]")
     r.set_defaults(fn=cmd_render)
 
     p = sub.add_parser("replay", help="open the recording in the Rerun desktop viewer")
@@ -142,6 +162,8 @@ def main() -> None:
     p.add_argument("--captions", help="DecisionLog file")
     p.add_argument("--save", help="write a .rrd file instead of opening the viewer")
     p.add_argument("--no-heading", action="store_true")
+    p.add_argument("--no-objects", action="store_true")
+    p.add_argument("--no-regions", action="store_true")
     p.set_defaults(fn=cmd_replay)
 
     i = sub.add_parser("info", help="what a recording holds")

@@ -11,9 +11,9 @@ rerun-sdk. Photoreal renders go through the OpenUSD export (murmind.export) and 
 
 from murmind.viz.canvas import Canvas, View
 from murmind.viz.color import ClusterTracker, ColorRule, Legend, colormap
-from murmind.viz.render import (Agents, Camera, Captions, FieldLayer, Floor, Follow, FovWedge, Keyframes, Layer, Obstacles,
-                                Panel, Rays, Renderer, Rings, Style, Trails, read_decisions, render)
+from murmind.viz.render import (Agents, Camera, Captions, FieldLayer, Floor, Follow, FovWedge, Keyframes, Layer, Objects,
+                                Obstacles, Panel, Pulses, Rays, Regions, Renderer, Rings, Style, Trails, read_decisions, render)
 
 __all__ = ["Agents", "Camera", "Canvas", "Captions", "ClusterTracker", "ColorRule", "FieldLayer", "Floor", "Follow", "FovWedge",
-           "Keyframes", "Layer", "Legend", "Obstacles", "Panel", "Rays", "Renderer", "Rings", "Style", "Trails", "View",
-           "colormap", "read_decisions", "render"]
+           "Keyframes", "Layer", "Legend", "Objects", "Obstacles", "Panel", "Pulses", "Rays", "Regions", "Renderer", "Rings",
+           "Style", "Trails", "View", "colormap", "read_decisions", "render"]

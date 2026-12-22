@@ -9,6 +9,10 @@ simulated time, adds titles, the time and the legends, and writes PNG frames, an
     render("run.mrec", "run.mp4", color="cluster", trails=10)                  # one call
     Renderer([Panel(a, title="uniform"), Panel(b, title="patches")]).render("cmp.gif", every=5)
 
+A recording of a world with objects or regions (murmind.objects, murmind.regions) also shows
+them: the regions under everything else, the objects over the agents (those being carried in
+their own color), and the objects delivered to each region next to the time.
+
 A layer is any object with `draw(ctx)` (and optionally `reset()` and `legend`); ctx carries the
 recording, the frame's fields, the canvas, the agents drawn and their colors, so new per-entity
 layers (objects, messages, ...) are small classes.
@@ -29,7 +33,7 @@ from PIL import Image, ImageDraw, ImageFont
 
 from murmind.recording import Recording
 from murmind.viz.canvas import Canvas, View
-from murmind.viz.color import ColorRule, Legend, colormap, hex_rgb
+from murmind.viz.color import CATEGORICAL, ColorRule, Legend, as_rgb, colormap, hex_rgb
 
 _FONTS = ("DejaVuSans.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", "/System/Library/Fonts/Supplemental/Arial.ttf",
           "/Library/Fonts/Arial.ttf", "C:/Windows/Fonts/arial.ttf")
@@ -203,32 +207,58 @@ class Obstacles(Layer):
 
 
 class Trails(Layer):
-    """The path of each agent over the last `length` frames drawn, fading out, in the agent's color."""
+    """The path of each agent over the last `length` frames drawn, fading out, in the agent's color.
 
-    def __init__(self, length: int = 10, width: float = 1.0, fade: float = 0.8, jump: float | None = None):
+    seconds: instead, the path over the last `seconds` of simulated time, read from the recording
+    at `points` positions whatever frames are drawn (smooth trails in a time-lapse).
+    """
+
+    def __init__(self, length: int = 10, width: float = 1.0, fade: float = 0.8, jump: float | None = None,
+                 seconds: float | None = None, points: int = 12):
         self.length, self.width, self.fade, self.jump = length, width, fade, jump
+        self.seconds, self.points = seconds, points
         self.hist: deque = deque(maxlen=length + 1)
+        self._past: dict = {}
 
     def reset(self):
         self.hist.clear()
+        self._past.clear()
+
+    def _recorded(self, ctx) -> list:
+        """(xy, alive) at recorded frames over the last `seconds`, oldest first, ending with this frame."""
+        rec, fps = ctx.rec, ctx.rec.fps
+        stride = max(1, int(round(self.seconds * fps / self.points)))
+        ks = list(range(ctx.index, max(ctx.index - int(round(self.seconds * fps)), 0) - 1, -stride))[::-1]
+        past = {}
+        for k in ks[:-1]:
+            if k not in self._past:
+                fr = rec.frame(k)
+                self._past[k] = (_xy(fr), _alive(fr, rec.n_agents))
+            past[k] = self._past[k]
+        self._past = past
+        return [past[k] for k in ks[:-1]] + [(_xy(ctx.frame), ctx.alive)]
 
     def draw(self, ctx):
         xy, alive = _xy(ctx.frame), ctx.alive
-        self.hist.append((xy, alive))
-        if len(self.hist) < 2:
+        if self.seconds is None:
+            self.hist.append((xy, alive))
+            hs, length = list(self.hist), self.length
+        else:
+            hs = self._recorded(ctx)
+            length = max(1, len(hs) - 1)
+        if len(hs) < 2:
             return
         n = len(xy)
         col = np.zeros((n, 3), np.uint8)
         col[ctx.idx] = ctx.colors
         jump = self.jump or 0.2 * ctx.rec.half_size
-        hs = list(self.hist)
         q0, q1, c, al = [], [], [], []
         for k in range(len(hs) - 1):  # oldest first, so newer pieces cover older ones
             (p0, a0), (p1, a1) = hs[k], hs[k + 1]
             ok = a0 & a1 & alive & (np.hypot(*(p1 - p0).T) < jump)
             ok[ok] &= ctx.canvas.visible(p1[ok], margin_m=jump)
             s = np.flatnonzero(ok)
-            age = (len(hs) - 1 - k) / self.length
+            age = (len(hs) - 1 - k) / length
             q0.append(p0[s]), q1.append(p1[s]), c.append(col[s])
             al.append(np.full(len(s), self.fade * (1 - age) ** 1.5 + 0.05, np.float32))
         ctx.canvas.segments(np.concatenate(q0), np.concatenate(q1), np.concatenate(c), self.width, alpha=np.concatenate(al))
@@ -258,6 +288,113 @@ def _ring(canvas: Canvas, xy: np.ndarray, r_m: np.ndarray, rgb, width=1.0, alpha
     p0, p1 = p[:, :-1].reshape(-1, 2), p[:, 1:].reshape(-1, 2)
     rgb = np.repeat(np.broadcast_to(np.asarray(rgb, np.uint8), (len(xy), 3)), n, 0)
     canvas.segments(p0, p1, rgb, width, alpha=alpha)
+
+
+class Objects(Layer):
+    """Objects of the recording (murmind.objects): discs and oriented boxes of their recorded size.
+
+    color: "type" (a color per object type), or one color for all. carried: the color of objects
+    that agents hold (None: as the others); they are drawn last. min_px: the smallest disc radius
+    (or box side) in output pixels. A recording without objects shows none.
+    """
+
+    def __init__(self, color="type", carried="#ff6056", min_px: float = 1.2, labels: dict | None = None):
+        self.by = color
+        self.color = None if isinstance(color, str) and color == "type" else as_rgb(color)
+        self.carried = None if carried is None else as_rgb(carried)
+        self.min_px, self.labels = min_px, labels or {}
+        self._types: list = []
+        self.legend = None
+
+    def draw(self, ctx):
+        fr = ctx.frame
+        if "obj_pos" not in fr:
+            return
+        xy = fr["obj_pos"].astype(np.float64)
+        size = fr["obj_size"].astype(np.float64)
+        on = fr["obj_alive"].astype(bool)
+        on[on] &= ctx.canvas.visible(xy[on], margin_m=float(size.max()) if len(size) else 0.0)
+        i = np.flatnonzero(on)
+        held = fr["obj_holders"][i] > 0
+        if self.color is None:
+            ty = fr["obj_type"][i].astype(np.int64)
+            for x in np.unique(ty):
+                if int(x) not in self._types:
+                    self._types.append(int(x))
+            self._types.sort()
+            pal = {t: CATEGORICAL[(k + 5) % len(CATEGORICAL)] for k, t in enumerate(self._types)}
+            col = np.empty((len(i), 3), np.uint8)
+            for t in np.unique(ty):
+                col[ty == t] = pal[int(t)]
+            entries = [(f"object {self.labels.get(t, t)}" if len(pal) > 1 else "object", rgb) for t, rgb in pal.items()]
+        else:
+            col = np.broadcast_to(self.color, (len(i), 3)).copy()
+            entries = [("object", self.color)]
+        if self.carried is not None:
+            col[held] = self.carried
+            entries.append(("carried", self.carried))
+        self.legend = Legend("", entries)
+        order = np.argsort(held, kind="stable")  # carried ones on top
+        i, col = i[order], col[order]
+        box = fr["obj_shape"][i] == 1
+        d = ~box
+        ctx.canvas.discs(xy[i[d]], size[i[d], 0], col[d], min_px=self.min_px)
+        if box.any():
+            b = i[box]
+            ctx.canvas.boxes(xy[b], fr["obj_angle"][b].astype(np.float64), size[b], col[box], min_px=2 * self.min_px)
+
+
+class Regions(Layer):
+    """Regions of the recording (murmind.regions), e.g. a nest: discs and boxes, faintly filled and outlined.
+    A recording without regions shows none."""
+
+    def __init__(self, color="#a08660", fill_alpha: float = 0.18, outline: float = 1.0):
+        self.color, self.fill_alpha, self.outline = as_rgb(color), fill_alpha, outline
+
+    def key(self, ctx):
+        return ("regions", tuple(self.color), self.fill_alpha, self.outline)
+
+    def draw(self, ctx):
+        cv = ctx.canvas
+        for r in ctx.rec.regions:
+            if r["shape"] == "box":
+                x0, y0, x1, y1 = r["box"]
+                cv.rects(np.array([r["box"]]), self.color, alpha=self.fill_alpha)
+                if self.outline:
+                    c = np.array([[x0, y0], [x1, y0], [x1, y1], [x0, y1]], np.float64)
+                    cv.segments(c, np.roll(c, -1, 0), self.color, self.outline)
+            else:
+                xy, rad = np.array([r["center"]], np.float64), float(r["radius"])
+                cv.discs(xy, rad, self.color, min_px=0.0, alpha=self.fill_alpha)
+                if self.outline:
+                    n = int(np.clip(rad * cv.scale / 3, 24, 256))
+                    _ring(cv, xy, np.array([rad]), self.color, self.outline, n=n)
+
+
+class Pulses(Layer):
+    """A ring that grows and fades around agents just after an event, e.g. sending a message.
+
+    field: a recorded per-agent field with the simulated time of each agent's latest event (e.g.
+    Recorder(extra={"sent_at": (fn, np.float32)})). The ring shows for `hold` seconds after the
+    event and grows to `radius` meters (e.g. the radio range). A recording without the field shows none.
+    """
+
+    def __init__(self, field: str, hold: float = 2.0, radius: float = 3.0, color="#58c4f5", width: float = 1.0,
+                 alpha: float = 0.9):
+        self.field, self.hold, self.radius, self.width, self.alpha = field, hold, radius, width, alpha
+        self.color = as_rgb(color)
+
+    def draw(self, ctx):
+        if self.field not in ctx.frame:
+            return
+        age = ctx.t - ctx.frame[self.field].astype(np.float64)
+        a = np.flatnonzero(ctx.alive & (age >= 0) & (age < self.hold))
+        if not len(a):
+            return
+        u = age[a] / self.hold
+        n = 32
+        _ring(ctx.canvas, _xy(ctx.frame)[a], self.radius * (0.4 + 0.6 * np.sqrt(u)), self.color, self.width,
+              alpha=np.repeat(self.alpha * (1.0 - 0.8 * u), n), n=n)
 
 
 class Rings(Layer):
@@ -461,13 +598,15 @@ class Panel:
     """One recording seen through a camera, drawn with a stack of layers.
 
     color: a ColorRule or its `by` string (see ColorRule). Without `layers` the default stack is
-    Floor, FieldLayer(field) if given, Obstacles, Trails(trails) if trails > 0, Agents(heading),
-    and then `extra` layers (rays, captions, ...).
+    Floor, FieldLayer(field) if given, Regions if recorded, Obstacles, Trails(trails) if trails > 0,
+    Agents(heading), Objects if recorded, and then `extra` layers (rays, captions, ...). objects,
+    regions: True for the default layer, a layer to use instead, or False for none.
     """
 
     def __init__(self, rec: str | Path | Recording, color: str | ColorRule = "cluster", layers: list | None = None,
                  camera: Camera | None = None, title: str | None = None, trails: int = 0, field=None,
-                 heading: bool = False, extra: list | None = None, style: Style | None = None):
+                 heading: bool = False, extra: list | None = None, style: Style | None = None,
+                 objects: bool | Layer = True, regions: bool | Layer = True):
         self.rec = rec if isinstance(rec, Recording) else Recording(rec)
         self.color = color if isinstance(color, ColorRule) else ColorRule(color)
         self.style = style or Style()
@@ -475,10 +614,14 @@ class Panel:
             layers = [Floor()]
             if field is not None:
                 layers.append(field if isinstance(field, Layer) else FieldLayer(field))
+            if regions and self.rec.regions:
+                layers.append(regions if isinstance(regions, Layer) else Regions())
             layers.append(Obstacles())
             if trails:
-                layers.append(Trails(trails))
+                layers.append(trails if isinstance(trails, Layer) else Trails(trails))
             layers.append(Agents(heading=heading))
+            if objects and self.rec.n_objects:
+                layers.append(objects if isinstance(objects, Layer) else Objects())
         self.layers = layers + list(extra or [])
         self.camera = camera or Camera()
         self.title = title
@@ -548,6 +691,14 @@ class Panel:
         return out + [layer.legend for layer in self.layers if getattr(layer, "legend", None) is not None]
 
 
+def delivered_text(rec: Recording, frame: dict) -> str:
+    """"   delivered: N" (one delivering region) or "   delivered: nest N, depot M" from a recorded frame."""
+    got = [(r["name"], int(frame["region_count"][k])) for k, r in enumerate(rec.regions) if r.get("deliver")]
+    if not got:
+        return ""
+    return f"   delivered: {got[0][1]:,}" if len(got) == 1 else "   delivered: " + ", ".join(f"{n} {c:,}" for n, c in got)
+
+
 def fmt_time(t: float) -> str:
     if t < 120:
         return f"t = {t:.1f} s"
@@ -607,6 +758,8 @@ class Renderer:
                 line += "   (real time)" if abs(sp - 1) < 0.15 else f"   ({sp:.3g}x)"
             if "alive" in ctx.frame:
                 line += f"   {int(ctx.alive.sum()):,} alive"
+            if "region_count" in ctx.frame:
+                line += delivered_text(p.rec, ctx.frame)
             y = self.top + self.ph + round(20 * u)
             d.text((x, y), line, font=self.f_text, fill=self.style.muted, anchor="ls")
             lx = x
@@ -668,10 +821,11 @@ class Renderer:
 
 def render(recordings, out: str | Path, color: str = "cluster", trails: int = 0, every: int = 1, size: int = 720,
            titles=None, field=None, heading: bool = False, camera: Camera | None = None, extra=None,
-           title: str | None = None, **kw) -> Path:
+           title: str | None = None, objects: bool | Layer = True, regions: bool | Layer = True, **kw) -> Path:
     """Render one recording, or several side by side, to out (.mp4, .gif or a directory of PNGs)."""
     recs = [recordings] if isinstance(recordings, (str, Path, Recording)) else list(recordings)
     titles = titles or [None] * len(recs)
     panels = [Panel(r, color=color, trails=trails, field=field, heading=heading, title=tt,
-                    camera=camera if len(recs) == 1 else None, extra=extra) for r, tt in zip(recs, titles)]
+                    camera=camera if len(recs) == 1 else None, extra=extra, objects=objects, regions=regions)
+              for r, tt in zip(recs, titles)]
     return Renderer(panels, size=size, title=title).render(out, every=every, **kw)

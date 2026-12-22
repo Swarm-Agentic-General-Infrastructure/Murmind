@@ -22,6 +22,8 @@ World fields (murmind.fields) are recorded as snapshots with `maps=("resource",)
 
 A world with objects (murmind.objects) also records OBJECT_FIELDS, arrays over the object slots
 (M = the capacity when the recording starts, "n_objects" in meta.json), in the same chunks.
+A world with regions (murmind.regions) records them in meta.json ("regions": name, disc or box,
+delivery mode) and per frame the objects delivered to each so far ("region_count", (R,)).
 """
 
 from __future__ import annotations
@@ -57,8 +59,13 @@ OBJECT_FIELDS = {
     "obj_size": (np.float16, (2,)),  # disc: (radius, radius); box: half extents
     "obj_type": (np.int16, ()),
 }
+REGION_FIELDS = {"region_count": (np.int32, ())}  # per region: objects delivered so far
 DEFAULT_FIELDS = ("pos", "vel", "yaw", "skill", "status")  # plus the attributes with record=True
 STATIC = ("radius", "mass", "type_id", "sense_radius", "k_nearest")
+
+
+def _is_regions(ext) -> bool:
+    return type(ext).__name__ == "Regions" and type(ext).__module__ == "murmind.regions"
 
 
 def _npy_bytes(a: np.ndarray) -> bytes:
@@ -82,11 +89,12 @@ class Recorder:
 
     def __init__(self, world, path: str | Path, fps: float = 25.0, fields=None,
                  chunk_frames: int = 64, info: dict | None = None, extra: dict | None = None,
-                 maps=(), map_every: int = 1, objects: bool = True):
+                 maps=(), map_every: int = 1, objects: bool = True, regions: bool = True):
         """fields: built-in fields and attribute names; default DEFAULT_FIELDS and the attributes with record=True.
         extra: additional per-agent fields, name -> (callable returning an (N, ...) array, dtype).
         maps: names of world fields to snapshot (float16) every `map_every` frames.
-        objects: record the world's objects, if it has any (add them, or reserve their capacity, before recording)."""
+        objects: record the world's objects, if it has any (add them, or reserve their capacity, before recording).
+        regions: record the world's regions (murmind.regions), if it uses them, and their delivery counts."""
         attrs = getattr(world, "attr", {})
         if fields is None:
             fields = DEFAULT_FIELDS + tuple(k for k in attrs if attrs.specs[k].record and k not in DEFAULT_FIELDS)
@@ -97,7 +105,9 @@ class Recorder:
         self.extra = dict(extra or {})
         obj = getattr(world, "objects", None) if objects else None
         self.n_objects = obj.n if obj is not None else 0
-        self.fields = tuple(fields) + tuple(self.extra) + (tuple(OBJECT_FIELDS) if obj is not None else ())
+        self.regions = next((e for e in getattr(world, "_extensions", ()) if _is_regions(e)), None) if regions else None
+        self.fields = tuple(fields) + tuple(self.extra) + (tuple(OBJECT_FIELDS) if obj is not None else ()) + \
+            (tuple(REGION_FIELDS) if self.regions is not None else ())
         self.every = max(1, round(world.cfg.physics_hz / fps))
         self.fps = world.cfg.physics_hz / self.every
         self.chunk_frames = chunk_frames
@@ -126,6 +136,10 @@ class Recorder:
                             for m in self.maps}
         if obj is not None:
             meta["n_objects"] = self.n_objects
+        if self.regions is not None:
+            meta["regions"] = [{"name": r.name, "shape": "box" if r.box is not None else "disc", "center": list(r.center),
+                                "radius": r.radius, "box": list(r.box) if r.box is not None else None, "deliver": r.deliver}
+                               for r in self.regions.regions]
         self._zf.writestr("meta.json", json.dumps(meta, indent=1))
         for name in STATIC:
             a = getattr(world, name)
@@ -138,6 +152,8 @@ class Recorder:
             return self.extra[f][1]
         if f in OBJECT_FIELDS:
             return OBJECT_FIELDS[f][0]
+        if f in REGION_FIELDS:
+            return REGION_FIELDS[f][0]
         return FIELDS[f][0] if f in FIELDS else self.world.attr.specs[f].disk_dtype
 
     # Called by World.step after each physics tick.
@@ -168,6 +184,8 @@ class Recorder:
                 "obj_size": lambda: o.size.numpy()[:m],
                 "obj_type": lambda: o.type_id.numpy()[:m],
             })
+        if self.regions is not None:
+            get["region_count"] = self.regions.counts.numpy
         for f in self.fields:
             fn = self.extra[f][0] if f in self.extra else get.get(f) or w.attr[f].numpy
             self._buf[f].append(np.asarray(fn()).astype(self._dtype(f)))
@@ -256,6 +274,15 @@ class Recording:
     def n_objects(self) -> int:
         """Object slots recorded (0 for a world without objects or an older recording)."""
         return self.meta.get("n_objects", 0)
+
+    @property
+    def regions(self) -> list[dict]:
+        """The world's regions (name, shape "disc" or "box", center, radius, box, deliver), if recorded."""
+        return self.meta.get("regions", [])
+
+    def agent_fields(self) -> tuple:
+        """The recorded fields that are per agent (not per object or per region)."""
+        return tuple(f for f in self.fields if f not in OBJECT_FIELDS and f not in REGION_FIELDS)
 
     @property
     def fps(self) -> float:

@@ -42,6 +42,11 @@ def hex_rgb(s: str) -> np.ndarray:
     return np.array([int(s[i:i + 2], 16) for i in (0, 2, 4)], np.uint8)
 
 
+def as_rgb(c) -> np.ndarray:
+    """"#rrggbb" or an (r, g, b) sequence as a uint8 array."""
+    return hex_rgb(c) if isinstance(c, str) else np.asarray(c, np.uint8)
+
+
 class ClusterTracker:
     """Cluster labels with colors that follow a group from frame to frame.
 
@@ -136,14 +141,17 @@ class ColorRule:
     <field>            any recorded per-agent field or attribute; integer fields are categories
     <field>:k / trait  column k of a multi-column field, or a trait name from info["traits"] (params)
 
-    labels: names of integer categories {value: name}. vmin, vmax: range of a continuous color
-    (default from the first frame drawn: 2nd and 98th percentile). cmap: colormap name.
+    labels: names of integer categories {value: name}. palette: their colors {value: rgb or "#rrggbb"},
+    `default` for the other values (gray unless given); the legend lists the palette. vmin, vmax: range
+    of a continuous color (default from the first frame drawn: 2nd and 98th percentile). cmap: colormap name.
     range_from: take the range of another rule (the same scale in panels side by side).
     """
 
     def __init__(self, by: str = "cluster", labels: dict | None = None, vmin: float | None = None,
                  vmax: float | None = None, cmap: str = "viridis", tracker: ClusterTracker | None = None,
-                 range_from: ColorRule | None = None):
+                 range_from: ColorRule | None = None, palette: dict | None = None, default=None):
+        self.palette = {int(k): as_rgb(v) for k, v in (palette or {}).items()}
+        self.default = GRAY if default is None else as_rgb(default)
         self.by, self.labels, self.vmin, self.vmax, self.cmap = by, labels or {}, vmin, vmax, cmap
         self.range_from = range_from
         self.tracker = tracker or ClusterTracker()
@@ -188,6 +196,13 @@ class ColorRule:
                                              ("S", self._hue(0.75))])
             return self._hue(h)
         v = np.asarray(self.values(rec, frame))[idx]
+        if self.palette:
+            self.legend = Legend(self.by, [(str(self.labels.get(c, c)), rgb) for c, rgb in self.palette.items()])
+            out = np.empty((n, 3), np.uint8)
+            out[:] = self.default
+            for c, rgb in self.palette.items():
+                out[v == c] = rgb
+            return out
         if np.issubdtype(v.dtype, np.integer) and (self.labels or len(np.unique(v)) <= len(CATEGORICAL)):
             for x in np.unique(v):
                 if x not in self._cats:
