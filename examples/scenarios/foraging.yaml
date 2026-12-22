@@ -1,0 +1,27 @@
+# Central-place foraging (examples/foraging): robots start in a nest at the center and carry seeds home.
+# Seeds, the nest region, the sensors and the controller come from a hook (examples/foraging/foraging_hook.py).
+#   murmind run examples/scenarios/foraging.yaml --set vars.controller=fidelity vars.distribution=clustered --out runs/foraging
+name: foraging
+description: Robots leave a central nest, find seeds with local sensing, carry them home by path integration.
+seed: 0
+vars:
+  n: 100
+  half: 25.0
+  nest: "${max(2.0, 0.8 * sqrt(n / pi) + 0.3)}"
+  controller: random
+  distribution: power_law
+  comm_range: 3.0
+world: {half_size: "${half}"}
+agents:
+  - name: robots
+    count: ${n}
+    body: {radius: 0.15, mass: 1.0, sense_radius: 3.0, k_nearest: 7}
+    placement: {shape: disc, center: [0.0, 0.0], radius: "${nest - 0.3}"}
+    skill: stop
+hooks:
+  - {call: "../foraging/foraging_hook.py:ForagingHook", nest_radius: "${nest}", controller: "${controller}",
+     distribution: "${distribution}", seeds: 400, comm_range: "${comm_range}", heavy_fraction: 0.0}
+duration: 600
+metrics:
+  every: 5.0
+  log: []
