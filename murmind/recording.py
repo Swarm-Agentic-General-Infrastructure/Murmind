@@ -122,7 +122,7 @@ class Recorder:
             "status": lambda: w.status.numpy(),
             "alive": lambda: w.alive.numpy(),
             "energy": lambda: w.attr["energy"].numpy() if "energy" in w.attr else np.zeros(w.n, np.float32),
-            "params": lambda: w.params.numpy().reshape(w.n, -1),
+            "params": lambda: w.params.numpy().reshape(w.n, -1)[:, :8],
         }
         for f in self.fields:
             fn = self.extra[f][0] if f in self.extra else get.get(f) or w.attr[f].numpy

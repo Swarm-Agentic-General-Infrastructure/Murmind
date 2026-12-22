@@ -1,9 +1,10 @@
-"""Batched skill execution.
+"""Built-in skills and their inputs, written as plugins (see murmind.skillkit).
 
-Every agent has an active skill and its own parameter vector, so one kernel launch runs a
-heterogeneous swarm: different agents can run different skills with different parameters.
-Skills read only the agent's own state and its local neighbor list, and write a desired
-velocity that the physics layer tracks.
+Every agent has an active skill and its own parameter vector, so a heterogeneous swarm runs in
+one pass: different agents can run different skills with different parameters. Skills read only
+the agent's own state, its local neighbor list and the inputs they declare, and give a desired
+velocity that the physics layer tracks. The helpers here (flock_vector, wall_push, grid_value,
+obstacle_push) are meant to be reused by user skills.
 """
 
 from __future__ import annotations
@@ -12,7 +13,11 @@ from enum import IntEnum
 
 import warp as wp
 
-N_PARAMS = 8
+from murmind.fields import FieldView, FieldView2
+from murmind.skillkit import DONE, FAILED, RUNNING, Param, Params, SkillContext, Status, register_input, safe_normalize, \
+    skill, skill_rng
+
+N_PARAMS = 8  # parameters of the built-in skills (World.params is at least this wide)
 SkillParams = wp.types.vector(length=N_PARAMS, dtype=float)
 
 
@@ -23,31 +28,6 @@ class Skill(IntEnum):
     FOLLOW = 3  # params: target agent id, distance, speed (target must be a current neighbor)
     FIELD = 4  # params: field id, speed, w_separate, sep_dist, lane_bias, tolerance, noise, jam_noise
     FORAGE = 5  # params: w_align, w_cohere, w_separate, speed, noise, w_obstacle, w_resource, slow_on_food
-
-
-class Status(IntEnum):
-    RUNNING = 0
-    DONE = 1
-    FAILED = 2
-
-
-# kernel-side constants (mirror the enums above)
-_FLOCK = wp.constant(int(Skill.FLOCK))
-_NAVIGATE = wp.constant(int(Skill.NAVIGATE))
-_FOLLOW = wp.constant(int(Skill.FOLLOW))
-_FIELD = wp.constant(int(Skill.FIELD))
-_FORAGE = wp.constant(int(Skill.FORAGE))
-_RUNNING = wp.constant(int(Status.RUNNING))
-_DONE = wp.constant(int(Status.DONE))
-_FAILED = wp.constant(int(Status.FAILED))
-
-
-@wp.func
-def safe_normalize(v: wp.vec3, fallback: wp.vec3):
-    n = wp.length(v)
-    if n > 1.0e-6:
-        return v / n
-    return fallback
 
 
 @wp.func
@@ -103,157 +83,156 @@ def obstacle_push(p: wp.vec3, rep: wp.array(dtype=wp.vec2), x0: float, y0: float
     return wp.vec3(r2[0], r2[1], 0.0)
 
 
-@wp.kernel
-def run_skills(
-    pos: wp.array(dtype=wp.vec3),
-    vel: wp.array(dtype=wp.vec3),
-    heading: wp.array(dtype=wp.vec3),
-    skill: wp.array(dtype=int),
-    params: wp.array(dtype=SkillParams),
-    nbr: wp.array(dtype=int),
-    nbr_dist: wp.array(dtype=float),
-    nbr_count: wp.array(dtype=int),
-    capacity: int,
-    half_size: float,
-    seed: int,
-    tick: wp.array(dtype=int),  # added to seed on the device, so a captured CUDA graph sees the current tick
-    field_dir: wp.array(dtype=wp.vec2),
-    field_dist: wp.array(dtype=float),
-    field_x0: float,
-    field_y0: float,
-    field_cell: float,
-    field_w: int,
-    field_h: int,
-    rep: wp.array(dtype=wp.vec2),  # push-away vectors near obstacles (see environment.repulsion_field)
-    rep_x0: float,
-    rep_y0: float,
-    rep_cell: float,
-    rep_n: int,
-    res: wp.array(dtype=float),  # resource per cell (see ecology); a single zero when there are none
-    res_x0: float,
-    res_y0: float,
-    res_cell: float,
-    res_w: int,
-    res_h: int,
-    res_scale: float,  # resource amount counted as "plenty" when slowing down on food
-    alive: wp.array(dtype=int),
-    v_des: wp.array(dtype=wp.vec3),
-    status: wp.array(dtype=int),
-    turn_rate: wp.array(dtype=float),
-    dt: float,
-    heading_out: wp.array(dtype=wp.vec3),  # new headings; neighbors read `heading`, so it must not change here
-):
-    i = wp.tid()
-    p = pos[i]
-    h = heading[i]
-    s = skill[i]
-    q = params[i]
+
+
+# ---- inputs ----------------------------------------------------------------------------------
+# Fields by name (murmind.fields): "field:<name>" for scalar fields (a FieldView), "vfield:<name>"
+# for vec2 fields (a FieldView2). A field the world does not have is a single zero cell (w = 1),
+# which the built-in skills skip.
+register_input("field", FieldView, lambda world, name: world._field(name).view, "a scalar field by name")
+register_input("vfield", FieldView2, lambda world, name: world._field(name, wp.vec2).view, "a vec2 field by name")
+register_input("resource_scale", float, lambda world, _arg: world.res_scale,
+               "resource amount counted as plenty (set by the ecology)")
+
+
+# ---- built-in skills (registered in the order models see them; ids from Skill) ---------------
+_INF = float("inf")
+
+
+@skill(name="stop", id=Skill.STOP, description="Stand still.")
+def stop(i: int, ctx: SkillContext):
+    return wp.vec3(0.0, 0.0, 0.0), RUNNING
+
+
+@skill(name="navigate", id=Skill.NAVIGATE, tool="navigate_to",
+       params={"x": Param("-half_size", "half_size", None), "y": Param("-half_size", "half_size", None),
+               "speed": Param(0.0, _INF, "0.8*max_speed", kind="speed"), "tolerance": Param(0.05, _INF, 0.5)},
+       description="Drive to absolute coordinates (x, y); done within `tolerance` meters.")
+def navigate(i: int, ctx: SkillContext, q: Params):
+    p = ctx.pos[i]
+    to = wp.vec3(q.x - p[0], q.y - p[1], 0.0)
+    d = wp.length(to)
     out = wp.vec3(0.0, 0.0, 0.0)
-    st = _RUNNING
+    st = RUNNING
+    if d < q.tolerance:
+        st = DONE
+    else:
+        out = q.speed * wp.min(d, 1.0) * to / d
+    return out, st
 
-    if alive[i] == 0:
-        v_des[i] = wp.vec3(0.0, 0.0, 0.0)
-        heading_out[i] = h
-        return
-    seed_t = seed + tick[0]
-    if s == _FLOCK:
-        dirv = flock_vector(i, p, h, q[0], q[1], q[2], q[3], q[6], pos, vel, heading, nbr, nbr_dist, nbr_count,
-                            capacity, half_size)
-        if q[7] > 0.0:
-            dirv = dirv + q[7] * obstacle_push(p, rep, rep_x0, rep_y0, rep_cell, rep_n)
-        dirv = safe_normalize(dirv, h)
-        rng = wp.rand_init(seed_t, i)
-        ang = wp.atan2(dirv[1], dirv[0]) + q[5] * (wp.randf(rng) - 0.5) * 2.0 * wp.pi
-        out = q[4] * wp.vec3(wp.cos(ang), wp.sin(ang), 0.0)
-    elif s == _FORAGE:
-        # Flocking plus the local resource gradient; slow down where food is plentiful.
-        dirv = flock_vector(i, p, h, q[0], q[1], q[2], 0.4, 2.0, pos, vel, heading, nbr, nbr_dist, nbr_count,
-                            capacity, half_size)
-        dirv = dirv + q[5] * obstacle_push(p, rep, rep_x0, rep_y0, rep_cell, rep_n)
-        here = float(0.0)
-        if res_w > 1:
-            e = res_cell
-            gx = grid_value(res, p[0] + e, p[1], res_x0, res_y0, res_cell, res_w, res_h) - grid_value(res, p[0] - e, p[1], res_x0, res_y0, res_cell, res_w, res_h)
-            gy = grid_value(res, p[0], p[1] + e, res_x0, res_y0, res_cell, res_w, res_h) - grid_value(res, p[0], p[1] - e, res_x0, res_y0, res_cell, res_w, res_h)
-            g = wp.vec3(gx, gy, 0.0)
-            if wp.length(g) > 1.0e-6:
-                dirv = dirv + q[6] * wp.normalize(g)
-            here = grid_value(res, p[0], p[1], res_x0, res_y0, res_cell, res_w, res_h)
-        dirv = safe_normalize(dirv, h)
-        rng = wp.rand_init(seed_t, i)
-        ang = wp.atan2(dirv[1], dirv[0]) + q[4] * (wp.randf(rng) - 0.5) * 2.0 * wp.pi
-        slow = 1.0 - wp.clamp(q[7], 0.0, 1.0) * wp.clamp(here / wp.max(res_scale, 1.0e-6), 0.0, 1.0)
-        out = q[3] * slow * wp.vec3(wp.cos(ang), wp.sin(ang), 0.0)
-    elif s == _NAVIGATE:
-        to = wp.vec3(q[0] - p[0], q[1] - p[1], 0.0)
+
+@skill(name="follow", id=Skill.FOLLOW,
+       params={"target": Param(kind="neighbor"), "distance": Param(0.0, 10.0, 1.0),
+               "speed": Param(0.0, _INF, "0.8*max_speed", kind="speed")},
+       inputs=["neighbors"], description="Follow a visible neighbor at a distance; fails when it is out of sight.")
+def follow(i: int, ctx: SkillContext, q: Params):
+    p = ctx.pos[i]
+    out = wp.vec3(0.0, 0.0, 0.0)
+    st = RUNNING
+    base = i * ctx.capacity
+    found = int(0)
+    for m in range(ctx.nbr_count[i]):
+        if ctx.nbr[base + m] == q.target:
+            found = 1
+    if found == 0:
+        st = FAILED  # target is no longer locally visible
+    else:
+        to = ctx.pos[q.target] - p
+        to = wp.vec3(to[0], to[1], 0.0)
         d = wp.length(to)
-        if d < q[3]:
-            st = _DONE
-        else:
-            out = q[2] * wp.min(d, 1.0) * to / d
-    elif s == _FOLLOW:
-        target = int(q[0])
-        base = i * capacity
-        found = int(0)
-        for m in range(nbr_count[i]):
-            if nbr[base + m] == target:
-                found = 1
-        if found == 0:
-            st = _FAILED  # target is no longer locally visible
-        else:
-            to = pos[target] - p
-            to = wp.vec3(to[0], to[1], 0.0)
-            d = wp.length(to)
-            gap = d - q[1]
-            if d > 1.0e-6:
-                out = q[2] * wp.clamp(gap, -1.0, 1.0) * to / d
-    elif s == _FIELD:
-        # Map direction from the agent's own navigation field, plus local avoidance.
-        cx = wp.clamp(int((p[0] - field_x0) / field_cell), 0, field_w - 1)
-        cy = wp.clamp(int((p[1] - field_y0) / field_cell), 0, field_h - 1)
-        k = (int(q[0]) * field_h + cy) * field_w + cx
-        g2 = field_dir[k]
-        g = wp.vec3(g2[0], g2[1], 0.0)
-        if field_dist[k] < q[5]:
-            st = _DONE
-        else:
-            right = wp.vec3(g[1], -g[0], 0.0)
-            sep = wp.vec3(0.0, 0.0, 0.0)
-            lane = float(0.0)
-            slow = float(1.0)
-            base = i * capacity
-            for m in range(nbr_count[i]):
-                j = nbr[base + m]
-                d = nbr_dist[base + m]
-                rel = pos[j] - p
-                ahead = wp.dot(rel, g)
-                if d < q[3] and d > 1.0e-6:
-                    sep = sep - rel / (d * d)
-                    if ahead > 0.0:
-                        # Someone close in front: slow down; if they come toward us, keep right.
-                        slow = wp.min(slow, wp.max(0.2, (d - 0.5 * q[3]) / (0.5 * q[3])))
-                        if wp.dot(vel[j], g) < 0.0:
-                            lane = lane + 1.0
-            dirv = safe_normalize(g + q[2] * sep + q[4] * lane * right, h)
-            rng = wp.rand_init(seed_t, i)
-            # Heading noise grows when the agent is stuck, which breaks deadlocks in crowds.
-            stuck = wp.clamp(1.0 - wp.length(vel[i]) / wp.max(q[1], 1.0e-3), 0.0, 1.0)
-            ang = wp.atan2(dirv[1], dirv[0]) + (q[6] + q[7] * stuck) * (wp.randf(rng) - 0.5) * 2.0 * wp.pi
-            out = q[1] * slow * wp.vec3(wp.cos(ang), wp.sin(ang), 0.0)
-    # STOP: zero velocity
+        gap = d - q.distance
+        if d > 1.0e-6:
+            out = q.speed * wp.clamp(gap, -1.0, 1.0) * to / d
+    return out, st
 
-    # Body dynamics: the heading turns toward the commanded direction at a limited rate, and
-    # the robot drives along its heading, slowing down while it is still turning. A robot
-    # that is told to stop keeps its heading.
-    speed = wp.length(out)
-    if speed > 1.0e-3:
-        want = out / speed
-        err = wp.atan2(h[0] * want[1] - h[1] * want[0], wp.dot(h, want))
-        step = wp.clamp(err, -turn_rate[i] * dt, turn_rate[i] * dt)
-        cs = wp.cos(step)
-        sn = wp.sin(step)
-        h = safe_normalize(wp.vec3(cs * h[0] - sn * h[1], sn * h[0] + cs * h[1], 0.0), h)
-        out = h * (speed * wp.max(0.0, wp.cos(err)))
-    v_des[i] = out
-    status[i] = st
-    heading_out[i] = h
+
+@skill(name="flock", id=Skill.FLOCK,
+       params={"align": Param(0.0, 5.0, 1.0), "cohere": Param(0.0, 5.0, 0.05), "separate": Param(0.0, 5.0, 0.05),
+               "sep_dist": Param(0.0, _INF, 0.4, model=False), "speed": Param(0.0, _INF, 0.5, kind="speed"),
+               "noise": Param(0.0, 1.0, 0.05, model=False), "wall": Param(0.0, _INF, 2.0, model=False),
+               "obstacle": Param(0.0, _INF, 0.0, model=False)},
+       inputs=["neighbors", "vfield:obstacle_repulsion"], description="Move together with your neighbors (align, cohere, separate).")
+def flock(i: int, ctx: SkillContext, q: Params, obstacles: FieldView2):
+    p = ctx.pos[i]
+    h = ctx.heading[i]
+    dirv = flock_vector(i, p, h, q.align, q.cohere, q.separate, q.sep_dist, q.wall, ctx.pos, ctx.vel, ctx.heading,
+                        ctx.nbr, ctx.nbr_dist, ctx.nbr_count, ctx.capacity, ctx.half_size)
+    if q.obstacle > 0.0:
+        dirv = dirv + q.obstacle * obstacle_push(p, obstacles.data, obstacles.x0, obstacles.y0, obstacles.cell, obstacles.w)
+    dirv = safe_normalize(dirv, h)
+    rng = skill_rng(ctx, i)
+    ang = wp.atan2(dirv[1], dirv[0]) + q.noise * (wp.randf(rng) - 0.5) * 2.0 * wp.pi
+    return q.speed * wp.vec3(wp.cos(ang), wp.sin(ang), 0.0), RUNNING
+
+
+@skill(name="field", id=Skill.FIELD, tool=False,
+       params={"field": Param(0, _INF, 0, kind="int"), "speed": Param(0.0, _INF, 1.0, kind="speed"),
+               "separate": Param(0.0, _INF, 0.5), "sep_dist": Param(0.0, _INF, 1.0), "lane_bias": Param(0.0, _INF, 0.6),
+               "tolerance": Param(0.0, _INF, 1.0), "noise": Param(0.0, 1.0, 0.05), "jam_noise": Param(0.0, 1.0, 0.25)},
+       inputs=["neighbors", "vfield:nav_direction", "field:nav_distance"], description="Follow a navigation field to its goal, keeping right in crowds.")
+def follow_field(i: int, ctx: SkillContext, q: Params, nav: FieldView2, dist: FieldView):
+    # Map direction from the agent's own navigation field, plus local avoidance.
+    p = ctx.pos[i]
+    h = ctx.heading[i]
+    out = wp.vec3(0.0, 0.0, 0.0)
+    st = RUNNING
+    cx = wp.clamp(int((p[0] - nav.x0) / nav.cell), 0, nav.w - 1)
+    cy = wp.clamp(int((p[1] - nav.y0) / nav.cell), 0, nav.h - 1)
+    k = (q.field * nav.h + cy) * nav.w + cx
+    g2 = nav.data[k]
+    g = wp.vec3(g2[0], g2[1], 0.0)
+    if dist.data[k] < q.tolerance:
+        st = DONE
+    else:
+        right = wp.vec3(g[1], -g[0], 0.0)
+        sep = wp.vec3(0.0, 0.0, 0.0)
+        lane = float(0.0)
+        slow = float(1.0)
+        base = i * ctx.capacity
+        for m in range(ctx.nbr_count[i]):
+            j = ctx.nbr[base + m]
+            d = ctx.nbr_dist[base + m]
+            rel = ctx.pos[j] - p
+            ahead = wp.dot(rel, g)
+            if d < q.sep_dist and d > 1.0e-6:
+                sep = sep - rel / (d * d)
+                if ahead > 0.0:
+                    # Someone close in front: slow down; if they come toward us, keep right.
+                    slow = wp.min(slow, wp.max(0.2, (d - 0.5 * q.sep_dist) / (0.5 * q.sep_dist)))
+                    if wp.dot(ctx.vel[j], g) < 0.0:
+                        lane = lane + 1.0
+        dirv = safe_normalize(g + q.separate * sep + q.lane_bias * lane * right, h)
+        rng = skill_rng(ctx, i)
+        # Heading noise grows when the agent is stuck, which breaks deadlocks in crowds.
+        stuck = wp.clamp(1.0 - wp.length(ctx.vel[i]) / wp.max(q.speed, 1.0e-3), 0.0, 1.0)
+        ang = wp.atan2(dirv[1], dirv[0]) + (q.noise + q.jam_noise * stuck) * (wp.randf(rng) - 0.5) * 2.0 * wp.pi
+        out = q.speed * slow * wp.vec3(wp.cos(ang), wp.sin(ang), 0.0)
+    return out, st
+
+
+@skill(name="forage", id=Skill.FORAGE, tool=False,
+       params={"align": Param(0.0, 5.0, 1.0), "cohere": Param(0.0, 5.0, 0.05), "separate": Param(0.0, 5.0, 0.05),
+               "speed": Param(0.0, _INF, 0.5, kind="speed"), "noise": Param(0.0, 1.0, 0.05),
+               "obstacle": Param(0.0, _INF, 0.0), "resource": Param(0.0, _INF, 1.0), "slow_on_food": Param(0.0, 1.0, 0.0)},
+       inputs=["neighbors", "vfield:obstacle_repulsion", "field:resource", "resource_scale"],
+       description="Flock and move up the local resource gradient; slow down where food is plentiful.")
+def forage(i: int, ctx: SkillContext, q: Params, obstacles: FieldView2, res: FieldView, plenty: float):
+    p = ctx.pos[i]
+    h = ctx.heading[i]
+    dirv = flock_vector(i, p, h, q.align, q.cohere, q.separate, 0.4, 2.0, ctx.pos, ctx.vel, ctx.heading, ctx.nbr,
+                        ctx.nbr_dist, ctx.nbr_count, ctx.capacity, ctx.half_size)
+    dirv = dirv + q.obstacle * obstacle_push(p, obstacles.data, obstacles.x0, obstacles.y0, obstacles.cell, obstacles.w)
+    here = float(0.0)
+    if res.w > 1:
+        e = res.cell
+        gx = grid_value(res.data, p[0] + e, p[1], res.x0, res.y0, res.cell, res.w, res.h) - grid_value(res.data, p[0] - e, p[1], res.x0, res.y0, res.cell, res.w, res.h)
+        gy = grid_value(res.data, p[0], p[1] + e, res.x0, res.y0, res.cell, res.w, res.h) - grid_value(res.data, p[0], p[1] - e, res.x0, res.y0, res.cell, res.w, res.h)
+        g = wp.vec3(gx, gy, 0.0)
+        if wp.length(g) > 1.0e-6:
+            dirv = dirv + q.resource * wp.normalize(g)
+        here = grid_value(res.data, p[0], p[1], res.x0, res.y0, res.cell, res.w, res.h)
+    dirv = safe_normalize(dirv, h)
+    rng = skill_rng(ctx, i)
+    ang = wp.atan2(dirv[1], dirv[0]) + q.noise * (wp.randf(rng) - 0.5) * 2.0 * wp.pi
+    slow = 1.0 - wp.clamp(q.slow_on_food, 0.0, 1.0) * wp.clamp(here / wp.max(plenty, 1.0e-6), 0.0, 1.0)
+    return q.speed * slow * wp.vec3(wp.cos(ang), wp.sin(ang), 0.0), RUNNING

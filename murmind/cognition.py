@@ -21,14 +21,14 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass, field
-from typing import Callable
 
 import numpy as np
 
-from murmind.agents import Decision, Event, EventKind, Message, Neighbor, Observation
+from murmind import skillkit
+from murmind.agents import Decision, Event, EventKind, Message, Neighbor, Observation, SkillCall
 from murmind.comm import LocalChannel
 from murmind.inference import Gateway, PendingDecision
-from murmind.skills import Skill, Status
+from murmind.skillkit import SkillError, Status
 
 NO_EVENT = 99
 
@@ -50,10 +50,6 @@ class CognitionConfig:
     log_path: str | None = None  # JSON lines: event, prompt, answer, decision (replay and fine-tuning data)
 
 
-class SkillError(ValueError):
-    pass
-
-
 @dataclass
 class _Ctx:
     agent: int
@@ -64,55 +60,9 @@ class _Ctx:
     defaults: dict
 
 
-def _num(args: dict, key: str, default=None, lo=-np.inf, hi=np.inf) -> float:
-    v = args.get(key, default)
-    if v is None:
-        raise SkillError(f"missing argument '{key}'")
-    try:
-        v = float(v)
-    except (TypeError, ValueError):
-        raise SkillError(f"argument '{key}' must be a number") from None
-    if not np.isfinite(v) or v < lo or v > hi:
-        raise SkillError(f"argument '{key}'={v:g} is out of range [{lo:g}, {hi:g}]")
-    return v
-
-
-def _speed(args: dict, ctx: _Ctx) -> float:
-    v = _num(args, "speed", 0.8 * ctx.max_speed, 0.0)
-    return min(v, ctx.max_speed)  # safety: never faster than the body allows
-
-
-def _target(args: dict, ctx: _Ctx, key: str = "target") -> int:
-    ref = args.get(key)
-    if not isinstance(ref, str) or ref not in ctx.refs:
-        raise SkillError(f"'{key}' must be one of your neighbor handles, e.g. 'neighbor:0'")
-    j = ctx.refs[ref]
-    if j not in ctx.visible:
-        raise SkillError(f"{ref} is no longer visible")
-    return j
-
-
-def _stop(args, ctx):
-    return Skill.STOP, []
-
-
-def _navigate(args, ctx):
-    h = ctx.half_size
-    return Skill.NAVIGATE, [_num(args, "x", lo=-h, hi=h), _num(args, "y", lo=-h, hi=h), _speed(args, ctx),
-                            _num(args, "tolerance", 0.5, 0.05)]
-
-
-def _follow(args, ctx):
-    return Skill.FOLLOW, [_target(args, ctx), _num(args, "distance", 1.0, 0.0, 10.0), _speed(args, ctx)]
-
-
-def _flock(args, ctx):
-    d = ctx.defaults.get("flock", [1.0, 0.05, 0.05, 0.4, 0.5, 0.05, 2.0])
-    return Skill.FLOCK, [_num(args, "align", d[0], 0, 5), _num(args, "cohere", d[1], 0, 5), _num(args, "separate", d[2], 0, 5),
-                         d[3], min(_num(args, "speed", d[4], 0), ctx.max_speed), d[5], d[6]]
-
-
-SKILLS: dict[str, Callable] = {"stop": _stop, "navigate_to": _navigate, "follow": _follow, "flock": _flock}
+@dataclass
+class _Step(SkillCall):
+    on_timeout: str = "wake"  # a step of a composite skill may move on when its time is up
 
 
 class Cognition:
@@ -141,6 +91,7 @@ class Cognition:
         self.assign_tick = np.full(n, -1, int)
         self.reported = np.ones(n, bool)  # status of the current skill already turned into an event
         self.deadline = np.full(n, np.inf)
+        self.next_on_timeout = np.zeros(n, bool)
         self.count_at_wake = np.zeros(n, int)
         self.retries = np.zeros(n, int)
         self.hb = np.full(n, cfg.heartbeat)  # current heartbeat gap per agent
@@ -222,7 +173,16 @@ class Cognition:
         done = np.setdiff1d(done, follow_on)
         self._raise(failed, EventKind.SKILL_FAILED)
         self._raise(done, EventKind.SKILL_DONE)
-        self._raise(ids[now >= self.deadline[ids]], EventKind.TIMEOUT)
+        timed = ids[now >= self.deadline[ids]]
+        step_on = timed[self.next_on_timeout[timed]]  # composite steps that move on when their time is up
+        for a in step_on:
+            self.deadline[a] = np.inf
+            if self.plans.get(int(a)):
+                call, ref_snapshot = self.plans[int(a)].pop(0)
+                self._apply_call(int(a), call, ref_snapshot)
+            else:
+                self._raise(np.array([a]), EventKind.SKILL_DONE)
+        self._raise(np.setdiff1d(timed, step_on), EventKind.TIMEOUT)
         self._raise(ids[np.abs(self.s_count[ids] - self.count_at_wake[ids]) >= self.cfg.neighbor_change], EventKind.NEIGHBORS)
         self._raise(ids[np.isfinite(self.last_wake[ids]) & (now - self.last_wake[ids] >= self.hb[ids])], EventKind.HEARTBEAT)
 
@@ -275,7 +235,7 @@ class Cognition:
                 inbox.append(Message(seen.get(m.sender, "unknown"), m.text, m.sent))
         st = self.s_status[a]
         obs = Observation(time=now, type=int(s["type"][a]), position=(p[0], p[1]), heading=(h[0], h[1]),
-                          speed=float(np.hypot(*s["vel"][a])), skill=Skill(int(s["skill"][a])).name.lower(),
+                          speed=float(np.hypot(*s["vel"][a])), skill=skillkit.name_of(s["skill"][a]),
                           skill_status=Status(int(st)).name.lower(), neighbors=neigh, inbox=inbox,
                           memory=dict(self.memory[a]), last_error=self.errors.pop(a, None))
         return obs, refs
@@ -308,15 +268,16 @@ class Cognition:
         unchanged = True
         if dec.skill_calls:
             try:  # validate the whole plan against what the agent sees now
-                skill, params = self._validate(a, dec.skill_calls[0], refs)
+                calls = skillkit.expand_calls(dec.skill_calls, _Step)  # composite skills become their steps
+                skill, params = self._validate(a, calls[0], refs)
             except SkillError as e:
                 self._invalid(a, str(e), ev, prompt, answer)
                 return
             cur = self.current.get(a)
             unchanged = cur is not None and cur[0] == int(skill) and np.allclose(cur[1], params, atol=1e-3) \
-                and len(dec.skill_calls) == 1
-            self._apply_call(a, dec.skill_calls[0], refs)
-            self.plans[a] = [(c, refs) for c in dec.skill_calls[1:]]
+                and len(calls) == 1
+            self._apply_call(a, calls[0], refs)
+            self.plans[a] = [(c, refs) for c in calls[1:]]
         self.retries[a] = 0
         self._adapt_heartbeat(a, ev, unchanged)
         if dec.memory_update:
@@ -351,12 +312,11 @@ class Cognition:
                     self.world.cfg.half_size, self.defaults)
 
     def _validate(self, a: int, call, refs: dict):
-        fn = SKILLS.get(call.skill)
-        if fn is None:
-            raise SkillError(f"unknown skill '{call.skill}'; available: {', '.join(SKILLS)}")
-        if call.timeout is not None and not (isinstance(call.timeout, (int, float)) and call.timeout > 0):
+        """Checked against the registered skills (skillkit): names, types, ranges, speed, visible neighbors."""
+        if call.timeout is not None and not (isinstance(call.timeout, (int, float)) and call.timeout > 0) \
+                and any(s.tool == call.skill for s in skillkit.tools()):
             raise SkillError("timeout must be a positive number of seconds")
-        return fn(call.args, self._ctx(a, refs))
+        return skillkit.validate_call(call.skill, call.args, self._ctx(a, refs))
 
     def _apply_call(self, a: int, call, refs: dict) -> None:
         try:
@@ -371,13 +331,14 @@ class Cognition:
         self.assign_tick[a] = self.world.tick
         self.reported[a] = False
         self.deadline[a] = self.world.time + call.timeout if call.timeout else np.inf
+        self.next_on_timeout[a] = getattr(call, "on_timeout", "wake") == "next"
 
     def _flush(self) -> None:
         if not self._updates:
             return
         ids = np.array(list(self._updates), int)
         sk = np.array([self._updates[a][0] for a in ids], np.int32)
-        pr = np.zeros((len(ids), 8), np.float32)
+        pr = np.zeros((len(ids), max(len(v) for _, v in self._updates.values())), np.float32)
         for k, a in enumerate(ids):
             v = self._updates[a][1]
             pr[k, : len(v)] = v

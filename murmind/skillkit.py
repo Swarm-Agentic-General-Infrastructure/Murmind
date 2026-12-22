@@ -1,0 +1,628 @@
+"""Pluggable skills: a skill is a Warp function with declared parameters and inputs.
+
+    @skill(name="graze", params={"speed": (0.0, 2.0, 0.5), "noise": (0.0, 1.0, 0.3)}, inputs=["field:food"],
+           description="Walk up the local food gradient.")
+    def graze(i: int, ctx: SkillContext, p: Params, food: FieldView):
+        ...
+        return v_des, RUNNING
+
+The function gets the agent index, a SkillContext (the agent's own state and its neighbor list),
+a struct `p` with one field per declared parameter, and one argument per declared input. Inputs
+are bound by name through `register_input`: "field:<name>" (a FieldView, murmind.fields),
+"vfield:<name>" (a FieldView2), "sensor:<sensor>.<output>" (a sensor's array, typed by the skill's own
+annotation; also the inputs a skill writes, e.g. "sensor:rab.tx"). What a skill has not declared does
+not reach it, which keeps skills local. It returns the desired velocity and a status (RUNNING,
+DONE, FAILED); the body's turn-rate limit is applied after it.
+
+Every skill is compiled into its own kernel (generated from the declaration and cached by Warp),
+launched over all agents and acting only on the agents that run it. The World launches the
+kernels of the skills that some agent is running, inside its CUDA graph, and recaptures the graph
+when that set changes. Parameters are stored per agent in one row of `World.params` that is as
+wide as the widest registered skill (at least 8 floats).
+
+The same declarations give the model side: `validate_call` turns a model's skill call into a
+skill id and parameters (types, ranges, clamping to the body's max speed, neighbor handles that
+must still be locally visible), and `skill_schemas` gives the tool descriptions (JSON schema).
+Parameter presets and composite skills (sequences of skill calls) can be registered at any time,
+also while a world runs; they need no compilation.
+"""
+
+from __future__ import annotations
+
+import inspect
+import json
+import linecache
+import math
+from dataclasses import dataclass, field
+from enum import IntEnum
+from typing import Any, Callable
+
+import numpy as np
+import warp as wp
+
+from murmind import registry
+
+
+class Status(IntEnum):
+    RUNNING = 0
+    DONE = 1
+    FAILED = 2
+
+
+RUNNING = wp.constant(int(Status.RUNNING))
+DONE = wp.constant(int(Status.DONE))
+FAILED = wp.constant(int(Status.FAILED))
+MIN_PARAMS = 8  # parameter row width at least this, so older code that reads 8 columns keeps working
+
+
+@wp.struct
+class SkillContext:
+    """What every skill sees: the agent's own state and its local neighbor list."""
+
+    pos: wp.array(dtype=wp.vec3)
+    vel: wp.array(dtype=wp.vec3)
+    heading: wp.array(dtype=wp.vec3)
+    nbr: wp.array(dtype=int)  # neighbor ids of agent i: nbr[i * capacity + m] for m < nbr_count[i]
+    nbr_dist: wp.array(dtype=float)
+    nbr_count: wp.array(dtype=int)
+    capacity: int
+    half_size: float  # arena walls at +-half_size (the agent feels them, see skills.wall_push)
+    seed: int  # random stream of this skill period: wp.rand_init(seed + tick[0], i), see skill_rng
+    tick: wp.array(dtype=int)
+    dt: float  # skill period [s]
+
+
+@wp.func
+def skill_rng(ctx: SkillContext, i: int):
+    """The agent's random state for this skill period (the same stream the built-in skills use)."""
+    return wp.rand_init(ctx.seed + ctx.tick[0], i)
+
+
+class SkillError(ValueError):
+    pass
+
+
+# ---- declarations ----------------------------------------------------------------------------
+@dataclass
+class Param:
+    """One skill parameter. Bounds and default may name the agent's context: "half_size", "-half_size",
+    "max_speed" or "<number>*max_speed". kind: "float", "int", "speed" (clamped to the body's max speed)
+    or "neighbor" (a model gives a local handle such as "neighbor:0"; the kernel gets the agent id)."""
+
+    low: float | str = -math.inf
+    high: float | str = math.inf
+    default: float | str | None = None  # None: required from a model
+    kind: str = "float"
+    model: bool = True  # shown to and set by models; otherwise the default is used
+    doc: str = ""
+
+    @property
+    def integer(self) -> bool:
+        return self.kind in ("int", "neighbor")
+
+
+@dataclass
+class SkillInput:
+    """How a declared input reaches a skill: its Warp type and `bind(world, arg) -> value` (arg is the
+    text after the colon in "kind:arg", or ""). With type None the skill function's annotation of that
+    argument is the type (for inputs whose shape depends on the world, such as sensor outputs)."""
+
+    type: Any
+    bind: Callable[[Any, str], Any]
+    doc: str = ""
+
+
+INPUTS: dict[str, SkillInput] = {}
+CORE_INPUTS = ("self", "neighbors")  # always in SkillContext; may be declared for documentation
+
+
+def register_input(kind: str, type, bind: Callable[[Any, str], Any], doc: str = "") -> None:
+    """Make inputs "kind" / "kind:<name>" available to skills (fields, sensor outputs, ...)."""
+    INPUTS[kind] = SkillInput(type, bind, doc)
+
+
+@dataclass(eq=False)
+class SkillSpec:
+    """A registered skill. `int(spec)` is its id, so it works wherever a Skill enum value does."""
+
+    name: str
+    id: int
+    params: dict[str, Param]
+    inputs: list[str]
+    description: str = ""
+    tool: str | None = None  # name models call it by; None: not offered to models
+    func: Any = None  # the Warp function (callable from other skills)
+    base: SkillSpec | None = None  # for presets: the skill that runs
+    preset: dict = field(default_factory=dict)  # for presets: fixed parameter values
+    meta: dict = field(default_factory=dict)  # provenance, scene, evaluation, usage (skill library)
+    _kernel: Any = None
+    _params_type: Any = None
+    _input_types: list = field(default_factory=list)
+
+    def __int__(self) -> int:
+        return self.id
+
+    __index__ = __int__
+
+    @property
+    def kind(self) -> str:
+        return "preset" if self.base is not None else "code"
+
+    @property
+    def runs(self) -> SkillSpec:
+        return self.base or self
+
+    def row(self, values=None) -> list[float]:
+        """Kernel parameters from a dict (missing ones take defaults) or a sequence (positional, rest 0)."""
+        s = self.runs
+        if values is None or isinstance(values, dict):
+            v = {**self.preset, **(values or {})}
+            unknown = set(v) - set(s.params)
+            if unknown:
+                raise SkillError(f"skill '{s.name}' has no parameter {', '.join(sorted(unknown))}")
+            return [float(v[k]) if k in v else _default(p) for k, p in s.params.items()]
+        return [float(x) for x in values]
+
+
+@dataclass
+class Step:
+    """One call of a composite skill. Args may refer to the composite's parameters as "$name".
+    The step ends when its skill is done; on timeout it moves on ("next") or wakes the controller ("wake")."""
+
+    skill: str
+    args: dict = field(default_factory=dict)
+    timeout: float | None = None
+    on_timeout: str = "wake"
+
+
+@dataclass
+class Composite:
+    """A skill made of other skills, run one after another on the CPU side (like a model's plan)."""
+
+    name: str
+    steps: list[Step]
+    params: dict[str, Param] = field(default_factory=dict)
+    description: str = ""
+    tool: str | None = None
+    meta: dict = field(default_factory=dict)
+    kind = "composite"
+
+
+REGISTRY: dict[str, SkillSpec | Composite] = {}  # registration order is the order models see
+_BY_ID: dict[int, SkillSpec] = {}
+
+
+def _param(v) -> Param:
+    if isinstance(v, Param):
+        return v
+    lo, hi, d = v
+    return Param(lo, hi, d)
+
+
+def _ident(s: str) -> bool:
+    return s.isidentifier() and not s.startswith("_")
+
+
+def skill(name: str, params: dict | None = None, inputs: list[str] | None = None, description: str = "",
+          tool: str | None | bool = True, id: int | None = None, meta: dict | None = None):
+    """Register a skill function (see the module docstring). Returns the SkillSpec; the Warp function is
+    `spec.func`. `tool=True` offers it to models under `name`, a string under that name, False not at all."""
+
+    def wrap(fn) -> SkillSpec:
+        ps = {k: _param(v) for k, v in (params or {}).items()}
+        ins = list(inputs or [])
+        for k in ps:
+            assert _ident(k), f"parameter name {k!r} must be an identifier"
+        bound = [x for x in ins if x not in CORE_INPUTS]
+        for x in bound:
+            assert x.partition(":")[0] in INPUTS, f"unknown input {x!r}; known: {', '.join(sorted(INPUTS))}"
+        args = list(inspect.signature(fn).parameters)
+        want = 2 + (1 if ps else 0) + len(bound)
+        assert len(args) == want, f"skill {name}: expected {want} arguments (i, ctx, [p,] one per input), got {args}"
+        ptype = _params_struct(name, ps) if ps else None
+        ann = dict(getattr(fn, "__annotations__", {}))
+        ann[args[0]], ann[args[1]] = int, SkillContext
+        if ps:
+            ann[args[2]] = ptype
+        types = []
+        for a, x in zip(args[2 + (1 if ps else 0):], bound):
+            t = INPUTS[x.partition(":")[0]].type
+            if t is None:
+                t = ann.get(a)
+                assert t is not None, f"skill {name}: annotate argument {a!r} with the Warp type of input {x!r}"
+                t = eval(t, fn.__globals__) if isinstance(t, str) else t
+            ann[a] = t
+            types.append(t)
+        ann.pop("return", None)
+        fn.__annotations__ = ann
+        spec = SkillSpec(name, -1, ps, ins, description, name if tool is True else (tool or None), wp.func(fn),
+                         meta=dict(meta or {}))
+        spec._params_type, spec._input_types = ptype, types
+        _add(spec, id)
+        return spec
+
+    return wrap
+
+
+Params = None  # placeholder for annotating the parameter argument; the decorator puts the generated struct there
+
+
+def _params_struct(name: str, ps: dict[str, Param]):
+    cls = type(f"{_camel(name)}Params", (), {"__annotations__": {k: int if p.integer else float for k, p in ps.items()},
+                                              "__module__": __name__, "__qualname__": f"{_camel(name)}Params"})
+    return wp.struct(cls)
+
+
+def _camel(name: str) -> str:
+    return "".join(w.capitalize() for w in name.replace("-", "_").split("_"))
+
+
+def _add(spec, id: int | None = None) -> None:
+    old = REGISTRY.get(spec.name)
+    registry.register("skill", spec.name, spec, replace=True, form=spec.kind, tool=spec.tool, description=spec.description)
+    if isinstance(spec, SkillSpec):
+        if spec.base is not None:
+            spec.id = spec.base.id
+        elif id is not None:
+            assert id not in _BY_ID or _BY_ID[id].name == spec.name, f"skill id {id} is taken by {_BY_ID[id].name}"
+            spec.id = int(id)
+        elif isinstance(old, SkillSpec) and old.base is None:
+            spec.id = old.id  # redefinition keeps the id, so running agents keep running it
+        else:
+            spec.id = max([s.id for s in _BY_ID.values()] + [-1]) + 1
+        if spec.base is None:
+            _BY_ID[spec.id] = spec
+    REGISTRY[spec.name] = spec
+
+
+def preset(name: str, base: str | SkillSpec, values: dict, description: str = "", tool: str | None | bool = True,
+           expose: list[str] | None = None, meta: dict | None = None) -> SkillSpec:
+    """Register a named parameter set of an existing skill (e.g. evolved FORAGE traits). Models may set only
+    the parameters in `expose`; the others come from `values` or the base skill's defaults."""
+    b = get(base).runs
+    unknown = set(values) - set(b.params)
+    if unknown:
+        raise SkillError(f"skill '{b.name}' has no parameter {', '.join(sorted(unknown))}")
+    ps = {k: Param(p.low, p.high, values.get(k, p.default), p.kind, p.model and k in (expose or []), p.doc)
+          for k, p in b.params.items()}
+    spec = SkillSpec(name, b.id, ps, b.inputs, description or b.description, name if tool is True else (tool or None),
+                     b.func, base=b, preset={k: float(v) for k, v in values.items()}, meta=dict(meta or {}))
+    _add(spec)
+    return spec
+
+
+def composite(name: str, steps: list[Step | dict], params: dict | None = None, description: str = "",
+              tool: str | None | bool = True, meta: dict | None = None) -> Composite:
+    """Register a skill made of a sequence of skill calls (declarative; no compilation)."""
+    st = [s if isinstance(s, Step) else Step(**s) for s in steps]
+    for s in st:
+        assert s.on_timeout in ("wake", "next"), f"on_timeout must be 'wake' or 'next', got {s.on_timeout!r}"
+        get(s.skill)
+    c = Composite(name, st, {k: _param(v) for k, v in (params or {}).items()}, description,
+                  name if tool is True else (tool or None), dict(meta or {}))
+    _add(c)
+    return c
+
+
+def unregister(name: str) -> None:
+    """Remove a preset or composite (code skills stay, since agents may run them)."""
+    s = REGISTRY.get(name)
+    if isinstance(s, SkillSpec) and s.base is None:
+        raise SkillError(f"'{name}' is a code skill and cannot be removed")
+    REGISTRY.pop(name, None)
+    registry.registry.unregister("skill", name)
+
+
+def get(skill) -> SkillSpec | Composite:
+    """Look up a skill by name, model-facing tool name, id, Skill enum value or spec."""
+    if isinstance(skill, (SkillSpec, Composite)):
+        return skill
+    if isinstance(skill, str):
+        if skill in REGISTRY:
+            return REGISTRY[skill]
+        for s in REGISTRY.values():
+            if s.tool == skill:
+                return s
+        raise SkillError(f"unknown skill '{skill}'")
+    k = int(skill)
+    if k not in _BY_ID:
+        raise SkillError(f"unknown skill id {k}")
+    return _BY_ID[k]
+
+
+def name_of(skill_id: int) -> str:
+    s = _BY_ID.get(int(skill_id))
+    return s.name if s is not None else f"skill_{int(skill_id)}"
+
+
+def param_width() -> int:
+    return max([MIN_PARAMS] + [len(s.params) for s in _BY_ID.values()])
+
+
+# ---- kernels ---------------------------------------------------------------------------------
+_KERNEL = '''
+def {kname}(ctx: SkillContext, sid: int, skill: wp.array(dtype=int), alive: wp.array(dtype=int),
+            params: wp.array2d(dtype=float), turn_rate: wp.array(dtype=float), v_des: wp.array(dtype=wp.vec3),
+            status: wp.array(dtype=int), heading_out: wp.array(dtype=wp.vec3){sig}):
+    i = wp.tid()
+    if skill[i] != sid:
+        return
+    h = ctx.heading[i]
+    if alive[i] == 0:
+        v_des[i] = wp.vec3(0.0, 0.0, 0.0)
+        heading_out[i] = h
+        return
+{load}    out, st = fn(i, ctx{args})
+    # Body dynamics: the heading turns toward the commanded direction at a limited rate, and
+    # the robot drives along its heading, slowing down while it is still turning. A robot
+    # that is told to stop keeps its heading.
+    speed = wp.length(out)
+    if speed > 1.0e-3:
+        want = out / speed
+        err = wp.atan2(h[0] * want[1] - h[1] * want[0], wp.dot(h, want))
+        step = wp.clamp(err, -turn_rate[i] * ctx.dt, turn_rate[i] * ctx.dt)
+        cs = wp.cos(step)
+        sn = wp.sin(step)
+        h = safe_normalize(wp.vec3(cs * h[0] - sn * h[1], sn * h[0] + cs * h[1], 0.0), h)
+        out = h * (speed * wp.max(0.0, wp.cos(err)))
+    v_des[i] = out
+    status[i] = st
+    heading_out[i] = h
+'''
+
+
+@wp.func
+def safe_normalize(v: wp.vec3, fallback: wp.vec3):
+    n = wp.length(v)
+    if n > 1.0e-6:
+        return v / n
+    return fallback
+
+
+def kernel(spec: SkillSpec):
+    """The skill's kernel, generated from its declaration on first use (Warp caches the binary)."""
+    spec = spec.runs
+    if spec._kernel is not None:
+        return spec._kernel
+    bound = [x for x in spec.inputs if x not in CORE_INPUTS]
+    ns = {"wp": wp, "SkillContext": SkillContext, "fn": spec.func, "safe_normalize": safe_normalize,
+          "P": spec._params_type}
+    sig, args, load = "", ", p" if spec.params else "", ""
+    for k, x in enumerate(bound):
+        ns[f"T{k}"] = spec._input_types[k]
+        sig += f", in{k}: T{k}"
+        args += f", in{k}"
+    if spec.params:
+        load = "    p = P()\n" + "".join(f"    p.{k} = {'int(' if p.integer else ''}params[i, {c}]{')' if p.integer else ''}\n"
+                                         for c, (k, p) in enumerate(spec.params.items()))
+    kname = f"skill_{spec.name}"
+    src = _KERNEL.format(kname=kname, sig=sig, load=load, args=args)
+    filename = f"<murmind skill {spec.name} {spec.id}>"
+    linecache.cache[filename] = (len(src), None, src.splitlines(True), filename)  # Warp reads the source back
+    exec(compile(src, filename, "exec"), ns)
+    spec._kernel = wp.kernel(ns[kname], enable_backward=False, module="unique")
+    return spec._kernel
+
+
+def bind_inputs(spec: SkillSpec, world) -> list:
+    spec = spec.runs
+    out = []
+    for x, t in zip([x for x in spec.inputs if x not in CORE_INPUTS], spec._input_types):
+        v = INPUTS[x.partition(":")[0]].bind(world, x.partition(":")[2])
+        if isinstance(v, wp.array) and wp.types.is_array(t) and (v.dtype != t.dtype or v.ndim != t.ndim):
+            raise TypeError(f"skill {spec.name}: input {x!r} is a {v.ndim}d array of {v.dtype.__name__}, "
+                            f"the function takes {t.ndim}d of {t.dtype.__name__}")
+        out.append(v)
+    return out
+
+
+def _sensor(world, arg: str):
+    """"sensor:<name>.<key>": an output of a mounted sensor, its "valid" flags, or one of its inputs (e.g.
+    range_bearing's "tx" and "tx_on", which a skill writes to broadcast)."""
+    name, _, key = arg.partition(".")
+    s = world.sensors.get(name)
+    if s is None:
+        raise KeyError(f"no sensor {name!r} on this world (add it with world.add_sensor)")
+    if key == "valid":
+        return s.valid
+    if key in s.outputs:
+        return s.outputs[key]
+    if key in getattr(s, "inputs", {}):
+        return s.inputs[key]
+    raise KeyError(f"sensor {name!r} has no output or input {key!r}; outputs: {', '.join(s.outputs)}")
+
+
+register_input("sensor", None, _sensor, "a sensor output by name, e.g. sensor:lidar.ranges (annotate its array type)")
+
+
+# ---- model side: validation and tool schemas -------------------------------------------------
+def _resolve(v, ctx) -> float:
+    """A bound or default: a number, or an expression of the agent's context such as "0.8*max_speed"."""
+    if v is None or isinstance(v, (int, float)):
+        return v
+    names = {"half_size": getattr(ctx, "half_size", None), "max_speed": getattr(ctx, "max_speed", None)}
+    s = v.replace(" ", "")
+    sign = -1.0 if s.startswith("-") else 1.0
+    s = s.lstrip("-")
+    f, _, key = s.rpartition("*")
+    if names.get(key) is None:
+        raise SkillError(f"cannot resolve '{v}' without {key}")
+    return sign * float(f) * names[key] if f else sign * names[key]
+
+
+def _default(p: Param) -> float:
+    return float(p.default) if isinstance(p.default, (int, float)) else 0.0
+
+
+def _num(args: dict, key: str, default=None, lo=-np.inf, hi=np.inf) -> float:
+    v = args.get(key, default)
+    if v is None:
+        raise SkillError(f"missing argument '{key}'")
+    try:
+        v = float(v)
+    except (TypeError, ValueError):
+        raise SkillError(f"argument '{key}' must be a number") from None
+    if not np.isfinite(v) or v < lo or v > hi:
+        raise SkillError(f"argument '{key}'={v:g} is out of range [{lo:g}, {hi:g}]")
+    return v
+
+
+def _target(args: dict, ctx, key: str) -> int:
+    ref = args.get(key)
+    if not isinstance(ref, str) or ref not in ctx.refs:
+        raise SkillError(f"'{key}' must be one of your neighbor handles, e.g. 'neighbor:0'")
+    j = ctx.refs[ref]
+    if j not in ctx.visible:
+        raise SkillError(f"{ref} is no longer visible")
+    return j
+
+
+def _overrides(spec, ctx) -> dict:
+    """Per-run defaults (Cognition's skill_defaults): a dict by parameter name, or a list in declaration order."""
+    d = getattr(ctx, "defaults", None) or {}
+    v = d.get(spec.tool, d.get(spec.name))
+    if v is None:
+        return {}
+    return dict(v) if isinstance(v, dict) else dict(zip(spec.params, v))
+
+
+def tools(names=None) -> list:
+    """Skills offered to models, in registration order (optionally only those named)."""
+    out = [s for s in REGISTRY.values() if s.tool]
+    if names is not None:
+        out = [s for s in out if s.tool in names or s.name in names]
+    return out
+
+
+def validate_call(name: str, args: dict | None, ctx, names=None) -> tuple[int, list[float]]:
+    """A model's skill call -> (skill id, kernel parameters). ctx carries the agent's view: refs (local handle ->
+    agent id as seen when it decided), visible (ids it sees now), max_speed, half_size, defaults."""
+    offered = tools(names)
+    spec = next((s for s in offered if s.tool == name), None)
+    if spec is None:
+        raise SkillError(f"unknown skill '{name}'; available: {', '.join(s.tool for s in offered)}")
+    if isinstance(spec, Composite):
+        raise SkillError(f"'{name}' is a composite skill; expand it with expand_calls")
+    args = args if isinstance(args, dict) else {}
+    over = _overrides(spec, ctx)
+    out = []
+    for k, p in spec.params.items():
+        d = over.get(k, p.default)
+        if not p.model:
+            out.append(float(_resolve(d, ctx)) if d is not None else 0.0)
+        elif p.kind == "neighbor":
+            out.append(_target(args, ctx, k))
+        else:
+            v = _num(args, k, _resolve(d, ctx), _resolve(p.low, ctx), _resolve(p.high, ctx))
+            if p.kind == "speed":
+                v = min(v, ctx.max_speed)  # safety: never faster than the body allows
+            elif p.kind == "int":
+                v = float(round(v))
+            out.append(v)
+    return spec.runs.id, out
+
+
+def expand_calls(calls: list, make_call: Callable) -> list:
+    """Replace composite calls by their steps: make_call(skill, args, timeout, on_timeout) builds one call."""
+    out = []
+    for c in calls:
+        s = REGISTRY.get(c.skill) or next((x for x in REGISTRY.values() if x.tool == c.skill), None)
+        if not isinstance(s, Composite):
+            out.append(c)
+            continue
+        args = c.args if isinstance(c.args, dict) else {}
+        num = lambda x, inf: x if isinstance(x, (int, float)) else inf  # noqa: E731
+        vals = {k: args.get(k, p.default) if p.kind == "neighbor" else
+                _num(args, k, num(p.default, None), num(p.low, -np.inf), num(p.high, np.inf)) for k, p in s.params.items()}
+        for st in s.steps:
+            a = {k: vals[v[1:]] if isinstance(v, str) and v.startswith("$") else v for k, v in st.args.items()}
+            sub = get(st.skill)
+            out.append(make_call(sub.tool or sub.name, a, st.timeout, st.on_timeout))
+    return out
+
+
+def _param_schema(p: Param, ctx) -> dict:
+    if p.kind == "neighbor":
+        return {"type": "string", "pattern": "^neighbor:[0-9]+$", "description": p.doc or "a neighbor handle"}
+    d = {"type": "integer" if p.kind == "int" else "number"}
+    for key, v in (("minimum", p.low), ("maximum", p.high), ("default", p.default)):
+        try:
+            v = _resolve(v, ctx)
+        except SkillError:
+            continue
+        if v is not None and np.isfinite(v):
+            d[key] = float(v)
+    if p.kind == "speed" and getattr(ctx, "max_speed", None) is not None:
+        d["maximum"] = min(d.get("maximum", np.inf), float(ctx.max_speed))
+    if p.doc:
+        d["description"] = p.doc
+    return d
+
+
+@dataclass
+class SchemaContext:
+    half_size: float | None = None
+    max_speed: float | None = None
+
+
+def skill_schemas(names=None, half_size: float | None = None, max_speed: float | None = None) -> list[dict]:
+    """Tool descriptions of the skills offered to models: [{"name", "description", "parameters"}] where
+    "parameters" is a JSON schema (for tool calling or constrained decoding). Bounds that depend on the
+    agent (arena size, body speed) are filled in when given."""
+    ctx = SchemaContext(half_size, max_speed)
+    out = []
+    for s in tools(names):
+        props = {k: _param_schema(p, ctx) for k, p in s.params.items() if p.model}
+        req = [k for k, p in s.params.items() if p.model and p.default is None]
+        out.append({"name": s.tool, "description": s.description,
+                    "parameters": {"type": "object", "properties": props, "required": req, "additionalProperties": False}})
+    return out
+
+
+def call_schema(names=None, half_size: float | None = None, max_speed: float | None = None) -> dict:
+    """JSON schema of one skill call {"skill", "args", "timeout"} over the offered skills."""
+    return {"anyOf": [{"type": "object", "properties": {"skill": {"const": t["name"]}, "args": t["parameters"],
+                                                         "timeout": {"type": "number", "exclusiveMinimum": 0}},
+                       "required": ["skill"] + (["args"] if t["parameters"]["required"] else [])}
+                      for t in skill_schemas(names, half_size, max_speed)]}
+
+
+# ---- skill library (presets and composites) ----------------------------------------------------
+def _p_dict(p: Param) -> dict:
+    return {k: v for k, v in p.__dict__.items() if v not in ("", None) and not (isinstance(v, float) and math.isinf(v))}
+
+
+def to_dict(name: str) -> dict:
+    s = REGISTRY[name]
+    if isinstance(s, Composite):
+        return {"kind": "composite", "name": s.name, "description": s.description, "tool": s.tool, "meta": s.meta,
+                "params": {k: _p_dict(p) for k, p in s.params.items()}, "steps": [st.__dict__ for st in s.steps]}
+    if s.base is None:
+        raise SkillError(f"'{name}' is a code skill; share it as Python code")
+    return {"kind": "preset", "name": s.name, "base": s.base.name, "values": s.preset, "description": s.description,
+            "tool": s.tool, "expose": [k for k, p in s.params.items() if p.model], "meta": s.meta}
+
+
+def from_dict(d: dict):
+    d = dict(d)
+    kind = d.pop("kind")
+    if kind == "composite":
+        d["params"] = {k: Param(**v) for k, v in d.get("params", {}).items()}
+        return composite(**d)
+    return preset(**d)
+
+
+def save_library(path: str, names=None) -> None:
+    """Write presets and composites (with their meta: provenance, scene, evaluation) as JSON lines."""
+    with open(path, "w") as f:
+        for k, s in REGISTRY.items():
+            if (names is None or k in names) and (isinstance(s, Composite) or s.base is not None):
+                f.write(json.dumps(to_dict(k)) + "\n")
+
+
+def load_library(path: str) -> list:
+    with open(path) as f:
+        return [from_dict(json.loads(line)) for line in f if line.strip()]
+
+
+from murmind import skills as _builtins  # noqa: E402,F401  (the built-in skills take their ids first)

@@ -22,14 +22,14 @@ from dataclasses import dataclass, field
 import numpy as np
 import warp as wp
 
-from murmind import ecology, metrics, registry, sensing, skills
+from murmind import ecology, metrics, registry, sensing, skillkit
 from murmind.attributes import Attributes, AttributeSpec
 from murmind.ecology import EcologyConfig
 from murmind.environment import Environment, repulsion_field
 from murmind.fields import Field, FieldGrid, FieldUpdater
 from murmind.grid import Grid, GridView, grid_bucket, grid_coord, grid_end
 from murmind.sensors.contact import touch
-from murmind.skills import N_PARAMS, Skill, SkillParams
+from murmind.skills import Skill
 
 
 @dataclass
@@ -268,7 +268,9 @@ class World:
         self.k_nearest = wp.array(agents.column("k_nearest", np.int32), dtype=int, device=d)
         self.turn_rate = wp.array(agents.column("turn_rate", np.float32), dtype=float, device=d)
         self.skill = wp.zeros(n, dtype=int, device=d)
-        self.params = wp.zeros(n, dtype=SkillParams, device=d)
+        self.params = wp.zeros((n, skillkit.param_width()), dtype=float, device=d)  # one row per agent
+        self.skills_in_use = [int(Skill.STOP)]  # skill kernels launched each period
+        self._loaded: set = set()
         self.status = wp.zeros(n, dtype=int, device=d)
         cap = cfg.neighbor_capacity
         self.nbr = wp.full(n * cap, -1, dtype=int, device=d)
@@ -412,41 +414,67 @@ class World:
         return self._field("resource_capacity").data
 
     # ---- control -------------------------------------------------------------------------
-    def set_skill(self, ids: np.ndarray | slice, skill: Skill, params) -> None:
-        """Assign a skill and its parameters to a set of agents (params: (8,) or (len(ids), 8))."""
+    # A skill is a Skill value, an id, a registered name or a spec (see skillkit). Parameters are a
+    # sequence in declaration order (the rest of the row is 0), a dict by name (missing ones take the
+    # skill's defaults, or a preset's values), or one row per agent.
+    def set_skill(self, ids: np.ndarray | slice, skill, params=None) -> None:
+        """Assign a skill and its parameters to a set of agents."""
+        sid, q = self._skill_row(skill, params)
         sk = self.skill.numpy()
         pr = self.params.numpy()
-        sk[ids] = int(skill)
-        p = np.zeros(N_PARAMS, np.float32)
-        q = np.asarray(params, np.float32)
+        sk[ids] = sid
         if q.ndim == 1:
+            p = np.zeros(pr.shape[1], np.float32)
             p[: len(q)] = q
             pr[ids] = p
         else:
             pr[ids, : q.shape[1]] = q
-        self.skill.assign(sk)
-        self.params.assign(pr)
+        self._write_skills(sk, pr)
 
     def set_skills(self, ids: np.ndarray, skill: np.ndarray, params: np.ndarray) -> None:
-        """Assign a skill (len(ids),) and parameters (len(ids), <=8) to each listed agent, in one transfer."""
+        """Assign a skill id (len(ids),) and parameters (len(ids), k) to each listed agent, in one transfer."""
         if len(ids) == 0:
             return
+        q = np.asarray(params, np.float32)
+        self._fit_params(q.shape[1])
         sk = self.skill.numpy()
         pr = self.params.numpy()
         sk[ids] = np.asarray(skill, np.int32)
-        q = np.asarray(params, np.float32)
         pr[ids] = 0.0
         pr[ids, : q.shape[1]] = q
-        self.skill.assign(sk)
-        self.params.assign(pr)
+        self._write_skills(sk, pr)
 
     def assign_skills(self, skill: np.ndarray, params: np.ndarray) -> None:
-        """Set every agent's skill (N,) and parameters (N, <=8) in one transfer."""
-        p = np.zeros((self.n, N_PARAMS), np.float32)
+        """Set every agent's skill id (N,) and parameters (N, k) in one transfer."""
         q = np.asarray(params, np.float32)
+        self._fit_params(q.shape[1])
+        p = np.zeros((self.n, self.params.shape[1]), np.float32)
         p[:, : q.shape[1]] = q
-        self.skill.assign(np.asarray(skill, np.int32))
-        self.params.assign(p)
+        self._write_skills(np.asarray(skill, np.int32), p)
+
+    def _skill_row(self, skill, params) -> tuple[int, np.ndarray]:
+        spec = skillkit.get(skill)
+        if isinstance(spec, skillkit.Composite):
+            raise skillkit.SkillError(f"'{spec.name}' is a composite skill; it runs through a controller's plan")
+        q = np.asarray(spec.row(params) if params is None or isinstance(params, dict) else params, np.float32)
+        self._fit_params(q.shape[-1] if q.size else 0)
+        return spec.runs.id, q
+
+    def _fit_params(self, k: int) -> None:
+        """Widen the parameter rows for a skill with more parameters (the captured graph is redone)."""
+        w = self.params.shape[1]
+        if k > w:
+            p = np.zeros((self.n, k), np.float32)
+            p[:, :w] = self.params.numpy()
+            self.params = wp.array(p, dtype=float, device=self.cfg.device)
+
+    def _write_skills(self, sk: np.ndarray, pr: np.ndarray) -> None:
+        used = np.unique(sk).tolist()
+        for k in used:
+            skillkit.get(k)  # unknown ids are an error
+        self.skill.assign(sk)
+        self.params.assign(pr)
+        self.skills_in_use = used
 
     # ---- stepping ------------------------------------------------------------------------
     # The per-tick GPU work is a list of operations: a grid build (grid, points)
@@ -460,11 +488,29 @@ class World:
         ops = [(self.sense_grid, self.pos),
                (sensing.find_neighbors, self.n, [self.sense_grid.view, self.pos, self.n, self.sense_radius, self.k_nearest, c.neighbor_capacity, self.max_sense, self.nbr, self.nbr_dist, self.nbr_count, self.alive])]
         ops += [op for s in self.sensors.values() for op in s.stage_ops(self, "sense")]
-        ops += [(skills.run_skills, self.n, [self.pos, self.vel, self.heading, self.skill, self.params, self.nbr, self.nbr_dist, self.nbr_count, c.neighbor_capacity, c.half_size, seed, tick, self.field_dir, self.field_dist, *self.field_meta, self.rep, *self.rep_meta, self.res, *self.res_meta, self.res_scale, self.alive, self.v_des, self.status, self.turn_rate, 1.0 / c.skill_hz, self.heading_next]),
+        ops += [*self._skill_ops(seed, tick),
                (copy_vec3, self.n, [self.heading_next, self.heading])]
         for ext in self._extensions:
             if hasattr(ext, "sense_ops"):
                 ops += ext.sense_ops(self)
+        return ops
+
+    def _skill_ops(self, seed: int, tick: wp.array) -> list:
+        """One kernel per skill in use; each acts only on the agents running it (see skillkit)."""
+        c = self.cfg
+        ctx = skillkit.SkillContext()
+        ctx.pos, ctx.vel, ctx.heading = self.pos, self.vel, self.heading
+        ctx.nbr, ctx.nbr_dist, ctx.nbr_count, ctx.capacity = self.nbr, self.nbr_dist, self.nbr_count, c.neighbor_capacity
+        ctx.half_size, ctx.seed, ctx.tick, ctx.dt = c.half_size, seed, tick, 1.0 / c.skill_hz
+        ops = []
+        for sid in self.skills_in_use:
+            spec = skillkit.get(sid)
+            k = skillkit.kernel(spec)
+            if k not in self._loaded:  # compile before a graph capture
+                wp.load_module(k.module, device=c.device)
+                self._loaded.add(k)
+            ops.append((k, self.n, [ctx, sid, self.skill, self.alive, self.params, self.turn_rate, self.v_des, self.status,
+                                    self.heading_next, *skillkit.bind_inputs(spec, self)]))
         return ops
 
     def _physics_ops(self) -> list:
@@ -662,7 +708,7 @@ class World:
         q = np.asarray(params, np.float32)
         if q.ndim == 1:
             q = np.tile(q, (len(ids), 1))
-        self.set_skills(ids, np.full(len(ids), int(skill)), q)
+        self.set_skills(ids, np.full(len(ids), skillkit.get(skill).runs.id), q)
         if energy is not None and "energy" in self.attr:
             attributes["energy"] = energy
         self.attr.on_spawn(self, ids, attributes)
