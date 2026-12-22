@@ -92,10 +92,102 @@ def contact_forces(
     n_boxes: int,
     alive: wp.array(dtype=int),
     force: wp.array(dtype=wp.vec3),
+):
+    i = wp.tid()
+    if alive[i] == 0:
+        force[i] = wp.vec3(0.0, 0.0, 0.0)
+        vel[i] = wp.vec3(0.0, 0.0, 0.0)
+        return
+    p = pos[i]
+    v = vel[i]
+    ri = radius[i]
+    f = wp.vec3(0.0, 0.0, 0.0)
+    rq = ri + max_radius
+    x0 = grid_coord((p[0] - rq) * grid.inv)
+    x1 = grid_end(x0, grid_coord((p[0] + rq) * grid.inv), grid.dim)
+    y0 = grid_coord((p[1] - rq) * grid.inv)
+    y1 = grid_end(y0, grid_coord((p[1] + rq) * grid.inv), grid.dim)
+    for cy in range(y0, y1 + 1):
+        for cx in range(x0, x1 + 1):
+            bk = grid_bucket(cx, cy, grid.dim)
+            for s in range(grid.starts[bk], grid.ends[bk]):
+                j = grid.ids[s]
+                if j != i and alive[j] != 0:
+                    d = p - pos[j]
+                    dist = wp.length(d)
+                    pen = ri + radius[j] - dist
+                    if pen > 0.0 and dist > 1.0e-6:
+                        n = d / dist
+                        fn = k_contact * pen - c_contact * wp.dot(v - vel[j], n)
+                        if fn > 0.0:
+                            f = f + n * fn
+    for b in range(n_boxes):
+        if box_active[b] != 0:
+            bx = boxes[b]
+            qx = wp.clamp(p[0], bx[0], bx[2])
+            qy = wp.clamp(p[1], bx[1], bx[3])
+            d = wp.vec3(p[0] - qx, p[1] - qy, 0.0)
+            dist = wp.length(d)
+            if dist > 1.0e-6:
+                n = d / dist
+                pen = ri - dist
+                if pen > 0.0:
+                    fn = k_contact * pen - c_contact * wp.dot(v, n)
+                    if fn > 0.0:
+                        f = f + n * fn
+            else:
+                # Center inside the box (an obstacle switched on under the agent): ease it out
+                # through the nearest face instead of a stiff contact impulse.
+                e0 = p[0] - bx[0]
+                e1 = bx[2] - p[0]
+                e2 = p[1] - bx[1]
+                e3 = bx[3] - p[1]
+                em = wp.min(wp.min(e0, e1), wp.min(e2, e3))
+                n = wp.vec3(0.0, 1.0, 0.0)
+                if em == e0:
+                    n = wp.vec3(-1.0, 0.0, 0.0)
+                elif em == e1:
+                    n = wp.vec3(1.0, 0.0, 0.0)
+                elif em == e2:
+                    n = wp.vec3(0.0, -1.0, 0.0)
+                f = f + n * (mass[i] * 20.0)
+    for a in range(2):
+        lo = p[a] - ri + half_size
+        hi = half_size - (p[a] + ri)
+        if lo < 0.0:
+            f[a] = f[a] - k_contact * lo - c_contact * wp.min(v[a], 0.0)
+        if hi < 0.0:
+            f[a] = f[a] + k_contact * hi - c_contact * wp.max(v[a], 0.0)
+    m = mass[i]
+    f = f + m * k_drive * (v_des[i] - v) - m * ground_damping * v
+    force[i] = f
+
+
+@wp.kernel
+def contact_touch(
+    grid: GridView,
+    pos: wp.array(dtype=wp.vec3),
+    vel: wp.array(dtype=wp.vec3),
+    radius: wp.array(dtype=float),
+    mass: wp.array(dtype=float),
+    v_des: wp.array(dtype=wp.vec3),
+    max_radius: float,
+    k_contact: float,
+    c_contact: float,
+    k_drive: float,
+    ground_damping: float,
+    half_size: float,
+    boxes: wp.array(dtype=wp.vec4),
+    box_active: wp.array(dtype=int),
+    n_boxes: int,
+    alive: wp.array(dtype=int),
+    force: wp.array(dtype=wp.vec3),
     heading: wp.array(dtype=wp.vec3),
     touch_acc: wp.array(dtype=float),  # contact force per body sector, collected for a contact sensor
     n_sectors: int,  # 0: no contact sensor, nothing collected
 ):
+    """Contact force per body sector for a contact sensor: the same contacts as contact_forces, kept in a
+    separate kernel so that contact_forces compiles to the same code with or without a sensor."""
     i = wp.tid()
     if alive[i] == 0:
         force[i] = wp.vec3(0.0, 0.0, 0.0)
@@ -177,7 +269,6 @@ def contact_forces(
                 touch(touch_acc, i, n_sectors, heading[i], e, wp.max(-k_contact * hi + c_contact * wp.max(v[a], 0.0), 0.0))
     m = mass[i]
     f = f + m * k_drive * (v_des[i] - v) - m * ground_damping * v
-    force[i] = f
 
 
 @wp.kernel
@@ -516,8 +607,9 @@ class World:
     def _physics_ops(self) -> list:
         c = self.cfg
         return [(self.phys_grid, self.pos),
-                (contact_forces, self.n, [self.phys_grid.view, self.pos, self.vel, self.radius, self.mass, self.v_des, self.max_radius, c.k_contact, c.c_contact, c.k_drive, c.ground_damping, c.half_size, self.boxes, self.box_active, self.n_boxes, self.alive, self.force, self.heading, self._contact_acc, self._contact_sectors]),
-                (integrate, self.n, [self.pos, self.vel, self.force, self.mass, self.dt])] + \
+                (contact_forces, self.n, [self.phys_grid.view, self.pos, self.vel, self.radius, self.mass, self.v_des, self.max_radius, c.k_contact, c.c_contact, c.k_drive, c.ground_damping, c.half_size, self.boxes, self.box_active, self.n_boxes, self.alive, self.force])] + \
+            ([(contact_touch, self.n, [self.phys_grid.view, self.pos, self.vel, self.radius, self.mass, self.v_des, self.max_radius, c.k_contact, c.c_contact, c.k_drive, c.ground_damping, c.half_size, self.boxes, self.box_active, self.n_boxes, self.alive, self.force, self.heading, self._contact_acc, self._contact_sectors])] if self._contact_sectors else []) + \
+               [(integrate, self.n, [self.pos, self.vel, self.force, self.mass, self.dt])] + \
             [op for ext in self._extensions if hasattr(ext, "physics_ops") for op in ext.physics_ops(self)] + \
             [op for s in self.sensors.values() for op in s.stage_ops(self, "physics")]
 
