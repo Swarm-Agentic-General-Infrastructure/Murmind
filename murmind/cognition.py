@@ -151,6 +151,7 @@ class Cognition:
         self.every = max(1, int(round(world.cfg.physics_hz / cfg.check_hz)))
         self.stats = {"wakes": 0, "decisions": 0, "invalid": 0, "gave_up": 0, "by_event": {}}
         self._updates: dict[int, tuple[int, list]] = {}
+        self._sources: list = []  # (fn(now) -> [(agents, info)], kind), see add_event_source
         self.log = log or (DecisionLog(cfg.log_path) if cfg.log_path else None)
         if self.log is not None:
             self.log.bind(self)
@@ -174,6 +175,10 @@ class Cognition:
             got = self.channel.deliver(now)
             got = got[self.ctrl[got] >= 0] if len(got) else got
             self._raise(got, EventKind.MESSAGE)
+        for fn, kind in self._sources:
+            for agents, info in fn(now):
+                agents = np.asarray(agents, int)
+                self._raise(agents[self.ctrl[agents] >= 0] if len(agents) else agents, kind, info)
         self._detect()
         self._wake(now)
         if self.cfg.mode == "sync" and self._backends and self.pending:
@@ -183,6 +188,11 @@ class Cognition:
         self._flush()
         if self.log is not None:
             self.log.on_check()
+
+    def add_event_source(self, fn, kind: EventKind = EventKind.SENSED) -> None:
+        """Wake agents on events found elsewhere: at every check, `fn(now)` returns [(agents, info), ...]
+        (e.g. murmind.regions.Regions.event_source: an object delivered, a region entered)."""
+        self._sources.append((fn, kind))
 
     # ---- controllers ---------------------------------------------------------------------
     def _find_backends(self) -> list:

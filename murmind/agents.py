@@ -24,6 +24,7 @@ class EventKind(IntEnum):
     INVALID = 6  # the previous decision failed validation; the error is in the observation
     HEARTBEAT = 7  # longest allowed gap between decisions
     START = 8
+    SENSED = 9  # raised by an event source (a sensor or region, see Cognition.add_event_source); details in info
 
 
 @dataclass

@@ -15,13 +15,15 @@ from murmind import registry
 from murmind.sensors.base import GaussianNoise, Sensor, SensorLog, sensor_start
 from murmind.sensors.camera import SemanticCamera
 from murmind.sensors.contact import Contact
+from murmind.sensors.home import HomeVector
 from murmind.sensors.lidar import Lidar
 from murmind.sensors.neighbors import Neighbors
 from murmind.sensors.proprio import Proprioception
 from murmind.sensors.rab import RangeBearing
 
 for _name, _cls in (("contact", Contact), ("lidar", Lidar), ("neighbors", Neighbors), ("proprioception", Proprioception),
-                    ("semantic_camera", SemanticCamera), ("range_bearing", RangeBearing)):
+                    ("semantic_camera", SemanticCamera), ("range_bearing", RangeBearing),
+                    ("home_vector", HomeVector)):
     registry.register("sensor", _name, _cls, description=(_cls.__doc__ or "").split("\n")[0])
 registry.register("channel", "range_bearing", RangeBearing, description="skill-level local broadcast with range and bearing")
 
@@ -41,5 +43,5 @@ def __getattr__(name):
     raise AttributeError(f"module 'murmind.sensors' has no attribute {name!r}")
 
 
-__all__ = ["ObjectSensor", "Contact", "GaussianNoise", "Lidar", "Neighbors", "Proprioception", "RangeBearing", "SemanticCamera",
+__all__ = ["ObjectSensor", "Contact", "GaussianNoise", "HomeVector", "Lidar", "Neighbors", "Proprioception", "RangeBearing", "SemanticCamera",
            "Sensor", "SensorLog", "sensor_start"]

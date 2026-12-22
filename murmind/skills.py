@@ -91,6 +91,8 @@ def obstacle_push(p: wp.vec3, rep: wp.array(dtype=wp.vec2), x0: float, y0: float
 # which the built-in skills skip.
 register_input("field", FieldView, lambda world, name: world._field(name).view, "a scalar field by name")
 register_input("vfield", FieldView2, lambda world, name: world._field(name, wp.vec2).view, "a vec2 field by name")
+register_input("attr", None, lambda world, name: world.attr[name] if name in world.attr else world.add_attribute(name),
+               "a per-agent attribute by name, added from its registered AttributeSpec if missing (annotate its array type)")
 register_input("resource_scale", float, lambda world, _arg: world.res_scale,
                "resource amount counted as plenty (set by the ecology)")
 
