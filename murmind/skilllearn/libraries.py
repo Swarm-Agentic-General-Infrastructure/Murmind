@@ -152,6 +152,12 @@ class Summarize:
         self.name = name or self.name
         self.calls = 0
 
+    def state_dict(self) -> dict:
+        return {"calls": self.calls}
+
+    def load_state_dict(self, d: dict) -> None:
+        self.calls = int(d["calls"])
+
     def __call__(self, libs: "SkillLibraries", agent: int, rng: np.random.Generator) -> list[dict]:
         if rng.random() >= self.p:
             return []
@@ -509,6 +515,46 @@ class SkillLibraries:
         self._freq_before = freq
         self._born, self._pruned, self.events = [], [], []
         return row
+
+    # ---- checkpoints (murmind.checkpoint) ------------------------------------------------------------
+    def state_dict(self) -> dict:
+        """The libraries, idle counts, lineage evidence (each Evidence once, however many lineages share it), the pool,
+        the generation, the record bookkeeping, the random generator and the operators' own state. The learned skills
+        themselves are in the skill registry, which a world checkpoint saves."""
+        table, index = [], {}
+        lineage = []
+        for evs in self.lineage:
+            row = []
+            for e in evs:
+                if id(e) not in index:
+                    index[id(e)] = len(table)
+                    table.append(e.to_dict())
+                row.append(index[id(e)])
+            lineage.append(row)
+        return {"n": self.n, "libs": self.libs, "idle": self.idle, "evidence": table, "lineage": lineage,
+                "pool": self.pool, "keys": self._keys, "generation": self.generation, "events": self.events,
+                "parents": self.parents, "freq_before": dict(self._freq_before), "born": self._born,
+                "pruned": self._pruned, "rng": self.rng.bit_generator.state,
+                "operators": [op.state_dict() if hasattr(op, "state_dict") else None for op in self.operators]}
+
+    def load_state_dict(self, d: dict) -> None:
+        if int(d["n"]) != self.n:
+            raise ValueError(f"the saved libraries have {d['n']} slots, these {self.n}")
+        table = [Evidence.from_dict(e) for e in d["evidence"]]
+        self.libs = [list(lib) for lib in d["libs"]]
+        self.idle = [dict(i) for i in d["idle"]]
+        self.lineage = [[table[k] for k in row] for row in d["lineage"]]
+        self.pool = {k: dict(v) for k, v in d["pool"].items()}
+        self._keys = dict(d["keys"])
+        self.generation = int(d["generation"])
+        self.events = list(d["events"])
+        self.parents = None if d["parents"] is None else np.asarray(d["parents"])
+        self._freq_before = Counter(d["freq_before"])
+        self._born, self._pruned = list(d["born"]), list(d["pruned"])
+        self.rng.bit_generator.state = d["rng"]
+        for op, s in zip(self.operators, d["operators"]):
+            if s is not None and hasattr(op, "load_state_dict"):
+                op.load_state_dict(s)
 
     def close(self) -> None:
         for f in (self._log, self._tree):

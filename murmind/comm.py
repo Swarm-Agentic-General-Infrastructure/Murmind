@@ -65,3 +65,19 @@ class LocalChannel:
     def take(self, agent: int) -> list[_Mail]:
         mail, self.inbox[agent] = self.inbox[agent], []
         return mail
+
+    # ---- checkpoints (murmind.checkpoint) ----------------------------------------------------
+    def state_dict(self) -> dict:
+        from dataclasses import asdict
+
+        return {"rng": self.rng.bit_generator.state, "stats": self.stats,
+                "in_transit": [asdict(m) for m in self.in_transit],
+                "inbox": {a: [asdict(m) for m in box] for a, box in enumerate(self.inbox) if box}}
+
+    def load_state_dict(self, d: dict) -> None:
+        self.rng.bit_generator.state = d["rng"]
+        self.stats = dict(d["stats"])
+        self.in_transit = [_Mail(**m) for m in d["in_transit"]]
+        self.inbox = [[] for _ in range(len(self.inbox))]
+        for a, box in d["inbox"].items():
+            self.inbox[int(a)] = [_Mail(**m) for m in box]

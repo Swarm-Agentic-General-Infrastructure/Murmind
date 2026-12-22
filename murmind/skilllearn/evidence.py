@@ -161,6 +161,22 @@ class Evidence:
                 out.usage[k] = u
         return out
 
+    def to_dict(self) -> dict:
+        """Everything in this evidence, as plain values and numpy arrays (for checkpoints; from_dict reads it)."""
+        from dataclasses import asdict
+
+        return {"usage": {k: asdict(u) for k, u in self.usage.items()},
+                "traces": [{"agent": t.agent, "source": t.source, "steps": [asdict(s) for s in t.steps]} for t in self.traces],
+                "genomes": [dict(g.__dict__) for g in self.genomes], "scene": self.scene, "sources": self.sources,
+                "models": self.models, "decisions": self.decisions, "playbooks": self.playbooks}
+
+    @staticmethod
+    def from_dict(d: dict) -> Evidence:
+        return Evidence({k: Usage(**u) for k, u in d["usage"].items()},
+                        [Trace(t["agent"], t["source"], [Step(**s) for s in t["steps"]]) for t in d["traces"]],
+                        [GenomeSet(**g) for g in d["genomes"]], d["scene"], d["sources"], d["models"], d["decisions"],
+                        d["playbooks"])
+
     def summary(self, examples: int = 3) -> dict:
         """A compact, JSON-ready view (what a model-based summarizer is shown)."""
         d = {"scene": self.scene, "sources": self.sources,

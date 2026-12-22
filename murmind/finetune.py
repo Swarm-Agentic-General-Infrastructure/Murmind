@@ -112,8 +112,8 @@ class _Sim:
         cog.controllers += [_StandIn(parse_json_decision) for _ in range(st["n_controllers"] - len(cog.controllers))]
         cog._backends = []  # forget the backends of the last replay
         cog._backends = cog._find_backends()
-        cog._backends += [_StandIn(None) for _ in range(1 + max([g["index"] for g in st["gateways"]], default=-1)
-                                                        - len(cog._backends))]
+        idx = [g["index"] for g in st["gateways"] + st.get("fast", [])]
+        cog._backends += [_StandIn(None) for _ in range(1 + max(idx, default=-1) - len(cog._backends))]
         self.world.restore((meta, arrays))
         cog._backends = []
         cog._backends = cog._find_backends()

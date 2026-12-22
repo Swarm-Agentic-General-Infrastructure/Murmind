@@ -163,6 +163,21 @@ class SkillLibrary:
                 out.append(e.name)
         return out
 
+    # ---- checkpoints (murmind.checkpoint) ----------------------------------------------------------
+    def state_dict(self) -> dict:
+        """Every version of every entry. Registered skills are in the skill registry, which a world checkpoint saves."""
+        return {"entries": [[{"proposal": e.proposal.to_dict(), "version": e.version, "status": e.status,
+                              "evals": e.evals, "usage": e.usage, "notes": e.notes} for e in v]
+                            for v in self.entries.values()]}
+
+    def load_state_dict(self, d: dict) -> None:
+        self.entries = {}
+        for versions in d["entries"]:
+            for r in versions:
+                e = Entry(SkillProposal.from_dict(r["proposal"]), r["version"], r["status"], list(r["evals"]),
+                          dict(r["usage"]), list(r["notes"]))
+                self.entries.setdefault(e.name, []).append(e)
+
     # ---- files --------------------------------------------------------------------------------------
     def save(self, path: str) -> None:
         with open(path, "w") as f:

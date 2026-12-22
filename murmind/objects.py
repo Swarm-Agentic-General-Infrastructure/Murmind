@@ -487,7 +487,8 @@ class Objects:
             a = wp.zeros(cap, dtype=t, device=self.device)
             if k in old:
                 h = a.numpy()
-                h[: self.n] = old[k]
+                m = min(self.n, cap)  # smaller only when a checkpoint is restored (its arrays are copied in after)
+                h[:m] = old[k][:m]
                 a.assign(h)
             setattr(self, k, a)
         self.n = cap
@@ -593,6 +594,21 @@ class Objects:
                 (object_integrate, self.n, [ob, self.mass, self.inertia, self.friction, self.damping, self.fixed,
                                             self.force, oc.gravity, oc.v_static, w.dt]),
                 (self.grid, self.pos)]
+
+    # ---- checkpoints (murmind.checkpoint) ------------------------------------------------
+    def layout(self) -> dict:
+        """Host state that sizes the GPU arrays: storage capacity and the object grid's cell."""
+        return {"capacity": self.n, "max_bound": self.max_bound, "grid_cell": self._grid_cell}
+
+    def load_layout(self, d: dict) -> None:
+        """Storage and grid sized as in `d` (the checkpoint's arrays are copied in afterwards)."""
+        if int(d["capacity"]) != self.n:
+            self._alloc(int(d["capacity"]))
+        if self._grid_cell != d["grid_cell"]:
+            self.max_bound, self._grid_cell = float(d["max_bound"]), float(d["grid_cell"])
+            self.grid = Grid(self.n, self._grid_cell, self.world.cfg.half_size, self.device, alive=self.alive)
+        self.max_bound = float(d["max_bound"])
+        self._view = None
 
     # ---- observer side ------------------------------------------------------------------
     def inside(self, center, radius: float) -> np.ndarray:

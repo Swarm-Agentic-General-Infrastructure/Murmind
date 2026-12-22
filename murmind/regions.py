@@ -327,8 +327,19 @@ class Regions:
 
     # ---- checkpoints -------------------------------------------------------------------------
     def state_dict(self) -> dict:
-        self.collect()
-        return {"log": list(self._log), "obj_n": self._obj_n}
+        """Host state: the collected log, the first skill period and the size of the per-object arrays. The device
+        counters, flags and the deliveries not yet collected are GPU arrays, which the checkpoint saves."""
+        return {"log": list(self._log), "obj_n": self._obj_n, "start_tick": self.start_tick}
+
+    def load_layout(self, d: dict) -> None:
+        """Before the checkpoint's arrays are copied in: per-object arrays as large as when it was saved."""
+        n = int(d["obj_n"])
+        if n != self._obj_n:
+            self.done_at = wp.full(n, -1, dtype=int, device=self.device)
+            self.done_born = wp.zeros(n, dtype=float, device=self.device)
+            self._obj_n = n
 
     def load_state_dict(self, d: dict) -> None:
         self._log = list(d["log"])
+        if "start_tick" in d:
+            self.start_tick = int(d["start_tick"])

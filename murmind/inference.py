@@ -408,6 +408,12 @@ class RecordedLatency:
     def __call__(self, request: Request, output_tokens: int, bound: float) -> float:
         return bound
 
+    def state_dict(self) -> dict:  # for checkpoints (murmind.checkpoint)
+        return {"rng": self.rng.bit_generator.state}
+
+    def load_state_dict(self, d: dict) -> None:
+        self.rng.bit_generator.state = d["rng"]
+
     def describe(self) -> dict:
         return {"kind": "recorded", "samples": len(self.samples), "median": round(float(np.median(self.samples)), 4),
                 "scale": self.scale, "seed": self.seed, "source": self.source}
