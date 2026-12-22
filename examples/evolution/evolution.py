@@ -9,12 +9,12 @@ few patches, or follows a continuous random field that changes in space and time
 with --length for the size of rich areas and --period for how fast they change), always with
 the same total amount. Nothing else differs.
 
-    python examples/evolution/evolution.py --env uniform --minutes 60 --out uniform.jsonl --genomes-out uniform.npz
-    python examples/evolution/evolution.py --env patches --minutes 60 --out patches.jsonl --genomes-out patches.npz
+    python examples/evolution/evolution.py --env field --length 10 --period 0 --total 8000 --minutes 360 --genomes-out fixed.npz
+    python examples/evolution/evolution.py --env field --length 10 --period 60 --total 8000 --minutes 360 --genomes-out moving.npz
 
 Cross test: start from the traits evolved in the other environment, with mutation off:
 
-    python examples/evolution/evolution.py --env patches --genomes-in uniform.npz --mutation 0 --minutes 20
+    python examples/evolution/evolution.py --env field --length 10 --period 60 --total 8000 --genomes-in fixed.npz --mutation 0 --minutes 20
 """
 
 from __future__ import annotations
