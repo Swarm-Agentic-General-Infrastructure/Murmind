@@ -1,0 +1,35 @@
+# Evolution
+
+The same starting swarm evolves in two environments that differ only in where the food is. Agents forage with eight traits of their own (alignment, cohesion, separation, speed, noise, following the food gradient, slowing on food). Eating gives energy, living and moving cost it, agents with no energy die, and agents with enough energy have an offspring beside them that inherits their traits with small mutations. Different environments evolve different agents, and different collective behavior emerges.
+
+![evolution](figures/evolution.gif)
+
+*Left: food spread evenly. Right: the same total amount in eight patches. Both start from the same 2,000 agents with random traits. Disc color marks groups (within 1.6 m, heading within 45 degrees); gray agents are alone. After 24 simulated hours the agents on the left roam alone and follow the food gradient, and those on the right stay on the patches in dense groups.*
+
+## Run
+
+```bash
+python examples/evolution/evolution.py --env uniform --total 8000 --minutes 1440 --genomes-out uniform.npz --out uniform.jsonl
+python examples/evolution/evolution.py --env patches --total 8000 --minutes 1440 --genomes-out patches.npz --out patches.jsonl
+```
+
+Useful flags: `--mutation` (mutation size, 0 turns evolution off), `--genomes-in` (start from saved traits), `--genomes-every` (save traits during the run), `--births` (birth log for lineages), `--record run.mrec`.
+
+## What you get
+
+After 24 simulated hours (mean of 3 seeds):
+
+| | Uniform food | Patchy food |
+|---|---|---|
+| Generations | 62 | 140 |
+| Population | 1,970 | 3,090 |
+| Evolved speed | 0.42 m/s | 0.14 m/s |
+| Evolved noise | 0.05 | 0.40 |
+| Following the food gradient | 2.6 | 1.1 |
+| Groups of 5 or more | 0 | 57 |
+
+Each environment selects its own traits. With the two evolved populations mixed 50/50 and mutation off, the uniform-evolved line takes over the uniform environment within 10 minutes and the patch-evolved line takes over the patchy one within 20 minutes, in all seeds.
+
+Speed: one run is about 7x real time on one A100 40GB (about 3,000 agents with births and deaths).
+
+![evolution](figures/evolution.png)
