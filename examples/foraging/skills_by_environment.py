@@ -4,17 +4,24 @@ Every robot of a central-place foraging swarm (murmind.bench.foraging, 100 robot
 600 s) is controlled by a language model (llm.py). The loop, per seed distribution (random,
 power_law, clustered), with murmind.skilllearn:
 
-    round0     episodes with the base foraging skills, decisions and outcomes logged
-    summarize  SequenceMiner and LLMSummarizer (the same model, reading the evidence; the prompt does not
-               name the distribution) propose skills; each is validated into the distribution's SkillLibrary
-    abtest     base skills vs base skills plus one proposal, same seeds (round 0 is the baseline arm);
-               BetterThanBaseline admits the winners, tagged with the scene {"distribution": ...}
-    round1     a SceneRetriever offers each scene the skills admitted for it; compared with round 0
+    round0      episodes with the base foraging skills, decisions and outcomes logged
+    then cycles k = 1, 2, ... (--cycle k):
+    summarize   SequenceMiner and LLMSummarizer (the same model; the prompt shows skill use, frequent
+                sequences and what happened around pick-ups and deliveries, and does not name the distribution)
+                propose skills from the logs of round k-1; each is validated
+    abtest      the skills of round k-1 ("base") vs the same plus one proposal, same seeds, run side by side
+                so that both arms see the same server load (latency)
+    admit       BetterThanBaseline (fixed in advance: CIs apart, or at least --margin of the baseline mean better)
+                admits the winners into the distribution's SkillLibrary, tagged with the scene {"distribution": ...}
+    next_round  round k: a SceneRetriever offers each scene the skills admitted for it, side by side with a
+                control arm that reruns round k-1's skill set
+    export      the round-0 decisions as fine-tuning data (TRL format), all and those followed by a delivery
 
-Episodes run as separate processes, several at a time, against the same model servers:
+Episodes run as separate processes, several at a time, against the same model servers; the simulations
+can run on the CPU (--gpus cpu), which leaves the GPUs to the model servers:
 
-    python -m murmind.serve --model Qwen/Qwen3-8B --gpus 2,3 --urls-file urls.txt
-    python examples/foraging/skills_by_environment.py all --urls $(cat urls.txt) --out runs/flagship --parallel 5
+    python -m murmind.serve --model Qwen/Qwen3-8B --gpus 0,1,2,3 --urls-file urls.txt
+    python examples/foraging/skills_by_environment.py all --urls $(cat urls.txt) --out runs/flagship --parallel 15 --gpus cpu
     python examples/foraging/skills_by_environment.py episode --distribution clustered --seed 1 --urls ... --out runs/x
 """
 
@@ -50,13 +57,13 @@ def episode(a) -> None:
     tag = f"{a.distribution}_{a.arm}_s{a.seed}"
     scene = {"distribution": a.distribution}
     offer = None
-    if a.proposal:
+    if a.library:  # the skills admitted so far for this scene
+        offer = SceneRetriever(SkillLibrary.load(a.library), scene=scene, k=3, always=list(llm.BASE))
+    if a.proposal:  # plus the proposal on trial
         prop = SkillProposal.from_dict(json.loads(Path(a.proposal).read_text()))
         prop.register(meta={"trial": True})
-        offer = lambda ag, o, e: llm.BASE + [prop.name]  # noqa: E731
-    elif a.library:
-        lib = SkillLibrary.load(a.library)
-        offer = SceneRetriever(lib, scene=scene, k=3, always=list(llm.BASE))
+        known = offer or (lambda ag, o, e: list(llm.BASE))
+        offer = lambda ag, o, e: list(known(ag, o, e)) + [prop.name]  # noqa: E731
     llm.CONFIG.update(urls=a.urls.split(","), model=a.model, log=str(out / f"{tag}.decisions.jsonl"), offer=offer,
                       meta={"scene": scene, "round": a.arm, "seed": a.seed})
     p = {"controller": "llm", "distribution": a.distribution, "n": a.n, "seconds": a.seconds, "decide_every": 0.25}
@@ -97,6 +104,15 @@ def result(out: Path, dist: str, arm: str, seed: int) -> dict | None:
     return json.loads(f.read_text()) if f.exists() else None
 
 
+def dirs(a, d: str = "") -> dict:
+    """Folders of cycle `a.cycle` (k): evidence from round k-1, summaries, A/B arms, the library of cycle k-1, round k."""
+    root, k = Path(a.out), a.cycle
+    sfx = "" if k == 1 else str(k)
+    prev = None if k == 1 else root / ("summaries" if k == 2 else f"summaries{k - 1}") / d / "library.jsonl"
+    return {"evidence": root / f"round{k - 1}", "summ": root / f"summaries{sfx}" / d, "ab": root / f"ab{sfx}",
+            "prev_library": prev, "round": root / f"round{k}", "base_arm": f"round{k - 1}", "arm": f"round{k}"}
+
+
 # ---- rounds ---------------------------------------------------------------------------------------
 def round0(a) -> None:
     out = Path(a.out) / "round0"
@@ -110,13 +126,14 @@ def summarize(a) -> None:
     from murmind.inference import RemoteGateway
     from murmind.skilllearn import LLMSummarizer, PresetMiner, SequenceMiner, SkillLibrary, from_log
 
-    root = Path(a.out)
     gw = RemoteGateway(a.urls.split(","), a.model, max_concurrency=4, request_timeout=600.0,
                        extra_body={"chat_template_kwargs": {"enable_thinking": False}})
     for d in a.distributions:
+        P = dirs(a, d)
+        prev = SkillLibrary.load(str(P["prev_library"])) if P["prev_library"] else None  # admitted skills are registered
         ev = None
         for s in a.seeds:
-            e = from_log(str(root / "round0" / f"{d}_round0_s{s}.decisions.jsonl"))
+            e = from_log(str(P["evidence"] / f"{d}_{P['base_arm']}_s{s}.decisions.jsonl"))
             ev = e if ev is None else ev.merge(e)
         ev.scene = {"distribution": d}
         summ = LLMSummarizer(gw, template=summary_prompt, max_skills=4, max_tokens=1500, model=a.model)
@@ -135,7 +152,7 @@ def summarize(a) -> None:
             rows.append({"name": p.name, "kind": p.kind, "by": p.provenance.get("summarizer"), "status": e.status,
                          "notes": e.notes, "definition": p.definition, "description": p.description})
             print(json.dumps({"distribution": d, **rows[-1]}), flush=True)
-        dd = root / "summaries" / d
+        dd = P["summ"]
         dd.mkdir(parents=True, exist_ok=True)
         (dd / "llm_prompt.txt").write_text(summ.last_prompt or "")
         (dd / "llm_answer.txt").write_text(summ.last_answer or "")
@@ -143,6 +160,9 @@ def summarize(a) -> None:
         (dd / "evidence.json").write_text(json.dumps({**evidence_view(ev), "sequences": sequences(ev),
                                                        "foraging": foraging_stats(ev.sources)}, indent=1, default=float))
         lib.save(str(dd / "candidates.jsonl"))
+        for e in list(prev or []):
+            if e.status == "admitted" and e.name in skillkit.REGISTRY:
+                skillkit.unregister(e.name)
     gw.close()
 
 
@@ -233,67 +253,88 @@ def foraging_stats(paths: list[str]) -> dict:
 
 
 def summary_prompt(ev) -> str:
-    skills = "\n".join(llm.tool_lines(llm.BASE + ["carry_home", "release", "go_home"]))
+    extra = [x.name for x in skillkit.REGISTRY.values() if (x.meta or {}).get("library")]  # admitted in earlier cycles
+    skills = "\n".join(llm.tool_lines(llm.BASE + ["carry_home", "release", "go_home"] + extra))
     evidence = {**evidence_view(ev), "sequences": sequences(ev), "foraging": foraging_stats(ev.sources)}
     return SUMMARY.format(max_skills=4, skills=skills, evidence=json.dumps(evidence, separators=(",", ":"), default=float))
 
 
+def interleave(jobs: list, control: list) -> list:
+    """Spread the control jobs evenly over the others, so that both arms see the same server load."""
+    out, k = list(jobs), max(1, len(jobs) // max(len(control), 1) + 1)
+    for i, c in enumerate(control):
+        out.insert(min(i * k, len(out)), c)
+    return out
+
+
 def abtest(a) -> None:
-    """Run the candidate arms (round 0 is the baseline arm), then admit by BetterThanBaseline."""
+    """Run the candidate arms and, at the same time, the baseline arm ("base": the skills of round k-1)."""
     from murmind.skilllearn import SkillLibrary
 
-    root = Path(a.out)
-    jobs = []
+    jobs, control = [], []
     for d in a.distributions:
-        lib = SkillLibrary.load(str(root / "summaries" / d / "candidates.jsonl"), register=False)
+        P = dirs(a, d)
+        lib_arg = ["--library", str(P["prev_library"])] if P["prev_library"] else []
+        control += [["--distribution", d, "--seed", str(s), "--arm", "base", "--out", str(P["ab"]), *common(a), *lib_arg]
+                    for s in a.seeds if result(P["ab"], d, "base", s) is None]
+        lib = SkillLibrary.load(str(P["summ"] / "candidates.jsonl"), register=False)
         for e in lib.with_status("candidate"):
-            f = root / "summaries" / d / f"proposal_{e.name}.json"
+            f = P["summ"] / f"proposal_{e.name}.json"
             f.write_text(json.dumps(e.proposal.to_dict()))
             for s in a.seeds:
-                if result(root / "ab", d, e.name, s) is None:
+                if result(P["ab"], d, e.name, s) is None:
                     jobs.append(["--distribution", d, "--seed", str(s), "--arm", e.name, "--proposal", str(f),
-                                 "--out", str(root / "ab"), *common(a)])
-    launch(jobs, a.parallel, a.gpus.split(","), root / "ab" / "logs")
+                                 "--out", str(P["ab"]), *common(a), *lib_arg])
+    launch(interleave(jobs, control), a.parallel, a.gpus.split(","), dirs(a)["ab"] / "logs")
 
 
 def admit(a) -> None:
     from murmind.skilllearn import ABResult, Arm, BetterThanBaseline, SkillLibrary, from_log
 
-    root = Path(a.out)
     rows = []
     for d in a.distributions:
-        lib = SkillLibrary.load(str(root / "summaries" / d / "candidates.jsonl"), register=False)
-        base = Arm("baseline", list(llm.BASE), [result(root / "round0", d, "round0", s)["result"][METRIC] for s in a.seeds])
+        P = dirs(a, d)
+        prev = SkillLibrary.load(str(P["prev_library"])) if P["prev_library"] else SkillLibrary()
+        lib = SkillLibrary.load(str(P["summ"] / "candidates.jsonl"), register=False)
+        base = Arm("baseline", list(llm.BASE), [result(P["ab"], d, "base", s)["result"][METRIC] for s in a.seeds])
         rule = BetterThanBaseline(margin=a.margin * base.mean)
         for e in lib.with_status("candidate"):
-            vals = [result(root / "ab", d, e.name, s) for s in a.seeds]
+            vals = [result(P["ab"], d, e.name, s) for s in a.seeds]
             if any(v is None for v in vals):
                 continue
             cand = Arm(e.name, list(llm.BASE) + [e.name], [v["result"][METRIC] for v in vals])
             r = ABResult(e.name, {"distribution": d}, METRIC, True, list(a.seeds), base, cand, rule=str(rule))
             r.admitted = bool(rule(r))
             lib.add_eval(r)
-            used = [from_log(str(root / "ab" / f"{d}_{e.name}_s{s}.decisions.jsonl")).usage.get(e.name) for s in a.seeds]
+            used = [from_log(str(P["ab"] / f"{d}_{e.name}_s{s}.decisions.jsonl")).usage.get(e.name) for s in a.seeds]
             rows.append({"distribution": d, **r.to_dict(), "calls": [u.calls if u else 0 for u in used],
                          "success_rate": [None if u is None or u.success_rate is None else round(u.success_rate, 3) for u in used]})
             print(json.dumps(rows[-1]), flush=True)
         for e in list(lib):
             if e.status == "candidate":
                 lib.admit(e.name)
-        lib.save(str(root / "summaries" / d / "library.jsonl"))
+        for name, versions in prev.entries.items():  # the library grows: earlier cycles' entries are kept
+            lib.entries.setdefault(name, versions)
+        lib.save(str(P["summ"] / "library.jsonl"))
         for e in list(lib):
             if e.name in skillkit.REGISTRY and e.status == "admitted":
                 skillkit.unregister(e.name)
-    (root / "ab_results.json").write_text(json.dumps(rows, indent=1, default=float))
+    (dirs(a)["summ"] / "ab_results.json").write_text(json.dumps(rows, indent=1, default=float))
 
 
-def round1(a) -> None:
-    root = Path(a.out)
-    out = root / "round1"
-    jobs = [["--distribution", d, "--seed", str(s), "--arm", "round1", "--library", str(root / "summaries" / d / "library.jsonl"),
-             "--out", str(out), *common(a)] + (["--record"] if s == a.record_seed else [])
-            for s in a.seeds for d in a.distributions if result(out, d, "round1", s) is None]
-    launch(jobs, a.parallel, a.gpus.split(","), out / "logs")
+def next_round(a) -> None:
+    """Round k: every scene is offered the skills admitted for it so far; at the same time a control arm
+    ("control<k>") reruns round k-1's skill set under the same server load."""
+    P = dirs(a)
+    jobs = [["--distribution", d, "--seed", str(s), "--arm", P["arm"], "--library", str(dirs(a, d)["summ"] / "library.jsonl"),
+             "--out", str(P["round"]), *common(a)] + (["--record"] if s == a.record_seed else [])
+            for s in a.seeds for d in a.distributions if result(P["round"], d, P["arm"], s) is None]
+    ctl = f"control{a.cycle}"
+    control = [["--distribution", d, "--seed", str(s), "--arm", ctl, "--out", str(P["round"]), *common(a)]
+               + (["--library", str(dirs(a, d)["prev_library"])] if dirs(a, d)["prev_library"] else [])
+               for s in a.seeds for d in a.distributions if result(P["round"], d, ctl, s) is None]
+    launch([j for pair in zip(jobs, control) for j in pair] + jobs[len(control):] + control[len(jobs):], a.parallel,
+           a.gpus.split(","), P["round"] / "logs")
 
 
 def export(a) -> None:
@@ -324,16 +365,18 @@ def export(a) -> None:
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("part", choices=["episode", "round0", "summarize", "abtest", "admit", "round1", "export", "all"])
+    ap.add_argument("part", choices=["episode", "round0", "summarize", "abtest", "admit", "next_round", "export", "all"])
     ap.add_argument("--urls", required=True, help="model servers, comma-separated")
     ap.add_argument("--model", default="Qwen/Qwen3-8B")
     ap.add_argument("--out", default="runs/flagship")
     ap.add_argument("--distributions", nargs="+", default=list(DISTRIBUTIONS))
     ap.add_argument("--seeds", type=int, nargs="+", default=[1, 2, 3, 4, 5])
+    ap.add_argument("--cycle", type=int, default=1, help="summarize, abtest, admit, next_round: cycle k (evidence from round k-1)")
     ap.add_argument("--n", type=int, default=100)
     ap.add_argument("--seconds", type=float, default=600.0)
     ap.add_argument("--parallel", type=int, default=4, help="episodes at a time")
     ap.add_argument("--gpus", default="cuda:0", help="devices for the simulations, comma-separated")
+    ap.add_argument("--cycles", type=int, default=2, help="all: summarize-test-admit cycles")
     ap.add_argument("--record-seed", type=int, default=1, help="record this seed's round 0 and round 1 (.mrec)")
     ap.add_argument("--margin", type=float, default=0.1, help="admission margin, as a share of the baseline mean")
     ap.add_argument("--presets", action="store_true", help="also mine presets of skill parameters")
@@ -348,8 +391,10 @@ def main() -> None:
     ap.add_argument("--device", default="cuda:0")
     a = ap.parse_args()
     if a.part == "all":
-        for f in (round0, summarize, abtest, admit, round1):
-            f(a)
+        round0(a)
+        for a.cycle in range(1, a.cycles + 1):
+            for f in (summarize, abtest, admit, next_round):
+                f(a)
     else:
         globals()[a.part](a)
 
