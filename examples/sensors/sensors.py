@@ -73,10 +73,16 @@ def main() -> None:
     pos0 = world.pos.numpy()[:, :2].copy()
     h0 = world.heading.numpy()[:, :2].copy()
     legged = type_id == 0
-    errors = []
+    i = int(np.flatnonzero(type_id == 1)[0])
+    j = int(np.flatnonzero(legged)[0])
+    errors, snap = [], {}
     t0 = time.time()
     for period in range(int(args.seconds * world.cfg.skill_hz)):
+        seen = (world.pos.numpy()[:, :2], world.heading.numpy()[:, :2]) if args.out and period % camera.every == 0 else None
         world.step(world.ticks_per_skill)  # the sensors run inside step(), in the CUDA graph
+        if seen:  # every sensor updated at the start of this period: keep what they saw, and from where
+            snap = {"pos": seen[0], "heading": seen[1], "time": world.time - world.ticks_per_skill * world.dt,
+                    **{f"{s.name}.{k}": s.read(k).copy() for s in (lidar, camera, radio, nbrs) for k in s.outputs}}
         wp.launch(broadcast, dim=world.n, inputs=[lidar.outputs["ranges"], lidar.valid, contact.outputs["bumped"], tid,
                                                   world.vel, radio.inputs["tx"], radio.inputs["tx_on"]],
                   device=args.device)
@@ -88,34 +94,27 @@ def main() -> None:
     world.sync()
     wall = time.time() - t0
 
-    i = int(np.flatnonzero(type_id == 1)[0])
-    j = int(np.flatnonzero(legged)[0])
     print(f"{args.n} agents, {args.seconds:.0f} s simulated in {wall:.1f} s")
     print(f"\nwheeled robot {i}")
-    print("  lidar ranges [m]:", np.round(lidar.read("ranges")[i], 1).tolist())
+    print("  lidar ranges [m]:", np.round(lidar.read("ranges")[i].astype(float), 1).tolist())
     print("  camera:", json.dumps(camera.describe(i, TYPES)))
     print("  radio:", json.dumps([{**m, "range": round(m["range"], 2), "bearing": round(m["bearing"], 2),
-                                   "msg": np.round(m["msg"], 2).tolist()} for m in radio.received(i)]))
-    print("  touch [N]:", np.round(contact.read("sector_force")[i], 1).tolist(), "bumped", int(contact.read("bumped")[i]))
+                                   "msg": [round(x, 2) for x in m["msg"]]} for m in radio.received(i)]))
+    print("  touch [N]:", np.round(contact.read("sector_force")[i].astype(float), 1).tolist(), "bumped", int(contact.read("bumped")[i]))
     c = int(nbrs.read("count")[j])
     print(f"\nlegged robot {j}")
     print("  neighbors (id, range m, bearing deg):",
           [(int(a), round(float(r), 2), round(float(np.degrees(b)))) for a, r, b in
            zip(nbrs.read("ids")[j, :c], nbrs.read("range")[j, :c], nbrs.read("bearing")[j, :c])])
-    print("  odometry (x, y, yaw):", np.round(odo.read("odom")[j], 2).tolist())
+    print("  odometry (x, y, yaw):", np.round(odo.read("odom")[j].astype(float), 2).tolist())
     print(f"\nlegged robots see {nbrs.read('count')[legged].mean():.2f} neighbors on average "
           f"(the world's list without fov and occlusion: {world.nbr_count.numpy()[legged].mean():.2f})")
     print(f"odometry error after {errors[-1][0]:.0f} s: {errors[-1][1]:.2f} m over {errors[-1][2]:.1f} m traveled")
     print(f"agents touching something now: {int(contact.read('bumped').sum())}")
 
     if args.out:
-        snap = {"pos": world.pos.numpy()[:, :2], "heading": world.heading.numpy()[:, :2], "radius": world.radius.numpy(),
-                "type_id": type_id, "boxes": scene.env.boxes, "half": args.half, "agent": i, "beams": lidar.angles(),
-                "odom_error": np.array(errors)}
-        for s in (lidar, camera, radio, nbrs, contact):
-            for k in s.outputs:
-                snap[f"{s.name}.{k}"] = s.read(k)
-        np.savez_compressed(args.out, **snap)
+        np.savez_compressed(args.out, **snap, radius=world.radius.numpy(), type_id=type_id, boxes=scene.env.boxes,
+                            agent=i, beams=lidar.angles(), odom_error=np.array(errors))
 
 
 if __name__ == "__main__":
