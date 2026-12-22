@@ -620,6 +620,7 @@ class Cognition:
             CALLS.update(c.skill for c in dec.skill_calls)
             if self.transfer is not None:
                 self.transfer.used(a, [c.skill for c in dec.skill_calls], w.time)
+            self.cut.pop(a, None)  # the old plan's nested composite no longer bounds anything
             self._apply_call(a, calls[0], refs)
             self.plans[a] = [(c, refs) for c in calls[1:]]
         self.retries[a] = 0
