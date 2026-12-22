@@ -16,7 +16,7 @@ Murmind is the simulation platform for building intelligent robot swarms.
 
 In Murmind, every robot is controlled by a foundation model. The model looks at what the robot senses around it and calls skills, such as following a neighbor, pushing an object or messaging a peer, and the skills carry out the motion. Coordination grows out of these local interactions, and this is how a swarm scales and how its intelligence emerges.
 
-No swarm exists in a vacuum. In Murmind, the environment is not a backdrop but the force that steers how a swarm emerges and evolves.
+No swarm exists in a vacuum. In Murmind, the environment shapes what a swarm learns to do: put it in a different world, and different skills and behaviors emerge.
 
 Build, train and test your swarm in one place, from a handful of robots to tens of thousands.
 
