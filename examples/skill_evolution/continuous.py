@@ -247,6 +247,10 @@ def main() -> None:
     ap.add_argument("--forget-after", type=int, default=4, help="windows a learned skill may go uncalled")
     ap.add_argument("--memory", type=int, default=4, help="windows of a lineage's evidence the operators see")
     ap.add_argument("--control", action="store_true", help="no variation (Forget only): libraries stay empty")
+    ap.add_argument("--frozen", action="store_true", help="no operators at all (not even Forget): libraries never change")
+    ap.add_argument("--library", default="",
+                    help="JSON file {skills: [{name, kind, description, definition}, ...] in dependency order, library: "
+                         "[names]}: the skills are registered and every library starts as `library`")
     ap.add_argument("--controller", choices=["evolving", "primitive"], default="evolving",
                     help="evolving: the foraging skills (foragers.py); primitive: short motion primitives, one call per "
                          "answer (primitives.py)")
@@ -281,9 +285,21 @@ def main() -> None:
 
         mock = (primitives if a.controller == "primitive" else foragers).mock_model(nest_radius(a.n), a.half_size)
         backend = FunctionBackend(mock, max_concurrency=8, model="mock", latency=lat)
-    ops = [Forget(after=a.forget_after)] + ([] if a.control else [Summarize(p=a.p_summarize), Chain(p=a.p_chain)])
+    ops = [] if a.frozen else \
+        [Forget(after=a.forget_after)] + ([] if a.control else [Summarize(p=a.p_summarize), Chain(p=a.p_chain)])
     base = primitives.BASE if a.controller == "primitive" else foragers.BASE
     libs = SkillLibraries(a.n, base, max_skills=a.max_skills, memory=a.memory, seed=a.seed, operators=ops)
+    if a.library:
+        from murmind import skillkit
+
+        spec = json.loads(Path(a.library).read_text())
+        for e in spec["skills"]:
+            d = e["definition"]
+            skillkit.from_dict({"kind": e["kind"], "name": e["name"], "description": e.get("description", ""), **d})
+            libs._enter(e["name"], e["kind"], "fixed", -1, d, e.get("description", ""), True)
+        for k in range(a.n):
+            libs.libs[k] = list(spec["library"])
+            libs.idle[k] = dict.fromkeys(spec["library"], 0)
     transfer = None
     if a.transfer == "periodic":
         transfer = SkillTransfer(libs, triggers=[Periodic(every=a.transfer_every, pick="most_used")],
@@ -310,7 +326,8 @@ def main() -> None:
     ckpt = out / "checkpoint.mckpt"
     meta = {"design": "continuous", "control": a.control, "timing": backend.timing, "controller": a.controller,
             "base": base, "primitive_s": primitives.PRIMITIVE_S if a.controller == "primitive" else None,
-            "transfer": transfer.describe() if transfer is not None else None,
+            "transfer": transfer.describe() if transfer is not None else None, "frozen": a.frozen,
+            "library": json.loads(Path(a.library).read_text())["library"] if a.library else None,
             "food": {"regrow_per_pile_s": a.regrow, "piles": a.clusters, "seeds": a.seeds},
             "selection": {"rule": "local reproduction", "ready": f"own unspent deliveries >= {a.credit}",
                           "lifespan_s": a.lifespan, "parents": "a random subset of the ready robots when slots are fewer"},
