@@ -412,7 +412,7 @@ def window_end(a, w, scene, ctrl, libs, life, log, demo, backend, out, wall) -> 
     depths = []
     for s in held:
         try:
-            depths.append(_depth([s]) - 1)
+            depths.append(_depth([s]) - (2 if a.controller == "primitive" else 1))  # levels above the base skills
         except Exception:
             pass
     idle = demo.idle_sum / demo.alive_sum if demo.alive_sum else None

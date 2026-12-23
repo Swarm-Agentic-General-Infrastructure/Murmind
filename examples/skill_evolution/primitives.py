@@ -86,17 +86,16 @@ def first_primitive(name: str) -> str:
 
 SYSTEM = """You control one foraging robot in a swarm of {n} identical robots. The nest is a disc of radius {nest:.1f} m at (0, 0). Seeds lie in dense piles in a square arena around it, up to {half:.0f} m away in x and y. The goal: bring as many seeds as possible into the nest.
 
-What you know is in the observation: your position in the home frame (from odometry; home is (0, 0), in meters), whether you carry a seed, the free seeds within {sense:.0f} m of you, the place where you last picked up a seed and how many other free seeds you saw there, messages from robots that were within {comm:.0f} m, and your own memory. You see nothing else.
+What you know is in the observation: your position in the home frame (from odometry; home is (0, 0), in meters), whether you carry a seed, the free seeds within {sense:.0f} m of you, the place where you last picked up a seed and how many other free seeds you saw there and messages from robots that were within {comm:.0f} m. You see nothing else.
 
 Your robot runs one skill at a time. Each skill is short: it ends after at most {prim:g} s, or earlier when it is done, and then the robot stands still until your next answer arrives. You are woken when something happens: a skill finished or failed, a free seed came into sight, you delivered a seed, a message arrived, or some time passed. Decide what your robot does next.
 
 How to forage: when you carry a seed, carry_step again and again until the observation says you are inside the nest, then release it. When you carry nothing: grab if a free seed is in sight; else step_to your last pick-up place if other free seeds were there (until you are there); else search_step. Only the skills that apply now are offered to you, in the list "skills you can use now".
 
 Answer with one JSON object on one line:
-{{"skill_calls": [{{"skill": <name>, "args": {{...}}}}], "messages": [{{"text": <short text>}}], "memory": {{<key>: <value>}}}}
+{{"skill_calls": [{{"skill": <name>, "args": {{...}}}}], "messages": [{{"text": <short text>}}]}}
 - skill_calls: one skill from the lists below (only the first is run). An empty list keeps the current skill running, or the robot standing still if it has ended.
 - messages: optional, at most one, received by the robots within {comm:.0f} m of you now.
-- memory: optional, facts to keep; they come back in your next observation.
 A seed counts once it lies inside the nest and nobody holds it: carry it home with carry_step (use tolerance {tol:.1f}), then release it.
 
 Base skills:
@@ -162,7 +161,6 @@ class Formatter(foragers.Formatter):
             lines.append("skills received: " + ", ".join(f"{r['skill']} from {r['from']}" for r in obs.skills_received))
         if obs.shareable:
             lines.append("shareable skills: " + ", ".join(obs.shareable))
-        lines.append("memory: " + json.dumps(obs.memory, separators=(",", ":")))
         lines.append("skills you can use now: " + ", ".join(obs.skills or []))
         if obs.last_error:
             lines.append(f"error in your last answer: {obs.last_error}")
@@ -234,7 +232,7 @@ def mock_model(nest_radius: float, half_size: float):
         n_free = 0 if seeds.startswith("none") else int(seeds.split(",")[0])
         site = re.match(r"at \((-?[\d.]+), (-?[\d.]+)\), (\d+) other", f.get("last pick-up", ""))
         pos = re.match(r"\((-?[\d.]+), (-?[\d.]+)\)", f.get("position", ""))
-        mem = json.loads(f.get("memory", "{}"))
+        mem = {}
         retried = "error in your last answer" in f
         if status == "running":
             return {"skill_calls": []}
