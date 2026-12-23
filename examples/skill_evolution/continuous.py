@@ -92,6 +92,11 @@ class Demography:
         self.acc = np.zeros(len(sizes))  # regrowth owed to each pile [seeds]
         self.t_last = 0.0
         self.regrown = 0
+        self.val = [dict() for _ in range(n)]  # lineage value per skill: [calls, calls followed by an own delivery in 60 s]
+        self.dtimes: dict = {}  # robot -> its delivery times (this life)
+        self.pending: list = []  # decisions waiting 60 s for their outcome
+        self.replaced = 0
+        self.value_forgotten = 0
         self.deliveries_log = None  # an open file: one line per robot delivery (t, agent, n)
         self.idle_sum = 0.0  # robot-samples standing still after a skill ended (waiting for the model), this window
         self.alive_sum = 0.0
@@ -110,12 +115,13 @@ class Demography:
         self.idle_ids = [int(skillkit.get(k).runs.id) for k in ("halt", "release", "stop")] if a.controller == "primitive" else []
 
     # checkpoint
-    KEYS = ("credit", "last", "born", "death", "died", "refills", "seen", "births", "deaths", "window", "t_window", "delivered_window",
+    KEYS = ("val", "dtimes", "pending", "replaced", "value_forgotten", "credit", "last", "born", "death", "died", "refills", "seen", "births", "deaths", "window", "t_window", "delivered_window",
             "stats_before", "pile", "acc", "t_last", "regrown", "idle_sum", "alive_sum")
 
     def state_dict(self) -> dict:
         d = {k: getattr(self, k) for k in self.KEYS}
         d["pile"] = {str(k): v for k, v in self.pile.items()}
+        d["dtimes"] = {str(k): v for k, v in self.dtimes.items()}
         d["rng"] = self.rng.bit_generator.state
         d["ctrl"] = {"site": {str(k): list(v) for k, v in self.ctrl.memory["site"].items()}, "saw": self.ctrl.saw,
                      "held_before": self.ctrl.held_before}
@@ -127,6 +133,7 @@ class Demography:
         for k in self.KEYS:
             setattr(self, k, d[k])
         self.pile = {int(k): int(v) for k, v in d["pile"].items()}
+        self.dtimes = {int(k): v for k, v in self.dtimes.items()}
         for k in ("credit", "last", "born", "death", "died", "acc"):
             setattr(self, k, np.asarray(getattr(self, k), float))
         self.rng.bit_generator.state = d["rng"]
@@ -141,6 +148,18 @@ class Demography:
     # the reproduction rule (Lifecycle.ready): the robot's own unspent credit; a slot free for longer than --refill
     # seconds lets every living robot reproduce (a birth without credit), so the population cannot die out
     def ready(self, world) -> np.ndarray:
+        if self.a.replace:  # every free slot at once, parents drawn by recent own deliveries (+ epsilon)
+            alive = world.alive.numpy().astype(bool)
+            free = int((~alive).sum())
+            ok = np.zeros(len(alive), bool)
+            live = np.flatnonzero(alive)
+            if free and len(live):
+                t0 = world.time - self.a.replace_window
+                w = np.array([sum(1 for x in self.dtimes.get(int(k), ()) if x >= t0) for k in live], float) + self.a.replace_eps
+                pick = self.rng.choice(live, size=min(free, len(live)), replace=False, p=w / w.sum())
+                ok[pick] = True
+                self.replaced += len(pick)
+            return ok
         ok = self.credit >= self.a.credit
         if self.a.refill > 0:
             dead = world.alive.numpy() == 0
@@ -151,6 +170,9 @@ class Demography:
 
     def on_birth(self, children, parents, refill=None) -> None:
         w = self.s.world
+        for c, q in zip(np.asarray(children).tolist(), np.asarray(parents).tolist()):
+            self.val[c] = {k: list(v) for k, v in self.val[q].items()}
+            self.dtimes.pop(c, None)
         paid = parents if refill is None or not refill.any() else parents[~refill]  # refills cost no credit
         self.credit[paid] = np.maximum(self.credit[paid] - self.a.credit, 0.0)
         self.credit[children] = 0.0
@@ -166,6 +188,8 @@ class Demography:
         s, w = self.s, self.s.world
         d = s.regions.deliveries().astype(float)
         got = np.flatnonzero(d > self.last)
+        for k in got.tolist():
+            self.dtimes.setdefault(k, []).append(w.time)
         if len(got) and self.deliveries_log is not None:  # who delivered, when (records only)
             for k in got.tolist():
                 self.deliveries_log.write(json.dumps({"t": round(w.time, 2), "agent": k, "n": int(d[k] - self.last[k])}) + "\n")
@@ -247,6 +271,16 @@ def main() -> None:
     ap.add_argument("--forget-after", type=int, default=4, help="windows a learned skill may go uncalled")
     ap.add_argument("--memory", type=int, default=4, help="windows of a lineage's evidence the operators see")
     ap.add_argument("--control", action="store_true", help="no variation (Forget only): libraries stay empty")
+    ap.add_argument("--replace", action="store_true",
+                    help="constant population: every free slot is refilled at once by the offspring of a living robot "
+                         "drawn with probability proportional to its deliveries in the last --replace-window s plus --replace-eps")
+    ap.add_argument("--replace-window", type=float, default=300.0)
+    ap.add_argument("--replace-eps", type=float, default=0.1)
+    ap.add_argument("--value-forget", action="store_true",
+                    help="a learned skill whose own-lineage rate of deliveries within 60 s of a call is below that of the "
+                         "primitive it starts with leaves the library (needs --value-min calls of both)")
+    ap.add_argument("--value-min", type=float, default=5.0)
+    ap.add_argument("--value-decay", type=float, default=0.9, help="per window")
     ap.add_argument("--frozen", action="store_true", help="no operators at all (not even Forget): libraries never change")
     ap.add_argument("--library", default="",
                     help="JSON file {skills: [{name, kind, description, definition}, ...] in dependency order, library: "
@@ -412,6 +446,48 @@ def population(a, scene) -> PopulationPolicy | None:
     return PopulationPolicy(mode, int(v[0]) if v else None, float(v[1]) if len(v) > 1 else 0.05, parent)
 
 
+def value_update(a, w, libs, demo, rows, alive) -> None:
+    """Each robot's lineage value per skill: calls, and calls followed by the robot's own delivery within 60 s (decay
+    a.value_decay per window). With --value-forget, a learned skill with at least a.value_min calls whose rate is below
+    the rate of the primitive it starts with (the same lineage's) leaves the library."""
+    for r in rows:
+        c = (r.get("decision") or {}).get("skill_calls")
+        if c and r.get("agent") is not None and r.get("error") is None:
+            demo.pending.append((float(r["event"]["time"]), int(r["agent"]), c[0]["skill"]))
+    ready = [x for x in demo.pending if x[0] <= w.time - 60.0]
+    demo.pending = [x for x in demo.pending if x[0] > w.time - 60.0]
+    for v in demo.val:
+        for k in v:
+            v[k][0] *= a.value_decay
+            v[k][1] *= a.value_decay
+    for t, ag, sk in ready:
+        if not alive[ag]:
+            continue
+        hit = any(t < x <= t + 60.0 for x in demo.dtimes.get(ag, ()))
+        e = demo.val[ag].setdefault(sk, [0.0, 0.0])
+        e[0] += 1.0
+        e[1] += float(hit)
+    if not a.value_forget:
+        return
+    for ag in np.flatnonzero(alive).tolist():
+        v = demo.val[ag]
+        for sk in list(libs.libs[ag]):
+            e = v.get(sk)
+            if e is None or e[0] < a.value_min:
+                continue
+            try:
+                p = primitives.first_primitive(sk)
+            except Exception:
+                continue
+            ep = v.get(p)
+            if ep is None or ep[0] < a.value_min:
+                continue
+            if e[1] / e[0] < ep[1] / ep[0]:
+                libs.remove(ag, sk)
+                libs.events.append({"op": "value_forget", "agent": ag, "removed": sk})
+                demo.value_forgotten += 1
+
+
 def window_end(a, w, scene, ctrl, libs, life, log, demo, backend, out, wall) -> None:
     """Evidence, the record line, the decision log of this window."""
     alive = w.alive.numpy().astype(bool)
@@ -430,6 +506,7 @@ def window_end(a, w, scene, ctrl, libs, life, log, demo, backend, out, wall) -> 
             keep.append(r)
     libs.generation = demo.window
     libs.observe(keep, alive=alive)
+    value_update(a, w, libs, demo, keep, alive)
     st = ctrl.cog.stats
     gs = backend.stats
     now = {"decisions": st["decisions"], "invalid": st["invalid"], "wakes": st["wakes"], "births": demo.births,
@@ -462,7 +539,7 @@ def window_end(a, w, scene, ctrl, libs, life, log, demo, backend, out, wall) -> 
                       calls=len(dec_rows), learned_call_share=round(learned_calls / len(dec_rows), 4) if dec_rows else 0.0,
                       idle_share=round(idle, 4) if idle is not None else None,
                       depth={"mean": round(float(np.mean(depths)), 3) if depths else 0.0, "max": int(max(depths, default=0))},
-                      regrown=demo.regrown, seeds_left=len(demo.pile),
+                      regrown=demo.regrown, seeds_left=len(demo.pile), replaced=demo.replaced, value_forgotten=demo.value_forgotten,
                       message_wakes_held=int(st.get("message_wakes_held", 0)),
                       latency_p50=round(lat[len(lat) // 2], 3) if lat else None,
                       latency_p95=round(lat[int(0.95 * (len(lat) - 1))], 3) if lat else None,
