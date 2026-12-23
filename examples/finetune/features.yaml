@@ -1,0 +1,75 @@
+# Fine-tuning data with everything a decision can carry, on the mock model (features.py runs the loop).
+# Foraging robots, each driven by the model through tool calls: fast mode (every answer lands 1.5 simulated
+# seconds after its request), per-robot skill libraries (every other robot also has the composite
+# search_and_pick), a playbook read on request (progressive), and a top-down camera image with each request.
+# `models` puts the scouts on an adapter at the start and the whole swarm on it at t = 20 s.
+name: finetune_features
+seed: 0
+vars:
+  n: 16
+  half: 12.0
+  seeds: 120
+  nest: 2.0
+plugins: [murmind.foraging, features_task.py]
+world: {half_size: "${half}"}
+agents:
+  - name: robots
+    count: ${n}
+    body: {radius: 0.15, mass: 1.0, k_nearest: 7, sense_radius: 3.0}
+    placement: {shape: sunflower, spacing: 0.8}
+    skill: stop
+    controller:
+      backend: llm
+      formatter: {type: chat, system: "You are a foraging robot. Bring seeds to the nest at the origin.", images: image}
+      parser: tool_calls
+      max_tokens: 160
+      name: forager
+    subsets:
+      - {name: scouts, count: 4, select: first}
+objects:
+  - name: seeds
+    count: ${seeds}
+    radius: 0.1
+    mass: 2.0
+    friction: 0.08
+    placement: {shape: distribution, name: random, seed: "${seed * 7919 + 1}", keep_out: [[0.0, 0.0], "${nest + 1.0}"],
+                margin: 0.6, min_dist: 0.22}
+regions:
+  - {name: nest, center: [0.0, 0.0], radius: "${nest}", deliver: remove, released: true}
+sensors:
+  - {type: home_vector, home: [0.0, 0.0], beacon_range: "${nest}", home_radius: "${nest}"}
+  - {type: objects, k: 4, max_range: 1.0, rate_hz: 5.0}
+  - {type: image_camera, name: image, size: [16, 16], extent: 3.0}
+skills:
+  composites:
+    - {name: search_and_pick, description: "search for a seed, then pick it up",
+       steps: [{skill: search, timeout: 6, on_timeout: next}, {skill: pick_up}]}
+  playbooks:
+    - {name: share_finds, description: "when to tell others about seeds",
+       instructions: "After you pick up a seed, send a short message with where you found it.", uses: [pick_up]}
+backends:
+  llm:
+    type: function
+    fn: {call: "features_task.py:mock_model"}
+    max_concurrency: 4
+    model: mock
+    latency: "fixed:1.5"
+cognition:
+  heartbeat: 8.0
+  cooldown: 1.0
+  channel: {range: 3.0}
+  observe_sensors: [home, objects]
+  playbooks: progressive
+  log: {path: decisions.jsonl, images: files}  # images as PNG files beside the log
+libraries:
+  base: [explore, search, pick_up, bring_home, share_finds]
+  operators: []
+models:                               # the scouts ask the adapter from the start, everyone from t = 20 s
+  - {agents: [scouts], model: mock-lora-v1, version: v1}
+  - {at: 20, model: mock-lora-v1, version: v1}
+hooks:
+  - {call: "features_task.py:GiveLibraries", skill: search_and_pick}
+duration: 40
+metrics:
+  every: 5.0
+  log: [{type: deliveries, region: nest, objects: seeds}, holding]

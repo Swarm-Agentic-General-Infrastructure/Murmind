@@ -8,7 +8,10 @@ Line types (rows without "type" are decisions; their first keys are the original
 
     decision  t, agent, event, prompt, answer, error, decision,
               id, obs (local observation), controller, kind, model, version, backend,
-              latency, tokens [prompt, output], messages (chat input), images (count),
+              latency, tokens [prompt, output], messages (chat input), images (their count, or with
+              images="inline" / "files" a data URL or a PNG path relative to the log, one per image),
+              tools and schema (keys of the tools / schema rows: the tool definitions and the decoding
+              schema the request carried, e.g. the skills offered to this agent at this decision),
               adapter and base (a LoRA adapter served on a base model, if the backend says so),
               logprobs (per output token, if the backend returned them),
               playbooks (names offered, if any), playbook_text (names whose full text was in the input:
@@ -21,6 +24,8 @@ Line types (rows without "type" are decisions; their first keys are the original
               t0, t, duration, status (done, failed, timeout, replaced, died, unfinished),
               delta (local metrics at the end minus at the start)
     model     type "model": controller, kind, model, version, backend, system (first use of each)
+    tools     type "tools": key, tools (tool definitions, OpenAI format; first use of each)
+    schema    type "schema": key, schema (JSON schema for constrained decoding; first use of each)
     switch    type "switch": t, agents, controller, pending (drop / land), dropped (agents)
     meta      type "meta": what the run was (e.g. "scene", the environment parameters); first line, if given
 
@@ -34,7 +39,9 @@ local observation it was made from.
 
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 from typing import Callable
 
 import numpy as np
@@ -56,15 +63,33 @@ def describe(controller) -> dict:
             "model": getattr(controller, "model", None), "version": getattr(controller, "version", None), "backend": None}
 
 
+class _Keys(set):
+    """A set that iterates in a fixed order (checkpoints list it; string hashes differ between processes)."""
+
+    def __iter__(self):
+        return iter(sorted(set.__iter__(self), key=lambda k: json.dumps(k, default=str)))
+
+
 class DecisionLog:
     """Writes decision, outcome, model and switch records as JSON lines.
 
     observations=False leaves out the local observation (smaller logs; the prompt is kept).
     path=None keeps the records in memory, in `rows` (e.g. for murmind.finetune).
+    images: what a decision keeps of the images its request carried: "count" (their number), "inline"
+    (each as a data URL in the row) or "files" (each as a PNG in `image_dir`, default <log name>_images
+    beside the log, named by its content, so an image seen twice is stored once; the row holds the path
+    relative to the log's folder, or with records in memory to the folder that holds `image_dir`).
+    Images given as URLs or data URLs are kept as they are.
     """
 
     def __init__(self, path: str | None, metrics: Callable | None = None, observations: bool = True, outcomes: bool = True,
-                 meta: dict | None = None):
+                 meta: dict | None = None, images: str = "count", image_dir: str | None = None):
+        if images not in ("count", "inline", "files"):
+            raise ValueError("images must be 'count', 'inline' or 'files'")
+        if images == "files" and image_dir is None and path is None:
+            raise ValueError("images='files' with records in memory needs an image_dir")
+        self.images = images
+        self.image_dir = image_dir if image_dir is not None or path is None else os.path.splitext(path)[0] + "_images"
         self.path = path
         self.rows: list[dict] | None = None if path is not None else []
         self.f = open(path, "a") if path is not None else None
@@ -75,9 +100,18 @@ class DecisionLog:
         self.outcomes = outcomes
         self.cog = None
         self.next_id = 0
-        self.seen_models: set = set()
+        self.seen_models = set()  # keys of the model rows written, and ("tools" | "schema", key) of those rows
+        self._keys: dict = {}  # id of a tool list or schema -> (the object, its key)
         self.woke: dict[int, tuple] = {}  # agent -> (obs dict, ticket or None) of its latest wake
         self.woke_playbooks: dict[int, tuple] = {}  # agent -> (offered, shown in full) of its latest wake
+
+    @property
+    def seen_models(self) -> set:
+        return self._seen
+
+    @seen_models.setter
+    def seen_models(self, keys) -> None:  # e.g. from a checkpoint
+        self._seen = _Keys(keys)
 
     def bind(self, cog) -> None:
         self.cog = cog
@@ -144,7 +178,11 @@ class DecisionLog:
             if r.messages is not None:
                 row["messages"] = r.messages
             if r.images:
-                row["images"] = len(r.images)
+                row["images"] = len(r.images) if self.images == "count" else [self._image(im) for im in r.images]
+            if r.tools:
+                row["tools"] = self._define("tools", r.tools)
+            if r.schema is not None:
+                row["schema"] = self._define("schema", r.schema)
             if getattr(ticket, "logprobs", None) is not None:
                 row["logprobs"] = ticket.logprobs
         else:
@@ -153,6 +191,48 @@ class DecisionLog:
         if self.outcomes and dec is not None and err is None and cog.assign_tick[a] != self.seen_tick[a]:
             self._close(a, None)
             self._open(a, rid, 0, self._steps(dec.skill_calls))
+
+    def _define(self, kind: str, value) -> str:
+        """The key of a tool list or schema (a hash of its content); its row is written on first use."""
+        hit = self._keys.get(id(value))
+        if hit is not None and hit[0] is value:
+            key = hit[1]
+        else:
+            key = hashlib.sha1(json.dumps(value, sort_keys=True, separators=(",", ":"), default=float).encode()).hexdigest()[:12]
+            self._keys[id(value)] = (value, key)
+        if (kind, key) not in self.seen_models:
+            self.seen_models.add((kind, key))
+            self.write({"type": kind, "key": key, kind: value})
+        return key
+
+    def _image(self, im) -> str:
+        """An image of a request as kept in the row: a data URL, or the path of its PNG file (see `images`)."""
+        from murmind.inference import image_url
+
+        if isinstance(im, str) or self.images == "inline":
+            return image_url(im)
+        if isinstance(im, (bytes, bytearray)):
+            raw, data = bytes(im), bytes(im)
+        else:
+            a = np.ascontiguousarray(im)
+            raw, data = a.tobytes() + repr((a.shape, a.dtype.str)).encode(), None
+        name = hashlib.sha1(raw).hexdigest()[:16] + (".jpg" if data is not None and data[:3] == b"\xff\xd8\xff" else ".png")
+        full = os.path.join(self.image_dir, name)
+        if not os.path.exists(full):
+            os.makedirs(self.image_dir, exist_ok=True)
+            if data is None:
+                import io
+
+                from PIL import Image
+
+                buf = io.BytesIO()
+                Image.fromarray(np.asarray(im)).save(buf, format="PNG")
+                data = buf.getvalue()
+            with open(full + ".tmp", "wb") as f:
+                f.write(data)
+            os.replace(full + ".tmp", full)
+        base = self.path if self.path is not None else self.image_dir
+        return os.path.relpath(full, os.path.dirname(os.path.abspath(base)))
 
     def switched(self, row: dict) -> None:
         for a in row.get("dropped", []):

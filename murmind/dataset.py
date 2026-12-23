@@ -21,12 +21,22 @@ conversational prompt-completion data instead, which also restricts the loss to 
     preferences  {"prompt": [...], "chosen": [{"role": "assistant", ...}], "rejected": [{"role": "assistant", ...}]}
 
     datasets.load_dataset("json", data_files="sft_trl.jsonl")   # -> trl.SFTTrainer / trl.DPOTrainer
+
+Tools and images: a row also carries what else the request held, so training sees the input the model
+got. `tools` is the tool definitions offered at that decision (e.g. that agent's own skill library and
+read_skill in progressive playbook mode), the column TRL renders with the chat template; in TRL format a
+tool-call answer becomes an assistant message with `tool_calls`. `images` (when the log kept them,
+records.DecisionLog(images="inline" | "files")) lists the images in order, as data URLs or file paths,
+and the last user message gets one {"type": "image"} part per image after its text, the multimodal
+format of TRL (cast the column with datasets.Image, or `load_images(row["images"])`).
 """
 
 from __future__ import annotations
 
 import argparse
+import base64
 import json
+import os
 from typing import Callable, Iterable
 
 STATUS_SCORE = {"done": 1.0, "failed": -1.0, "timeout": 0.0, "replaced": 0.0}
@@ -35,12 +45,20 @@ STATUS_SCORE = {"done": 1.0, "failed": -1.0, "timeout": 0.0, "replaced": 0.0}
 def load(path: str) -> list[dict]:
     """Decision records in log order, each with `outcomes` (its skill calls' results) and `system`."""
     with open(path) as f:
-        return join(json.loads(line) for line in f)
+        return resolve_images(join(json.loads(line) for line in f), os.path.dirname(os.path.abspath(path)))
+
+
+def resolve_images(recs: list[dict], base: str) -> list[dict]:
+    """Make the image file paths of records (relative to the log's folder `base`) absolute, in place."""
+    for r in recs:
+        if isinstance(r.get("images"), list):
+            r["images"] = [x if _is_url(x) or os.path.isabs(x) else os.path.join(base, x) for x in r["images"]]
+    return recs
 
 
 def join(rows: Iterable[dict]) -> list[dict]:
     """`load` for log rows already in memory (e.g. DecisionLog(None).rows)."""
-    recs, by_id, systems, models = [], {}, {}, {}
+    recs, by_id, systems, models, defs = [], {}, {}, {}, {}
     for r in rows:
         r = dict(r)
         t = r.get("type")
@@ -55,8 +73,13 @@ def join(rows: Iterable[dict]) -> list[dict]:
             key = tuple(r.get(k) for k in ("controller", "model", "version", "backend"))
             models[key] = r
             systems[key] = r.get("system")
+        elif t in ("tools", "schema"):
+            defs[(t, r["key"])] = r[t]
     for r in recs:
         r["system"] = systems.get(tuple(r.get(k) for k in ("controller", "model", "version", "backend")))
+        for k in ("tools", "schema"):
+            if isinstance(r.get(k), str):
+                r[k] = defs.get((k, r[k]))
     return recs
 
 
@@ -82,12 +105,73 @@ def default_score(r: dict) -> float:
     return sum(s) / len(s) if s else 0.0
 
 
-def model_input(r: dict) -> list[dict]:
-    """The chat messages the model was given (a logged system text is put first if not already there)."""
+def model_input(r: dict, images: str = "trl") -> list[dict]:
+    """The chat messages the model was given (a logged system text is put first if not already there).
+
+    With images kept in the record, the last user message becomes text and image parts, as a backend
+    sends them: images="trl" adds one {"type": "image"} placeholder per image (the images go in a
+    separate column), "openai" adds {"type": "image_url"} parts with the images as data URLs.
+    """
     msgs = list(r["messages"]) if r.get("messages") is not None else [{"role": "user", "content": r["prompt"]}]
     if r.get("system") and not any(m.get("role") == "system" for m in msgs):
         msgs.insert(0, {"role": "system", "content": r["system"]})
+    refs = images_of(r)
+    if refs and images:
+        k = max(i for i, m in enumerate(msgs) if m.get("role") == "user")
+        text = msgs[k]["content"]
+        parts = [{"type": "text", "text": text}] if isinstance(text, str) else list(text)
+        if images == "openai":
+            parts += [{"type": "image_url", "image_url": {"url": image_data_url(x)}} for x in refs]
+        else:
+            parts += [{"type": "image"} for _ in refs]
+        msgs[k] = {**msgs[k], "content": parts}
     return msgs
+
+
+def images_of(r: dict) -> list[str] | None:
+    """The images of a record's input (data URLs or file paths), or None if the log kept only their count."""
+    v = r.get("images")
+    return list(v) if isinstance(v, list) else None
+
+
+def _is_url(x: str) -> bool:
+    return x.startswith(("data:", "http://", "https://"))
+
+
+def image_data_url(ref: str) -> str:
+    """An image reference of a record as a data URL (a file is read and encoded)."""
+    if _is_url(ref):
+        return ref
+    with open(ref, "rb") as f:
+        data = f.read()
+    mime = "image/jpeg" if data[:3] == b"\xff\xd8\xff" else "image/png"
+    return f"data:{mime};base64," + base64.b64encode(data).decode()
+
+
+def load_images(refs: Iterable[str]) -> list:
+    """PIL images from image references (file paths or data URLs), e.g. for a trainer's `images` column."""
+    import io
+
+    from PIL import Image
+
+    out = []
+    for ref in refs:
+        if ref.startswith("data:"):
+            out.append(Image.open(io.BytesIO(base64.b64decode(ref.split(",", 1)[1]))))
+        else:
+            out.append(Image.open(ref))
+    return out
+
+
+def _inputs(r: dict) -> dict:
+    """What a row carries besides the messages: the tools offered and the images, if the record has them."""
+    out = {}
+    if r.get("tools"):
+        out["tools"] = r["tools"]
+    refs = images_of(r)
+    if refs:
+        out["images"] = refs
+    return out
 
 
 def _meta(r: dict) -> dict:
@@ -104,7 +188,7 @@ def sft(recs: Iterable[dict], keep: Callable[[dict], bool] = valid, target: str 
         if not is_model(r) or not keep(r):
             continue
         ans = r["answer"] if target == "answer" else json.dumps(_decision_json(r), separators=(",", ":"))
-        out.append({"messages": model_input(r) + [{"role": "assistant", "content": ans}], "meta": _meta(r)})
+        out.append({"messages": model_input(r) + [{"role": "assistant", "content": ans}], **_inputs(r), "meta": _meta(r)})
     return out
 
 
@@ -140,7 +224,7 @@ def preferences(recs: Iterable[dict], score: Callable[[dict], float] = default_s
                 m = sb - score(r)
                 if m >= min_margin and r["answer"] != best["answer"]:
                     out.append({"messages": model_input(r), "chosen": best["answer"], "rejected": r["answer"],
-                                "margin": round(m, 4), "meta": {"chosen": _meta(best), "rejected": _meta(r)}})
+                                **_inputs(r), "margin": round(m, 4), "meta": {"chosen": _meta(best), "rejected": _meta(r)}})
     if retries:
         last_bad: dict[int, dict] = {}
         for r in sorted(recs, key=lambda r: (r["agent"], r.get("id", 0))):
@@ -151,7 +235,8 @@ def preferences(recs: Iterable[dict], score: Callable[[dict], float] = default_s
                 bad = last_bad.pop(a)
                 if r["event"].get("kind") == "invalid":
                     out.append({"messages": model_input(bad), "chosen": r["answer"], "rejected": bad["answer"],
-                                "margin": None, "meta": {"chosen": _meta(r), "rejected": _meta(bad), "source": "retry"}})
+                                **_inputs(bad), "margin": None,
+                                "meta": {"chosen": _meta(r), "rejected": _meta(bad), "source": "retry"}})
     return out
 
 
@@ -175,7 +260,7 @@ def trajectories(recs: Iterable[dict], score: Callable[[list[dict]], float] | No
         if min_score is not None and s < min_score:
             continue
         out.append({"agent": a, "window": w, "score": s,
-                    "steps": [{"messages": model_input(r), "answer": r["answer"], "error": r.get("error"),
+                    "steps": [{"messages": model_input(r), **_inputs(r), "answer": r["answer"], "error": r.get("error"),
                                "outcomes": [{k: o[k] for k in ("step", "skill", "status", "duration", "delta")} for o in r["outcomes"]],
                                "meta": _meta(r)} for r in steps]})
     out.sort(key=lambda t: t["score"], reverse=True)
@@ -193,19 +278,43 @@ def write_jsonl(rows: Iterable[dict], path: str) -> int:
     return n
 
 
+def assistant(answer: str, tools: list | None = None) -> dict:
+    """The assistant message of an answer. With tools offered, a tool-call answer as a backend returns it
+    ({"content", "tool_calls": [{"name", "arguments"}]}, murmind.inference.RemoteGateway) becomes a message with
+    `tool_calls` (arguments as objects), the form chat templates render; any other answer is the content."""
+    if tools:
+        try:
+            d = json.loads(answer)
+        except (TypeError, ValueError):
+            d = None
+        if isinstance(d, dict) and isinstance(d.get("tool_calls"), list):
+            calls = []
+            for c in d["tool_calls"]:
+                args = c.get("arguments") or {}
+                if isinstance(args, str):
+                    try:
+                        args = json.loads(args) if args.strip() else {}
+                    except ValueError:
+                        return {"role": "assistant", "content": answer}
+                calls.append({"type": "function", "function": {"name": c.get("name"), "arguments": args}})
+            return {"role": "assistant", "content": d.get("content") or "", "tool_calls": calls}
+    return {"role": "assistant", "content": answer}
+
+
 def trl(rows: Iterable[dict]) -> list[dict]:
     """SFT or preference rows (from `sft` / `preferences`) as conversational prompt-completion data for TRL.
 
-    The answer becomes an assistant message; `meta` and `margin` are kept as extra columns.
+    The answer becomes an assistant message (with `tool_calls` for a tool-call answer); `tools`, `images`,
+    `meta` and `margin` are kept as extra columns.
     """
     out = []
     for r in rows:
+        tools = r.get("tools")
         if "chosen" in r:
-            x = {"prompt": r["messages"], "chosen": [{"role": "assistant", "content": r["chosen"]}],
-                 "rejected": [{"role": "assistant", "content": r["rejected"]}]}
+            x = {"prompt": r["messages"], "chosen": [assistant(r["chosen"], tools)], "rejected": [assistant(r["rejected"], tools)]}
         else:
-            x = {"prompt": r["messages"][:-1], "completion": r["messages"][-1:]}
-        out.append({**x, **{k: r[k] for k in ("margin", "meta") if k in r}})
+            x = {"prompt": r["messages"][:-1], "completion": [assistant(r["messages"][-1]["content"], tools)]}
+        out.append({**x, **{k: r[k] for k in ("tools", "images", "margin", "meta") if k in r}})
     return out
 
 

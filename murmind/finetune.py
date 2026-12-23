@@ -38,7 +38,18 @@ Replays are exact: the checkpoint restores the world bitwise, and the other agen
 deterministic behavior during a replay. The agents captured at the same moment wait for an answer
 that never comes (they keep running their current skill), other model agents are released (or use
 `others`, a rule controller), and agents run by rules go on as before. `result.matched` tells whether
-the replayed model input equals the captured one.
+the replayed model input (messages, tools and images) equals the captured one.
+
+Fast mode (a backend with a latency model, murmind.inference): a run depends only on its seed and the
+answers, so Rollouts need no pacing, and with `others="keep"` the other agents keep asking their own
+model during a replay. The scored answer then lands after the latency the agent's backend declares (its
+latency model is asked, as in the live run), so replaying a situation with the answer the model gave
+reproduces the live run exactly.
+
+What a sample holds is what the model got: the chat messages, the tool definitions offered to that agent
+at that decision (`tools`, e.g. its own skill library and read_skill for progressive playbooks), and its
+images (`images`, data URLs, with one {"type": "image"} part per image in the last user message, the
+multimodal format of TRL), see murmind.dataset.
 """
 
 from __future__ import annotations
@@ -54,7 +65,7 @@ import numpy as np
 
 from murmind import dataset
 from murmind.agents import Decision
-from murmind.inference import Ticket
+from murmind.inference import Ticket, count_tokens
 from murmind.records import DecisionLog
 
 __all__ = ["Rollouts", "Situation", "Situations", "Scorer", "Result", "advance", "to_verl"]
@@ -93,11 +104,21 @@ class _Sim:
         elif model is not None:
             self.cognition.assign(ids, model=model, version=version)
 
-    def fresh_log(self) -> DecisionLog:
-        log = DecisionLog(None)
+    def fresh_log(self, images: str | None = None, image_dir: str | None = None) -> DecisionLog:
+        """A new in-memory decision log; images and image_dir default to the build's log settings."""
+        old = self.cognition.log
+        images = images or getattr(old, "images", "count")
+        if images == "files" and image_dir is None:
+            image_dir = getattr(old, "image_dir", None)
+        log = DecisionLog(None, images=images, image_dir=image_dir)
         log.bind(self.cognition)
         self.cognition.log = log
         return log
+
+    @property
+    def paced(self) -> bool:
+        """Some backend maps server wall time to simulated time (it needs a run paced to wall time)."""
+        return any(getattr(g, "timing", {}).get("mode") == "paced" for g in self.cognition._backends)
 
     def restore(self, snapshot: bytes) -> None:
         """Restore a snapshot of a run whose controllers may differ from this one's (e.g. a driver assigned
@@ -165,16 +186,24 @@ class Rollouts:
     LoRA adapter, murmind.serve) for these agents; controller: a controller instead. reward(record,
     episode) -> float scores each decision record (murmind.dataset format: input, answer, error,
     outcomes of its skill calls); `episode` holds "seed", "metrics" (metrics(run) at the end, or the
-    scenario's own) and "records". pace follows wall time, as real servers need. log_dir: also write
-    each episode's decision log there (decisions_seed<k>.jsonl, the murmind.records format).
+    scenario's own) and "records". pace follows wall time, as real servers need; None paces only when
+    a backend maps wall time to simulated time (not in fast mode, nor with the mock gateway). log_dir:
+    also write each episode's decision log there (decisions_seed<k>.jsonl, the murmind.records format).
+    images: what the records keep of request images ("count", "inline", "files"; default the build's
+    log setting); with "files" and a log_dir the PNGs go to <log_dir>/images.
+
+    A model switch declared in a scenario (`models`) applies to the agents not given here; `model` /
+    `controller` hold for the agents given.
     """
 
     def __init__(self, build, seeds, agents=None, model: str | None = None, controller=None, version: str | None = None,
                  seconds: float = 60.0, reward: Callable[[dict, dict], float] | None = None,
-                 metrics: Callable | None = None, pace: bool = True, time_scale: float = 1.0, log_dir: str | None = None):
+                 metrics: Callable | None = None, pace: bool | None = None, time_scale: float = 1.0,
+                 log_dir: str | None = None, images: str | None = None):
         self.build, self.seeds, self.agents = build, list(seeds), agents
         self.model, self.controller, self.version = model, controller, version
         self.seconds, self.pace, self.time_scale = seconds, pace, time_scale
+        self.images = images
         self.reward = reward or (lambda rec, ep: dataset.default_score(rec))
         self.metrics = metrics
         self.log_dir = log_dir
@@ -183,10 +212,12 @@ class Rollouts:
     def episode(self, seed: int) -> dict:
         sim = _build(self.build, seed)
         ids = sim.agents(self.agents)
-        log = sim.fresh_log()
+        image_dir = os.path.join(self.log_dir, "images") if self.log_dir is not None else None
+        log = sim.fresh_log(self.images, image_dir if (self.images or getattr(sim.cognition.log, "images", None)) == "files" else None)
         sim.use(ids, self.model, self.controller, self.version)  # the switch goes into the log
+        pace = sim.paced if self.pace is None else self.pace
         t0 = _time.perf_counter()
-        advance(sim.world, self.seconds, self.pace, self.time_scale)
+        advance(sim.world, self.seconds, pace, self.time_scale)
         wall = _time.perf_counter() - t0
         cog = sim.cognition
         log.close()
@@ -199,6 +230,8 @@ class Rollouts:
             dataset.write_jsonl(log.rows, os.path.join(self.log_dir, f"decisions_seed{seed}.jsonl"))
         keep = set(ids.tolist())
         recs = [r for r in dataset.join(log.rows) if int(r["agent"]) in keep]
+        if log.images == "files":
+            dataset.resolve_images(recs, os.path.dirname(os.path.abspath(log.image_dir)))
         ep = {"seed": seed, "metrics": m, "records": recs, "wall_s": round(wall, 2), "cognition": dict(cog.stats)}
         for g in cog._backends:
             if hasattr(g, "stats"):
@@ -217,9 +250,9 @@ class Rollouts:
             for r in ep["records"]:
                 if not dataset.is_model(r):
                     continue
-                out.append({"prompt": dataset.model_input(r), "completion": r["answer"], "logprobs": r.get("logprobs"),
-                            "reward": float(self.reward(r, ep)), "error": r.get("error"), "seed": s,
-                            **{k: r.get(k) for k in ("agent", "t", "id", "model", "version", "adapter")}})
+                out.append({"prompt": dataset.model_input(r), "completion": r["answer"], **dataset._inputs(r),
+                            "logprobs": r.get("logprobs"), "reward": float(self.reward(r, ep)), "error": r.get("error"),
+                            "seed": s, **{k: r.get(k) for k in ("agent", "t", "id", "model", "version", "adapter", "timing")}})
         return out
 
 
@@ -233,22 +266,29 @@ class Situation:
     snapshot: int  # index into Situations.snapshots
     agent: int
     time: float
-    prompt: list[dict]  # chat messages, exactly as sent to the model
+    prompt: list[dict]  # chat messages, exactly as sent to the model (one {"type": "image"} part per image)
     event: dict = field(default_factory=dict)
     group: list[int] = field(default_factory=list)  # agents captured from the same snapshot (held during replays)
+    tools: list[dict] | None = None  # tool definitions the request carried (the tools offered to this agent then)
+    schema: dict | None = None  # JSON schema for constrained decoding the request carried
+    images: list[str] | None = None  # the request's images as data URLs, in order
 
 
 class _Script:
     """A backend for replays: the first request of an agent listed in `answers` gets that answer
-    after `delay` simulated seconds; every other request is kept and never answered."""
+    after `delay` simulated seconds (None: the latency `timers[agent]`, a latency model, declares, else 0);
+    every other request is kept and never answered."""
 
     name = "script"
 
-    def __init__(self, answers: dict[int, str] | None = None, delay: float = 0.0, model: str | None = None):
+    def __init__(self, answers: dict[int, str] | None = None, delay: float | None = 0.0, model: str | None = None,
+                 timers: dict | None = None):
         self.answers = answers or {}
         self.delay = delay
         self.model = model
+        self.timers = timers or {}
         self.requests: dict[int, object] = {}
+        self.delays: dict[int, float] = {}
         self.out: list[Ticket] = []
 
     def submit(self, request) -> Ticket:
@@ -258,9 +298,15 @@ class _Script:
             self.requests[a] = request
             if a in self.answers:
                 t.text = self.answers[a]
-                t.output_tokens = max(1, len(t.text) // 4)
-                t.finish_time = request.submit_time + self.delay
-                t.latency = self.delay
+                t.output_tokens = count_tokens(t.text)
+                lat = self.timers.get(a)
+                if self.delay is not None or lat is None:
+                    delay = self.delay or 0.0
+                else:  # as the agent's backend in fast mode would declare it
+                    delay = float(lat(request, t.output_tokens, lat.bound(request)))
+                t.finish_time = request.submit_time + delay
+                t.latency = delay
+                self.delays[a] = delay
                 self.out.append(t)
         return t
 
@@ -290,7 +336,8 @@ class _Script:
 
 class _Replay:
     """The controller of the captured agents during a replay: their own controller, asking the script
-    backend; later wakes go to `then` (a controller that answers at once) or keep the current skill."""
+    backend; later wakes go to `then` (a controller that answers at once, or the agent's own with
+    others="keep") or keep the current skill."""
 
     kind = "llm"
 
@@ -314,22 +361,54 @@ class _Replay:
 
 
 def _messages(ctrl, request) -> list[dict]:
-    """The chat messages a request becomes at its backend (a system text the backend adds included)."""
+    """The chat messages a request becomes at its backend (a system text the backend adds included), with one
+    {"type": "image"} part per image after the text of the last user message."""
     gw = getattr(ctrl, "gateway", None)
     if hasattr(gw, "messages"):
-        return gw.messages(request)
-    msgs = list(request.messages) if request.messages is not None else [{"role": "user", "content": request.prompt}]
-    system = getattr(gw, "system", None)
-    if system and not any(m.get("role") == "system" for m in msgs):
-        msgs.insert(0, {"role": "system", "content": system})
+        msgs = gw.messages(_without_images(request) if request.images else request)
+    else:
+        msgs = list(request.messages) if request.messages is not None else [{"role": "user", "content": request.prompt}]
+        system = getattr(gw, "system", None)
+        if system and not any(m.get("role") == "system" for m in msgs):
+            msgs.insert(0, {"role": "system", "content": system})
+    if request.images:
+        k = max(i for i, m in enumerate(msgs) if m.get("role") == "user")
+        text = msgs[k]["content"]
+        parts = [{"type": "text", "text": text}] if isinstance(text, str) else list(text)
+        msgs[k] = {**msgs[k], "content": parts + [{"type": "image"} for _ in request.images]}
     return msgs
 
 
-class _Replayer:
-    """One replay world per seed; restores a snapshot and sets up the captured agents."""
+def _without_images(request):
+    r = copy.copy(request)
+    r.images = None
+    return r
 
-    def __init__(self, build, others=None, delay: float = 0.0):
+
+def _inputs(ctrl, request) -> dict:
+    """What a request held besides its messages: tools, schema and images (as data URLs)."""
+    from murmind.inference import image_url
+
+    return {"tools": request.tools or None, "schema": request.schema,
+            "images": [image_url(im) for im in request.images] if request.images else None}
+
+
+def _plain(x):
+    return json.loads(json.dumps(x, default=float))
+
+
+def _timer(ctrl):
+    """The latency model of a controller's backend in fast mode, or None."""
+    return getattr(getattr(ctrl, "gateway", None), "latency", None)
+
+
+class _Replayer:
+    """One replay world per seed; restores a snapshot and sets up the captured agents. others="keep": the
+    other agents keep their controllers, and the captured agents' later wakes go to their own."""
+
+    def __init__(self, build, others=None, delay: float | None = 0.0, drive: dict | None = None):
         self.build, self.others, self.delay = build, others, delay
+        self.drive = drive  # {"agents", "model", "version"}: the model the captured run drove its agents with
         self.sims: dict[int, _Sim] = {}
         self.base: dict[int, dict[int, object]] = {}  # seed -> agent -> its controller as built
 
@@ -339,22 +418,29 @@ class _Replayer:
             self.sims[seed] = s
             cog = s.cognition
             self.base[seed] = {int(a): cog.controllers[cog.ctrl[a]] for a in cog.ids}
+            if self.drive is not None:  # the same model variants as the captured run, at the same controller slots
+                s.use(s.agents(self.drive["agents"]), self.drive["model"], None, self.drive.get("version"))
+                s.n_controllers = len(cog.controllers)
         return self.sims[seed]
 
     def start(self, seed: int, snapshot: bytes, group: list[int], answers: dict[int, str]) -> tuple[_Sim, _Script]:
         sim = self.sim(seed)
         sim.restore(snapshot)
         cog = sim.cognition
-        script = _Script(answers, self.delay)
         group = [a for a in group if cog.ctrl[a] >= 0]
+        keep = isinstance(self.others, str) and self.others == "keep"
+        own = {a: cog.controllers[cog.ctrl[a]] for a in group}  # as restored (e.g. switched to an adapter) ...
+        own = {a: c if not isinstance(c, _StandIn) else self.base[seed][a] for a, c in own.items()}  # ... or as built
+        script = _Script(answers, self.delay, timers={a: _timer(own[a]) for a in answers if a in own})
         rest = np.setdiff1d(cog.ids, group)
-        if len(rest):
+        if len(rest) and not keep:
             cog.assign(rest, self.others)
         by_ctrl: dict[int, list] = {}
         for a in group:
-            by_ctrl.setdefault(id(self.base[seed][a]), []).append(a)
+            by_ctrl.setdefault(id(own[a]), []).append(a)
         for ids in by_ctrl.values():
-            cog.assign(ids, _Replay(self.base[seed][ids[0]], script, self.others))
+            c = own[ids[0]]  # keep: an answer in flight lands as in the live run, the next wake is the situation
+            cog.assign(ids, _Replay(c, script, c if keep else self.others), pending="land" if keep else "drop")
         sim.fresh_log()
         return sim, script
 
@@ -362,10 +448,12 @@ class _Replayer:
 class Situations:
     """Decision points captured from runs, with the checkpoints to replay them (see the module doc)."""
 
-    def __init__(self, situations: list[Situation] | None = None, snapshots: list[bytes] | None = None):
+    def __init__(self, situations: list[Situation] | None = None, snapshots: list[bytes] | None = None,
+                 drive: dict | None = None):
         self.items = situations or []
         self.snapshots = snapshots or []
         self.by_id = {s.id: s for s in self.items}
+        self.drive = drive  # the model collect drove its agents with (replays set up the same)
 
     def __len__(self) -> int:
         return len(self.items)
@@ -386,8 +474,10 @@ class Situations:
         until each of them wakes (at most `wait` seconds), and the model input it gets is kept.
         """
         rng = np.random.default_rng(rng_seed)
-        rep = _Replayer(build, others)
         sit = cls()
+        if model is not None and controller is None:
+            sit.drive = {"agents": drive, "model": model, "version": version}
+        rep = _Replayer(build, others, drive=sit.drive)
         for seed in seeds:
             live = _build(build, seed)
             live.use(live.agents(drive), model, controller, version)
@@ -404,7 +494,7 @@ class Situations:
                         continue
                     ev = sim.cognition.pending[a][1].to_dict() if a in sim.cognition.pending else {}
                     s = Situation(len(sit.items), int(seed), len(sit.snapshots) - 1, a, float(r.submit_time),
-                                  _messages(rep.base[seed][a], r), ev, group)
+                                  _messages(rep.base[seed][a], r), ev, group, **_inputs(rep.base[seed][a], r))
                     sit.items.append(s)
                     sit.by_id[s.id] = s
             if hasattr(live.obj, "close"):
@@ -414,8 +504,10 @@ class Situations:
         return sit
 
     def dataset(self, extra: Callable[[Situation], dict] | None = None) -> list[dict]:
-        """Prompt rows for RL trainers: {"prompt": messages, "situation": id} (TRL GRPOTrainer format)."""
-        return [{"prompt": s.prompt, "situation": s.id, **(extra(s) if extra else {})} for s in self.items]
+        """Prompt rows for RL trainers: {"prompt": messages, "situation": id} (TRL GRPOTrainer format), with
+        "tools" and "images" when the situation has them."""
+        return [{"prompt": s.prompt, "situation": s.id, **({"tools": s.tools} if s.tools else {}),
+                 **({"images": s.images} if s.images else {}), **(extra(s) if extra else {})} for s in self.items]
 
     def save(self, path: str) -> None:
         os.makedirs(os.path.join(path, "snapshots"), exist_ok=True)
@@ -425,6 +517,12 @@ class Situations:
         for k, b in enumerate(self.snapshots):
             with open(os.path.join(path, "snapshots", f"{k}.mckpt"), "wb") as f:
                 f.write(b)
+        if self.drive is not None:
+            d = dict(self.drive)
+            if isinstance(d["agents"], np.ndarray):
+                d["agents"] = d["agents"].tolist()
+            with open(os.path.join(path, "drive.json"), "w") as f:
+                json.dump(d, f)  # agents given as a callable cannot be saved
 
     @classmethod
     def load(cls, path: str) -> Situations:
@@ -435,7 +533,11 @@ class Situations:
             with open(p, "rb") as f:
                 snaps.append(f.read())
             k += 1
-        return cls(items, snaps)
+        drive = None
+        if os.path.exists(p := os.path.join(path, "drive.json")):
+            with open(p) as f:
+                drive = json.load(f)
+        return cls(items, snaps, drive)
 
 
 def to_verl(rows: list[dict], data_source: str = "murmind") -> list[dict]:
@@ -471,35 +573,45 @@ class Scorer:
 
     reward(result) -> float (default: murmind.dataset.default_score of the decision, -1 if the agent
     never woke). horizon: simulated seconds after the answer lands. delay: simulated seconds from the
-    wake to the answer (the model's latency). others: a controller that answers at once (e.g. rules)
-    for the other model agents and for later wakes of the scored agent; None keeps their skills.
+    wake to the answer (the model's latency); None: what the agent's backend declares in fast mode
+    (its latency model), else 0. others: a controller that answers at once (e.g. rules) for the other
+    model agents and for later wakes of the scored agent; None keeps their skills; "keep" leaves every
+    other agent on its own controller and sends the scored agent's later wakes to its own controller
+    (exact replays with backends in fast mode or the mock gateway).
     """
 
     def __init__(self, build, situations: Situations, reward: Callable[[Result], float] | None = None,
-                 horizon: float = 10.0, delay: float = 0.0, others=None, wait: float = 30.0):
+                 horizon: float = 10.0, delay: float | None = None, others=None, wait: float = 30.0):
         self.situations = situations
         self.reward = reward or (lambda r: dataset.default_score(r.record) if r.record is not None else -1.0)
         self.horizon, self.wait = horizon, wait
-        self.replayer = _Replayer(build, others, delay)
+        self.replayer = _Replayer(build, others, delay, situations.drive)
         self.stats = {"scored": 0, "mismatched": 0, "sim_s": 0.0}
 
     def simulate(self, situation: int | Situation, completion: str) -> Result:
         s = situation if isinstance(situation, Situation) else self.situations[int(situation)]
         t0 = _time.perf_counter()
-        sim, script = self.replayer.start(s.seed, self.situations.snapshots[s.snapshot], s.group, {s.agent: completion})
+        keep = isinstance(self.replayer.others, str) and self.replayer.others == "keep"
+        group = [s.agent] if keep else s.group
+        sim, script = self.replayer.start(s.seed, self.situations.snapshots[s.snapshot], group, {s.agent: completion})
         w = sim.world
         advance(w, self.wait, until=lambda: s.agent in script.requests)
         r = script.requests.get(s.agent)
         start = w.pos.numpy()[:, :2].copy() if r is not None else None
-        matched = r is not None and _messages(self.replayer.base[s.seed][s.agent], r) == s.prompt
+        ctrl = self.replayer.base[s.seed][s.agent]
+        matched = r is not None and _messages(ctrl, r) == s.prompt and \
+            _plain(_inputs(ctrl, r)) == _plain({"tools": s.tools, "schema": s.schema, "images": s.images})
         if r is not None:
-            advance(w, self.horizon + self.replayer.delay)
+            advance(w, self.horizon + script.delays.get(s.agent, 0.0))
         sim.cognition.log.close()
         recs = [x for x in dataset.join(sim.cognition.log.rows) if x["agent"] == s.agent]
         self.stats["scored"] += 1
         self.stats["mismatched"] += int(not matched)
         self.stats["sim_s"] += _time.perf_counter() - t0
-        return Result(s, completion, recs[0] if recs else None, recs, sim.obj, start, matched)
+        rec = None
+        if r is not None:  # the decision on the completion (an earlier answer in flight may land first with "keep")
+            rec = next((x for x in recs if x["t"] >= round(r.submit_time, 3) and x.get("answer") == completion), None)
+        return Result(s, completion, rec, recs, sim.obj, start, matched)
 
     def score(self, situations, completions) -> list[float]:
         return [float(self.reward(self.simulate(s, c))) for s, c in zip(situations, completions)]

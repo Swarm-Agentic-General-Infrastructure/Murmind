@@ -35,6 +35,10 @@ Checkpoints (`checkpoint`) are saved after measurements; `murmind run --resume` 
 (murmind.checkpoint saves the world and what is attached to it; hooks are saved if they have
 state_dict / load_state_dict).
 
+Models (`models`): which agents ask which model of their backend, e.g. a LoRA adapter for a subset from
+the start and for everyone later: `[{agents: [scouts], model: forager-lora-v1}, {at: 60, model:
+forager-lora-v1}]`. A switch keeps each agent's formatter and parser and is written to the decision log.
+
 What does not fit a declarative file goes into a hook (`hooks`): a Python object with optional
 `every` (simulated seconds) and `on_step(run)`, `sample(run) -> dict` (added to each measurement),
 `result(run) -> dict` (added to the final numbers) and `close(run)`.
@@ -258,7 +262,8 @@ class Cognition:
     max_retries: int = 2
     max_neighbors_in_obs: int = 8
     log: bool | str | dict = _doc(False, "decision log: true (decisions.jsonl in the output dir), a path, or {path, "
-                                         "observations, outcomes, meta} (records.DecisionLog)")
+                                         "observations, outcomes, meta, images: count | inline | files} "
+                                         "(records.DecisionLog)")
     channel: dict | None = _doc(None, "message channel: comm.ChannelConfig fields (range, delay, drop, max_tokens), or "
                                       "{type: <kind channel>, ...}; it gets n_agents and seed")
     max_speed: float = 1.0
@@ -335,6 +340,17 @@ class Transfer:
     score: Component | None = _doc(None, "each agent's own score, carried in its skill messages (kind score; for "
                                          "higher_score); default libraries.score, else deliveries")
     seed: int | None = _doc(None, "random draws of triggers and acceptance (default the episode seed)")
+
+
+@dataclass
+class ModelSwitch:
+    agents: list | None = _doc(None, "group or subset names (default every agent with a model controller)")
+    model: str | None = _doc(None, "a model of the agents' backend (e.g. a LoRA adapter, backends.<name>.adapters); "
+                                   "null: the model the controller was declared with")
+    version: str | None = _doc(None, "label in decision records")
+    at: float = _doc(0.0, "simulated time [s]; 0: from the start")
+    pending: str = _doc("drop", "answers in flight at the switch: drop (asked again) | land")
+    wake: bool = _doc(False, "wake the switched agents at once")
 
 
 @dataclass
@@ -418,6 +434,8 @@ class Spec:
     metrics: Metrics = _doc(doc="", factory=Metrics)
     record: Record | None = None
     failures: list[Failure] = _doc(doc="", factory=list)
+    models: list[ModelSwitch] = _doc(doc="which agents use which model of their backend, from the start and at given times "
+                                         "(in order; a later entry wins)", factory=list)
     hooks: list = _doc(doc="'module', 'module:factory' or {call: ..., options}; see the module docstring", factory=list)
     outputs: Outputs = _doc(doc="", factory=Outputs)
 
@@ -1093,6 +1111,14 @@ def _validate(sc: Scenario) -> None:
         for a in f.agents or []:
             if a not in names:
                 raise ScenarioError(f"failures.{j}.agents: no group or subset {a!r}{_hint(a, names)}")
+    for j, m in enumerate(s.models):
+        if m.pending not in ("drop", "land"):
+            raise ScenarioError(f"models.{j}.pending: {m.pending!r}{_hint(m.pending, ['drop', 'land'])}")
+        if m.at < 0:
+            raise ScenarioError(f"models.{j}.at: a time >= 0")
+        for a in m.agents or []:
+            if a not in names:
+                raise ScenarioError(f"models.{j}.agents: no group or subset {a!r}{_hint(a, names)}")
     if s.cognition is not None:
         from murmind.comm import ChannelConfig
 
@@ -1272,8 +1298,11 @@ def _validate_cognition(sc: Scenario, cs: Cognition) -> None:
                        ("n_agents", "seed", "run"))
     if isinstance(cs.log, dict):
         for k in cs.log:
-            if k not in ("path", "observations", "outcomes", "meta"):
-                raise ScenarioError(f"cognition.log: unknown key {k!r}{_hint(k, ['path', 'observations', 'outcomes', 'meta'])}")
+            if k not in ("path", "observations", "outcomes", "meta", "images"):
+                raise ScenarioError(f"cognition.log: unknown key {k!r}"
+                                    f"{_hint(k, ['path', 'observations', 'outcomes', 'meta', 'images'])}")
+        if cs.log.get("images", "count") not in ("count", "inline", "files"):
+            raise ScenarioError(f"cognition.log.images: {cs.log['images']!r}{_hint(cs.log['images'], ['count', 'inline', 'files'])}")
     if cs.playbooks not in ("full", "progressive"):
         raise ScenarioError(f"cognition.playbooks: {cs.playbooks!r}{_hint(cs.playbooks, ['full', 'progressive'])}")
     kinds = _event_kinds(cs)
@@ -1477,6 +1506,7 @@ class Run:
     world, scene, env, rng (the scenario's generator), groups (name -> agent ids), objects (name ->
     object ids), regions (murmind.regions.Regions or None), extensions (list), sensors (name ->
     Sensor), backends (name -> backend), cognition, decision_log (records.DecisionLog or None),
+    models (the `models` section, a ModelSchedule, or None),
     libraries (SkillLibraries or None), lifecycle, recorder, resources (ResourceField or None),
     vars (resolved), spec, scenario, out (output dir or None).
 
@@ -1576,7 +1606,7 @@ class Run:
                 make_libraries(sc, world.n, self.out)
             if self.lifecycle is not None:
                 self.libraries.attach(self.lifecycle)
-        self.backends, self.cognition, self.decision_log, self.transfer = {}, None, None, None
+        self.backends, self.cognition, self.decision_log, self.transfer, self.models = {}, None, None, None, None
         if plan["controllers"] or s.cognition is not None:
             self._cognition(sc, plan)
         self.recorder = None
@@ -1907,7 +1937,10 @@ class Run:
                         parse = parse_json_decision
                     else:
                         pfn = registry.get("parser", c.parser.type)
-                        parse = pfn(**_with_injected(pfn, _resolve_options(sc, c.parser.options, self.rng, self), run=self))
+                        popts = _resolve_options(sc, c.parser.options, self.rng, self)
+                        if "run" in _accepts(pfn)[0]:  # only a parser that names it (**bounds go to skill schemas)
+                            popts = _with_injected(pfn, popts, run=self)
+                        parse = pfn(**popts)
                     made[key] = ModelController(b, fmt, max_tokens=c.max_tokens, parse=parse, model=c.model,
                                                 version=c.version, name=c.name)
                 else:
@@ -1932,8 +1965,16 @@ class Run:
             # with libraries the rows stay in memory (libraries.observe) and are written at close
             self._log_file = self._file(path) if path and self.write else None
             in_memory = self.libraries is not None
+            images = d.get("images", "count")
+            image_dir = None
+            if images == "files":  # PNGs beside the log file; without one, in a shared temporary folder (named by content)
+                import os
+                import tempfile
+
+                image_dir = (os.path.splitext(self._log_file)[0] + "_images" if self._log_file else
+                             os.path.join(tempfile.gettempdir(), "murmind_images"))
             dlog = DecisionLog(None if in_memory else self._log_file, observations=d.get("observations", True),
-                               outcomes=d.get("outcomes", True), meta=meta)
+                               outcomes=d.get("outcomes", True), meta=meta, images=images, image_dir=image_dir)
             if not in_memory:
                 self._log_file = None
         elif cs.log and self.write:
@@ -1982,6 +2023,7 @@ class Run:
         for ids, mem in plan["memory"]:
             for i in ids:
                 cog.memory[i].update(copy.deepcopy(mem))
+        self.models = ModelSchedule(self, sc.spec.models) if sc.spec.models else None
 
     # -- measuring and closing
     def sample(self) -> dict:
@@ -2026,6 +2068,78 @@ class Run:
             self.lifecycle.close()
         if self.recorder is not None:
             self.recorder.close()
+
+
+# ---- model assignment ----------------------------------------------------------------------------
+class ModelSchedule:
+    """The `models` section: which agents ask which model of their backend, from the start and at given times.
+
+    Each agent keeps its declared controller (formatter, parser, backend); a switch makes it ask another
+    model of the same backend (ModelController.with_model, e.g. a LoRA adapter served next to the base
+    model), or the declared one again (model null). Entries at 0 apply when the run is built, later ones
+    at the first cognition check at or after their time, in order. The controllers for every entry are
+    made at build time, so a run restored from a checkpoint has the same controllers. A switch leaves out
+    agents whose controller was replaced by other code (e.g. a hook, or murmind.finetune for its own
+    agents). Each switch is written to the decision log and to world.events.
+    """
+
+    def __init__(self, run, switches: list):
+        cog = run.cognition
+        if cog is None:
+            raise ScenarioError("models: no agent has a controller")
+        self.cog, self.world = cog, run.world
+        self.base = {int(a): cog.controllers[cog.ctrl[a]] for a in cog.ids}  # declared controller of each agent
+        self.steps = []  # (tick, [(ids, target controller)], switch)
+        hz = run.world.cfg.physics_hz
+        for j, m in enumerate(switches):
+            ids = (np.unique(np.concatenate([np.asarray(run.groups[g], int) for g in m.agents])) if m.agents
+                   else np.asarray(sorted(self.base), int))
+            ids = [int(a) for a in ids if int(a) in self.base]
+            by: dict[int, list] = {}
+            for a in ids:
+                c = self.base[a]
+                if not hasattr(c, "with_model"):
+                    raise ScenarioError(f"models.{j}: agent {a} has a {type(c).__name__}, not a model controller")
+                by.setdefault(id(c), []).append(a)
+            targets = []
+            for g in by.values():
+                c = self.base[g[0]]
+                t = c if m.model is None else c.with_model(m.model, m.version)
+                servers = getattr(c.gateway, "servers", None)
+                if m.model is not None and isinstance(servers, dict) and m.model not in servers:
+                    raise ScenarioError(f"models.{j}.model: the backend serves no {m.model!r}"
+                                        f"{_hint(m.model, sorted(servers))}")
+                if all(t is not x for x in cog.controllers):
+                    cog.controllers.append(t)
+                targets.append((np.asarray(g, int), t))
+            self.steps.append((int(round(m.at * hz)), targets, m))
+        self.mine = {id(c) for c in self.base.values()} | {id(c) for st in self.steps for _, c in st[1]}
+        self.next = 0
+        self.every = cog.every
+        while self.next < len(self.steps) and self.steps[self.next][0] <= 0:
+            self._apply(self.steps[self.next])
+            self.next += 1
+        if self.next < len(self.steps):
+            run.world.attach(self)
+
+    def _apply(self, step) -> None:
+        _, targets, m = step
+        cog = self.cog
+        for ids, target in targets:
+            ok = np.array([k >= 0 and id(cog.controllers[k]) in self.mine for k in cog.ctrl[ids].tolist()], bool)
+            if ok.any():
+                cog.assign(ids[ok], target, pending=m.pending, wake=m.wake)
+
+    def on_tick(self, world) -> None:
+        while self.next < len(self.steps) and world.tick % self.every == 0 and world.tick >= self.steps[self.next][0]:
+            self._apply(self.steps[self.next])
+            self.next += 1
+
+    def state_dict(self) -> dict:
+        return {"next": self.next}
+
+    def load_state_dict(self, d: dict) -> None:
+        self.next = int(d["next"])
 
 
 # ---- running (through murmind.bench) -----------------------------------------------------------
@@ -2346,8 +2460,9 @@ def reference() -> str:
                   Body: "agents[].body", Placement: "agents[].placement", SkillRef: "skill (mapping form)",
                   Subset: "agents[].subsets[]", Controller: "controller", ObjectSet: "objects[]",
                   RegionsSpec: "regions", RegionArea: "regions.areas[]", Skills: "skills", Cognition: "cognition",
-                  Lifecycle: "lifecycle", Libraries: "libraries", Transfer: "libraries.transfer", Generations: "generations", Metrics: "metrics",
-                  Record: "record", Failure: "failures[]", Checkpoint: "checkpoint", Outputs: "outputs"}
+                  Lifecycle: "lifecycle", Libraries: "libraries", Transfer: "libraries.transfer", Generations: "generations",
+                  Metrics: "metrics", Record: "record", Failure: "failures[]", ModelSwitch: "models[]", Checkpoint: "checkpoint",
+                  Outputs: "outputs"}
     out = []
     for cls, title in hints_name.items():
         out.append(f"#### {title}\n\n| key | type | default | |\n|---|---|---|---|")
