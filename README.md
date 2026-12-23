@@ -86,7 +86,7 @@ murmind serve --model Qwen/Qwen3-8B --gpus 1 --urls-file urls.txt
 backend = make_backend("openai", servers=open("urls.txt").read().strip().split(","), model="Qwen/Qwen3-8B")
 ```
 
-The [documentation](https://swarm-agentic-general-infrastructure.github.io/Murmind-website/docs/) and [examples](examples/) cover skills, skill learning, sensors, scenario files, reinforcement learning and fine-tuning.
+The [documentation](https://swarm-agentic-general-infrastructure.github.io/Murmind-website/docs/) and [examples](https://swarm-agentic-general-infrastructure.github.io/Murmind-website/#examples) cover skills, skill learning, sensors, scenario files, reinforcement learning and fine-tuning.
 
 ## Running the tests
 
@@ -102,10 +102,6 @@ pytest -m gpu       # tests that need CUDA
 Murmind is open source. We want it to be a shared platform for research on swarm robotics, collective behavior and embodied intelligence, and we welcome researchers to use it, build on it and help shape it.
 
 Murmind is released under the [Apache License 2.0](LICENSE).
-
-## Status
-
-🚧 Early development.
 
 ## Citation
 
