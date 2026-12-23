@@ -82,8 +82,8 @@ def best_object(i: int, p: wp.vec3, ob: ObjectsView, home: wp.array2d(dtype=floa
     if ob.n == 0:
         return best
     best_s = float(1.0e30)
-    g = ob.grid
-    rq = max_range + ob.max_bound
+    g = ob.sense_grid  # the result does not depend on the order of the visits
+    rq = max_range + ob.max_bound + 1.0e-3
     x0 = grid_coord((p[0] - rq) * g.inv)
     x1 = grid_end(x0, grid_coord((p[0] + rq) * g.inv), g.dim)
     y0 = grid_coord((p[1] - rq) * g.inv)

@@ -594,7 +594,7 @@ class World:
         seed = c.seed * 1_000_003
         # In a graph the tick comes from a device counter that the graph advances itself.
         seed, tick = (_wrap_i32(seed), self._tick_dev) if captured else (_wrap_i32(seed + self.tick), self._tick_zero)
-        ops = [(self.sense_grid, self.pos),
+        ops = [(self.sense_grid, self.pos), *(self.objects.sense_ops(self) if self.objects is not None else []),
                (sensing.find_neighbors, self.n, [self.sense_grid.view, self.pos, self.n, self.sense_radius, self.k_nearest, c.neighbor_capacity, self.max_sense, self.nbr, self.nbr_dist, self.nbr_count, self.alive])]
         ops += [op for s in self.sensors.values() for op in s.stage_ops(self, "sense")]
         ops += [*self._skill_ops(seed, tick),

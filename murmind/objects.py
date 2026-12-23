@@ -36,6 +36,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Callable
 
+from types import SimpleNamespace
+
 import numpy as np
 import warp as wp
 
@@ -79,6 +81,7 @@ class ObjectConfig:
     reach: float = 0.1  # largest gap between an agent's body and an object's surface for a grasp [m]
     break_dist: float = 0.2  # a grip lets go when stretched this far [m]
     v_static: float = 0.01  # below this speed [m/s] (or a tenth of it in rad/s) static friction can hold an object
+    sense_cell: float = 1.0  # [m] cell of the coarser object grid for range queries (ObjectsView.sense_grid)
 
 
 @wp.struct
@@ -100,6 +103,9 @@ class ObjectsView:
     grip: wp.array(dtype=wp.vec3)
     radius: wp.array(dtype=float)  # agents' body radius
     grid: GridView
+    sense_grid: GridView  # the same objects in cells of at least ObjectConfig.sense_cell, rebuilt at the start of
+    # every skill period: for queries over a range of a meter or more whose result does not depend on the order in
+    # which they visit the objects (the nearest, the k nearest with ties by index, the first hit of a ray)
     n: int
     max_bound: float
     reach: float
@@ -267,8 +273,10 @@ def agent_object_forces(agrid: GridView, pos: wp.array(dtype=wp.vec3), vel: wp.a
                         force: wp.array(dtype=wp.vec3), ob: ObjectsView, omass: wp.array(dtype=float),
                         inertia: wp.array(dtype=float), fixed: wp.array(dtype=int), k_contact: float, c_contact: float,
                         k_grip: float, c_grip: float, break_dist: float, dt: float, heading: wp.array(dtype=wp.vec3),
-                        touch_acc: wp.array(dtype=float), n_sectors: int):
-    """Adds to each agent's force its contacts with objects and the pull of its grip."""
+                        touch_acc: wp.array(dtype=float), n_sectors: int, touched: wp.array(dtype=int)):
+    """Adds to each agent's force its contacts with objects and the pull of its grip. Marks in `touched` the objects
+    it may be in contact with (centers within the sum of the bounding radii plus TOUCH_MARGIN) and the one it holds:
+    the agents can push or pull only these, so object_agent_part skips the others."""
     i = wp.tid()
     if alive[i] == 0:
         ob.held[i] = -1
@@ -279,7 +287,7 @@ def agent_object_forces(agrid: GridView, pos: wp.array(dtype=wp.vec3), vel: wp.a
     sz = wp.vec2(ri, ri)
     f = wp.vec3(0.0, 0.0, 0.0)
     g = ob.grid
-    rq = ri + ob.max_bound
+    rq = ri + ob.max_bound + TOUCH_MARGIN  # objects beyond ri + max_bound add exactly zero force
     x0 = grid_coord((p[0] - rq) * g.inv)
     x1 = grid_end(x0, grid_coord((p[0] + rq) * g.inv), g.dim)
     y0 = grid_coord((p[1] - rq) * g.inv)
@@ -290,7 +298,12 @@ def agent_object_forces(agrid: GridView, pos: wp.array(dtype=wp.vec3), vel: wp.a
             for s in range(g.starts[bk], g.ends[bk]):
                 j = g.ids[s]
                 if ob.alive[j] != 0:
-                    c = pair_force(p, v, 0.0, 0.0, 0, sz, ob.pos[j], ob.vel[j], ob.omega[j], ob.angle[j], ob.shape[j],
+                    pj = ob.pos[j]
+                    dj = pj - p
+                    tr = ri + body_bound(ob.shape[j], ob.size[j]) + TOUCH_MARGIN
+                    if dj[0] * dj[0] + dj[1] * dj[1] < tr * tr:
+                        touched[j] = 1
+                    c = pair_force(p, v, 0.0, 0.0, 0, sz, pj, ob.vel[j], ob.omega[j], ob.angle[j], ob.shape[j],
                                    ob.size[j], k_contact, c_contact)
                     fc = wp.vec3(c[0], c[1], 0.0)
                     f = f + fc
@@ -309,10 +322,12 @@ def agent_object_forces(agrid: GridView, pos: wp.array(dtype=wp.vec3), vel: wp.a
                 ob.held[i] = -1
             else:
                 f = f + fg
+                touched[o] = 1
     force[i] = force[i] + f
 
 
 LANES = wp.constant(8)  # threads per object for the agents around it
+TOUCH_MARGIN = wp.constant(1.0e-3)  # [m] slack of the contact test that marks objects as touched
 
 
 @wp.kernel
@@ -320,11 +335,15 @@ def object_agent_part(ob: ObjectsView, agrid: GridView, apos: wp.array(dtype=wp.
                       aradius: wp.array(dtype=float), amass: wp.array(dtype=float), aalive: wp.array(dtype=int),
                       max_aradius: float, omass: wp.array(dtype=float), inertia: wp.array(dtype=float),
                       fixed: wp.array(dtype=int), k_contact: float, c_contact: float, k_grip: float, c_grip: float,
-                      break_dist: float, dt: float, part: wp.array(dtype=wp.vec3), part_holders: wp.array(dtype=int)):
+                      break_dist: float, dt: float, part: wp.array(dtype=wp.vec3), part_holders: wp.array(dtype=int),
+                      touched: wp.array(dtype=int)):
     """Force and torque on an object from the agents around it (contacts and grips), split over LANES threads per
-    object, each over every LANES-th grid cell; object_forces adds the parts up in a fixed order."""
+    object, each over every LANES-th grid cell; object_forces adds the parts up in a fixed order. Objects that no
+    agent touched this tick (agent_object_forces) are skipped: every agent would add exactly zero."""
     tid = wp.tid()
     o = tid // LANES
+    if touched[o] == 0:
+        return
     lane = tid - o * LANES
     out = wp.vec3(0.0, 0.0, 0.0)
     holders = int(0)
@@ -364,15 +383,88 @@ def object_agent_part(ob: ObjectsView, agrid: GridView, apos: wp.array(dtype=wp.
     part_holders[tid] = holders
 
 
+@wp.func
+def same(a: float, b: float):
+    """a and b have the same bits (NaN aside, which never compares equal: the object stays awake)."""
+    if a != b:
+        return False
+    if a == 0.0:
+        return (1.0 / a > 0.0) == (1.0 / b > 0.0)  # +0 and -0
+    return True
+
+
+@wp.func
+def same3(a: wp.vec3, b: wp.vec3):
+    return same(a[0], b[0]) and same(a[1], b[1]) and same(a[2], b[2])
+
+
+@wp.func
+def wake_near(ob: ObjectsView, p: wp.vec3, b: float, wake: wp.array(dtype=int)):
+    """Wake the objects that a body of bounding radius b at p may touch."""
+    g = ob.grid
+    rq = b + ob.max_bound + TOUCH_MARGIN
+    x0 = grid_coord((p[0] - rq) * g.inv)
+    x1 = grid_end(x0, grid_coord((p[0] + rq) * g.inv), g.dim)
+    y0 = grid_coord((p[1] - rq) * g.inv)
+    y1 = grid_end(y0, grid_coord((p[1] + rq) * g.inv), g.dim)
+    for cy in range(y0, y1 + 1):
+        for cx in range(x0, x1 + 1):
+            bk = grid_bucket(cx, cy, g.dim)
+            for s in range(g.starts[bk], g.ends[bk]):
+                j = g.ids[s]
+                d = ob.pos[j] - p
+                r = b + body_bound(ob.shape[j], ob.size[j]) + TOUCH_MARGIN
+                if d[0] * d[0] + d[1] * d[1] < r * r:
+                    wake[j] = 1
+
+
+@wp.kernel
+def object_changes(ob: ObjectsView, snap_pos: wp.array(dtype=wp.vec3), snap_vel: wp.array(dtype=wp.vec3),
+                   snap_rot: wp.array(dtype=wp.vec4), snap_kind: wp.array(dtype=int), wake: wp.array(dtype=int)):
+    """Objects whose state (position, velocity, angle, spin, size, shape, alive) differs from the last tick's wake
+    themselves and the objects they touch or touched; the snapshot is then updated. Only woken objects, and those
+    the agents touch, compute their contact forces in object_forces; the others have the same inputs as when they
+    last computed them, so their stored force is what they would compute."""
+    o = wp.tid()
+    p = ob.pos[o]
+    v = ob.vel[o]
+    sz = ob.size[o]
+    rot = wp.vec4(ob.angle[o], ob.omega[o], sz[0], sz[1])
+    kind = ob.alive[o] + 2 * ob.shape[o]
+    r0 = snap_rot[o]
+    k0 = snap_kind[o]
+    if kind == k0 and same3(p, snap_pos[o]) and same3(v, snap_vel[o]) and same(rot[0], r0[0]) and \
+            same(rot[1], r0[1]) and same(rot[2], r0[2]) and same(rot[3], r0[3]):
+        return
+    wake[o] = 1
+    if k0 % 2 != 0:  # alive before: wake what it touched
+        wake_near(ob, snap_pos[o], body_bound(k0 // 2, wp.vec2(r0[2], r0[3])), wake)
+    if kind % 2 != 0:
+        wake_near(ob, p, body_bound(ob.shape[o], sz), wake)
+    snap_pos[o] = p
+    snap_vel[o] = v
+    snap_rot[o] = rot
+    snap_kind[o] = kind
+
+
 @wp.kernel
 def object_forces(ob: ObjectsView, part: wp.array(dtype=wp.vec3), part_holders: wp.array(dtype=int), k_contact: float,
                   c_contact: float, half_size: float, boxes: wp.array(dtype=wp.vec4), box_active: wp.array(dtype=int),
-                  n_boxes: int, oforce: wp.array(dtype=wp.vec3)):
-    """Force (xy) and torque (z) on each object: the agents' part, other objects, obstacle boxes and walls."""
+                  n_boxes: int, oforce: wp.array(dtype=wp.vec3), touched: wp.array(dtype=int),
+                  was_touched: wp.array(dtype=int), wake: wp.array(dtype=int), wake_all: wp.array(dtype=int)):
+    """Force (xy) and torque (z) on each object: the agents' part, other objects, obstacle boxes and walls. An object
+    that is not awake (object_changes) and that no agent touched in this tick or the last keeps its force."""
     o = wp.tid()
+    t = touched[o]
+    awake = t + was_touched[o] + wake[o] + wake_all[0]
+    touched[o] = 0  # cleared for the next tick
+    was_touched[o] = t
+    wake[o] = 0
     if ob.alive[o] == 0:
         oforce[o] = wp.vec3(0.0, 0.0, 0.0)
         ob.held_count[o] = 0
+        return
+    if awake == 0:
         return
     p = ob.pos[o]
     v = ob.vel[o]
@@ -383,9 +475,10 @@ def object_forces(ob: ObjectsView, part: wp.array(dtype=wp.vec3), part_holders: 
     bd = ob.bound[o]
     out = wp.vec3(0.0, 0.0, 0.0)
     holders = int(0)
-    for k in range(LANES):
-        out = out + part[o * LANES + k]
-        holders += part_holders[o * LANES + k]
+    if t != 0:  # untouched: the agents' parts are zero (not written)
+        for k in range(LANES):
+            out = out + part[o * LANES + k]
+            holders += part_holders[o * LANES + k]
     ob.held_count[o] = holders
     # other objects
     g = ob.grid
@@ -437,9 +530,12 @@ def object_forces(ob: ObjectsView, part: wp.array(dtype=wp.vec3), part_holders: 
 @wp.kernel
 def object_integrate(ob: ObjectsView, mass: wp.array(dtype=float), inertia: wp.array(dtype=float),
                      friction: wp.array(dtype=float), damping: wp.array(dtype=float), fixed: wp.array(dtype=int),
-                     oforce: wp.array(dtype=wp.vec3), gravity: float, v_static: float, dt: float):
+                     oforce: wp.array(dtype=wp.vec3), gravity: float, v_static: float, dt: float,
+                     wake_all: wp.array(dtype=int)):
     """Ground friction (Coulomb, static below v_static, plus viscous damping) and a semi-implicit Euler step."""
     o = wp.tid()
+    if o == 0:
+        wake_all[0] = 0  # object_forces has read it
     if ob.alive[o] == 0 or fixed[o] != 0:
         ob.vel[o] = wp.vec3(0.0, 0.0, 0.0)
         ob.omega[o] = 0.0
@@ -525,8 +621,20 @@ class Objects:
         self.n = cap
         self._part = wp.zeros(cap * LANES, dtype=wp.vec3, device=self.device)
         self._part_holders = wp.zeros(cap * LANES, dtype=int, device=self.device)
+        # Scratch of the resting-object skip (object_changes, object_forces). Not saved in checkpoints (a plain
+        # namespace, which murmind.checkpoint does not walk): a restore wakes every object for one tick instead.
+        z = lambda t: wp.zeros(cap, dtype=t, device=self.device)  # noqa: E731
+        self._scratch = SimpleNamespace(touched=z(int), was_touched=z(int), wake=z(int), snap_pos=z(wp.vec3),
+                                        snap_vel=z(wp.vec3), snap_rot=z(wp.vec4), snap_kind=z(int),
+                                        wake_all=wp.ones(1, dtype=int, device=self.device))
+        self._env_key = None
         self._grid_cell = None
         self._view = None
+
+    def wake(self) -> None:
+        """Make every object compute its contact forces in the next physics tick (after a change that object_changes
+        does not see: obstacles, contact constants, a restored checkpoint)."""
+        self._scratch.wake_all.fill_(1)
 
     def _ensure_grid(self) -> None:
         bound = self.bound.numpy()[self.alive.numpy() != 0]
@@ -535,8 +643,15 @@ class Objects:
             self.max_bound = mb
             self._grid_cell = 2.0 * mb
             self.grid = Grid(self.n, self._grid_cell, self.world.cfg.half_size, self.device, alive=self.alive)
+            self._make_sense_grid()
             self._view = None
         self.grid.build(self.pos)
+        self._scratch.sense_grid.build(self.pos)
+
+    def _make_sense_grid(self) -> None:
+        # in the scratch namespace: rebuilt before every use, so not saved in checkpoints
+        self._scratch.sense_grid = Grid(self.n, max(self._grid_cell, self.cfg.sense_cell), self.world.cfg.half_size,
+                                        self.device, alive=self.alive)
 
     @property
     def view(self) -> ObjectsView:
@@ -545,6 +660,7 @@ class Objects:
             for k in ("pos", "vel", "angle", "omega", "shape", "size", "bound", "alive", "type_id", "held_count"):
                 setattr(v, k, getattr(self, k))
             v.held, v.grip, v.radius, v.grid, v.n = self.held, self.grip, self.world.radius, self.grid.view, self.n
+            v.sense_grid = self._scratch.sense_grid.view
             v.max_bound, v.reach = self.max_bound, self.cfg.reach
             self._view = v
         return self._view
@@ -620,23 +736,34 @@ class Objects:
         self.held.assign(h)
 
     # ---- physics ------------------------------------------------------------------------
+    def sense_ops(self, w) -> list:
+        """Run at the start of each skill period, before the sensors and the skills (see World._sense_ops)."""
+        return [(self._scratch.sense_grid, self.pos)]
+
     def physics_ops(self, w) -> list:
         """Run after the agents' contact forces and before their integration (see World._physics_ops). The grid is
         rebuilt after the step, so it holds the current positions for the next tick and for the sensors."""
         c, oc = w.cfg, self.cfg
         ob = self.view
-        return [(agent_object_forces, w.n, [w.phys_grid.view, w.pos, w.vel, w.radius, w.mass, w.alive, w.force, ob,
+        sc = self._scratch
+        key = (c.k_contact, c.c_contact, c.half_size, w.n_boxes, w.boxes.ptr, w.box_active.ptr, w.env.active.tobytes())
+        if key != self._env_key:  # what object_changes does not see
+            self._env_key = key
+            self.wake()
+        return [(object_changes, self.n, [ob, sc.snap_pos, sc.snap_vel, sc.snap_rot, sc.snap_kind, sc.wake]),
+                (agent_object_forces, w.n, [w.phys_grid.view, w.pos, w.vel, w.radius, w.mass, w.alive, w.force, ob,
                                             self.mass, self.inertia, self.fixed, c.k_contact, c.c_contact, oc.k_grip,
                                             oc.c_grip, oc.break_dist, w.dt, w.heading, w._contact_acc,
-                                            w._contact_sectors]),
+                                            w._contact_sectors, sc.touched]),
                 (object_agent_part, self.n * LANES, [ob, w.phys_grid.view, w.pos, w.vel, w.radius, w.mass, w.alive,
                                                      w.max_radius, self.mass, self.inertia, self.fixed, c.k_contact,
                                                      c.c_contact, oc.k_grip, oc.c_grip, oc.break_dist, w.dt,
-                                                     self._part, self._part_holders]),
+                                                     self._part, self._part_holders, sc.touched]),
                 (object_forces, self.n, [ob, self._part, self._part_holders, c.k_contact, c.c_contact, c.half_size,
-                                         w.boxes, w.box_active, w.n_boxes, self.force]),
+                                         w.boxes, w.box_active, w.n_boxes, self.force, sc.touched, sc.was_touched,
+                                         sc.wake, sc.wake_all]),
                 (object_integrate, self.n, [ob, self.mass, self.inertia, self.friction, self.damping, self.fixed,
-                                            self.force, oc.gravity, oc.v_static, w.dt]),
+                                            self.force, oc.gravity, oc.v_static, w.dt, sc.wake_all]),
                 (self.grid, self.pos)]
 
     # ---- checkpoints (murmind.checkpoint) ------------------------------------------------
@@ -651,8 +778,10 @@ class Objects:
         if self._grid_cell != d["grid_cell"]:
             self.max_bound, self._grid_cell = float(d["max_bound"]), float(d["grid_cell"])
             self.grid = Grid(self.n, self._grid_cell, self.world.cfg.half_size, self.device, alive=self.alive)
+            self._make_sense_grid()
         self.max_bound = float(d["max_bound"])
         self._view = None
+        self.wake()
 
     # ---- observer side ------------------------------------------------------------------
     def inside(self, center, radius: float) -> np.ndarray:
@@ -687,7 +816,7 @@ def empty_view(world) -> ObjectsView:
         v.grip = wp.zeros(n, dtype=wp.vec3, device=d)
         v.radius = world.radius
         grid = Grid(1, 1.0, 1.0, d)
-        v.grid, v.n, v.max_bound, v.reach = grid.view, 0, 0.0, 0.0
+        v.grid, v.sense_grid, v.n, v.max_bound, v.reach = grid.view, grid.view, 0, 0.0, 0.0
         world._objects_empty = v
         world._objects_empty_grid = grid
     return v
