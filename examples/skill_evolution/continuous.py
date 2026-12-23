@@ -366,7 +366,7 @@ def main() -> None:
                            extra={"held": (lambda: w.objects.held.numpy().astype(np.int32), np.int32),
                                   "library": (sizes_fn, np.int32)},
                            info={"example": "skill_evolution/continuous", "control": a.control})
-        if rec is not None and w.time >= a.record_at + a.record_seconds:
+        if rec and w.time >= a.record_at + a.record_seconds:
             rec.close()
             rec = False
         if w.time - demo.t_window >= a.window - 1e-6:
