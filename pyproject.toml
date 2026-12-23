@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "murmind"
 dynamic = ["version"]  # from murmind.__version__
-description = "Large-scale embodied swarm simulation, powered by foundation models"
+description = "Large-scale agent-based simulator for embodied swarms with foundation-model-based controllers"
 readme = "README.md"
 license = "Apache-2.0"
 requires-python = ">=3.10"
@@ -13,7 +13,6 @@ authors = [{name = "Tianfu Zhang"}]
 keywords = ["swarm", "swarm robotics", "multi-agent", "simulation", "gpu", "warp", "foundation models", "llm",
             "embodied ai", "collective behavior"]
 classifiers = [
-    "Development Status :: 3 - Alpha",
     "Intended Audience :: Science/Research",
     "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
