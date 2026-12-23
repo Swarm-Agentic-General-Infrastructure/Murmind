@@ -1,11 +1,13 @@
 """Command line: run, sweep, validate and summarize scenario files; list the registered plugins.
 
     murmind run scenario.yaml [--set k=v ...] [--out dir] [--resume checkpoint.mckpt]
+    murmind run flocking ...          (a scenario that ships with Murmind; murmind scenarios lists them)
     murmind sweep scenario.yaml --grid k=v1,v2 ... [--set k=v ...] --seeds 3 --out runs.jsonl
     murmind summary runs.jsonl
     murmind validate scenario.yaml [--set k=v ...]
     murmind list [kind]
     murmind schema
+    murmind scenarios
     murmind viz | export | bench | dataset | serve | loadtest ...   (python -m murmind.<module> ...)
 
 Keys are dotted paths into the scenario file (vars.n, environment.resources.length, agents.flock.count).
@@ -18,6 +20,8 @@ import argparse
 import json
 import sys
 from pathlib import Path
+
+from murmind import __version__
 
 
 def _pairs(items: list[str], many: bool) -> dict:
@@ -108,6 +112,7 @@ def main(argv: list[str] | None = None) -> int:
     if argv and argv[0] in FORWARD:
         return _forward(argv[0], argv[1:])
     ap = argparse.ArgumentParser(prog="murmind", description="Murmind scenarios: run, sweep, validate, summarize")
+    ap.add_argument("--version", action="version", version=f"murmind {__version__}")
     sub = ap.add_subparsers(dest="cmd", required=True)
     r = sub.add_parser("run", help="run a scenario once")
     r.add_argument("scenario")
@@ -134,9 +139,16 @@ def main(argv: list[str] | None = None) -> int:
     li = sub.add_parser("list", help="registered skills, sensors, fields, backends, scenes, metrics, ... and plugins")
     li.add_argument("kind", nargs="?", default=None)
     sub.add_parser("schema", help="print the scenario schema reference (Markdown)")
+    sub.add_parser("scenarios", help="scenarios that ship with Murmind (murmind run <name>)")
     for name, (mod, desc) in FORWARD.items():
         sub.add_parser(name, help=f"{desc} (python -m {mod}; arguments are passed on)", add_help=False)
     a = ap.parse_args(argv)
+    if a.cmd == "scenarios":
+        from murmind import scenarios
+
+        for name in scenarios.names():
+            print(f"{name:18s} {scenarios.describe(name)}")
+        return 0
 
     from murmind import scenario
     from murmind.scenario import ScenarioError

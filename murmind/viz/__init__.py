@@ -9,9 +9,13 @@ Rendering is numpy and Pillow (ffmpeg for MP4 and GIF, scipy for cluster colors)
 rerun-sdk. Photoreal renders go through the OpenUSD export (murmind.export) and Isaac Sim.
 """
 
-from murmind.viz.canvas import Canvas, View
-from murmind.viz.color import ClusterTracker, ColorRule, Legend, colormap
-from murmind.viz.render import (Agents, Camera, Captions, FieldLayer, Floor, Follow, FovWedge, Keyframes, Layer, Objects,
+from murmind._optional import need
+
+need("PIL.Image", "viz", "murmind.viz")
+
+from murmind.viz.canvas import Canvas, View  # noqa: E402
+from murmind.viz.color import ClusterTracker, ColorRule, Legend, colormap  # noqa: E402
+from murmind.viz.render import (Agents, Camera, Captions, FieldLayer, Floor, Follow, FovWedge, Keyframes, Layer, Objects,  # noqa: E402
                                 Obstacles, Panel, Pulses, Rays, Regions, Renderer, Rings, Style, Trails, read_decisions, render)
 
 __all__ = ["Agents", "Camera", "Canvas", "Captions", "ClusterTracker", "ColorRule", "FieldLayer", "Floor", "Follow", "FovWedge",

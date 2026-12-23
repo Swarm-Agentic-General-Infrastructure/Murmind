@@ -36,17 +36,24 @@ Build, train and test your swarm in one place, from a handful of robots to hundr
 Murmind needs Python 3.10 or newer. It installs [NVIDIA Warp](https://github.com/NVIDIA/warp) and numpy, runs at full speed on an NVIDIA GPU with CUDA, and also runs on the CPU.
 
 ```bash
+pip install murmind
+pip install "murmind[yaml,viz]"   # extras: yaml (scenario files), viz (videos, Rerun), rerun, usd, rl (PyTorch), all
+```
+
+From source:
+
+```bash
 git clone https://github.com/Swarm-Agentic-General-Infrastructure/Murmind.git
 cd Murmind
-pip install -e ".[yaml,viz]"    # extras: yaml (scenario files), viz (videos, Rerun), rerun, usd, rl (PyTorch)
+pip install -e ".[yaml,viz]"
 ```
 
 ## Quick start
 
-Run an experiment from a scenario file and render it:
+Run an experiment from a scenario file and render it. `flocking` is one of the scenarios that ship with Murmind, and `murmind scenarios` lists them. A path to any scenario file works the same way.
 
 ```bash
-murmind run examples/scenarios/flocking.yaml --set vars.n=2000 --out runs/flocking   # --set world.device=cpu without a GPU
+murmind run flocking --set vars.n=2000 --out runs/flocking   # add --device cpu without a GPU
 murmind viz render runs/flocking/run.mrec --out flocking.mp4
 ```
 

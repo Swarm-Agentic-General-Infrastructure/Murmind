@@ -223,7 +223,9 @@ class DecisionLog:
             if data is None:
                 import io
 
-                from PIL import Image
+                from murmind._optional import need
+
+                Image = need("PIL.Image", "viz", "writing camera images")
 
                 buf = io.BytesIO()
                 Image.fromarray(np.asarray(im)).save(buf, format="PNG")

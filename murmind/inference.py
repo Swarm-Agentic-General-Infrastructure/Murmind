@@ -648,7 +648,9 @@ def image_url(img) -> str:
     if not isinstance(img, (bytes, bytearray)):  # an (H, W[, C]) uint8 array
         import io
 
-        from PIL import Image
+        from murmind._optional import need
+
+        Image = need("PIL.Image", "viz", "encoding camera images")
 
         buf = io.BytesIO()
         Image.fromarray(np.asarray(img)).save(buf, format="PNG")

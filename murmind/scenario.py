@@ -896,7 +896,16 @@ def get_key(raw: dict, key: str, default=None):
 
 # ---- scenario ----------------------------------------------------------------------------------
 def load(src: str | Path | dict, overrides: dict | None = None) -> Scenario:
-    """A scenario from a file (YAML or JSON) or a dict, with dotted-key overrides; validated."""
+    """A scenario from a file (YAML or JSON) or a dict, with dotted-key overrides; validated. A name that is not a
+    file, such as "flocking", is looked up among the scenarios that ship with Murmind (murmind.scenarios)."""
+    if not isinstance(src, dict) and not Path(src).exists():
+        from murmind import scenarios
+
+        found = scenarios.find(str(src))
+        if found is None and not Path(src).suffix and len(Path(src).parts) == 1:
+            raise FileNotFoundError(f"no scenario file or bundled scenario {str(src)!r} "
+                                    f"(bundled: {', '.join(scenarios.names())})")
+        src = found or src
     if isinstance(src, dict):
         raw, base, source = copy.deepcopy(src), Path.cwd(), None
     else:

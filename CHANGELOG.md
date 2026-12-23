@@ -1,0 +1,17 @@
+# Changelog
+
+## 0.1.0
+
+First release.
+
+- **World.** A 2D swarm world on the GPU with NVIDIA Warp, also running on the CPU: bodies with radius, mass and turn rate, collisions, obstacles and scenes, pushable objects, regions, resource fields, births and deaths.
+- **Skills.** Motion primitives written as Warp functions, presets, composites that nest inside each other, playbooks in the Agent Skills format (`SKILL.md`), and learned skills from reinforcement learning policies.
+- **Skill libraries.** A library on every robot. The swarm summarizes new skills from its own decisions, tests them and adds them to its libraries. Libraries pass from parent to offspring and between neighbors over the local radio, and evolve over generations inside one run.
+- **Model control.** Controllers backed by vLLM, SGLang or any OpenAI-compatible server, a different model or LoRA adapter per robot, switched while the world runs. Fast mode delivers each answer after a declared latency. `murmind serve` starts vLLM servers and `murmind loadtest` measures them.
+- **Sensors.** Lidar, neighbors with field of view and occlusion, range-and-bearing radio, semantic camera, field sensor, contact, proprioception, and an image camera that renders each robot's view for vision-language models.
+- **Ecology and evolution.** Energy, reproduction with heritable traits and skill libraries, generations and populations.
+- **Scenario files.** A whole experiment in one YAML or JSON file, with `murmind run`, `sweep`, `summary`, `validate`, `list` and `schema`. Scenarios that ship with the package run by name, for example `murmind run flocking`, and `murmind scenarios` lists them.
+- **Experiments.** Parameter sweeps over seeds, built-in benchmark tasks, checkpoints of all state to resume or fork a run, recordings (`.mrec`).
+- **Visualization and export.** Top-down videos (`murmind viz render`), replay in Rerun, export to OpenUSD.
+- **Training.** A reinforcement learning environment over one shared world, and decision logs exported as fine-tuning data for TRL, verl and OpenRLHF.
+- **Plugins.** A registry for skills, sensors, fields, backends, scenes and metrics, extended by third-party packages through entry points.

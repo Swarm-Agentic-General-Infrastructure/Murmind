@@ -131,6 +131,9 @@ def to_usd(recording: str | Path | Recording, out: str | Path, stride: int = 1,
     by its radius, or a robot model {"asset": "path/to/robot.usd"} referenced at its true size
     (meters, +X forward, standing on z = 0).
     """
+    from murmind._optional import need
+
+    need("pxr.Usd", "usd", "the OpenUSD export")
     from pxr import Gf, Sdf, Usd, UsdGeom, UsdLux, Vt
 
     rec = recording if isinstance(recording, Recording) else Recording(recording)

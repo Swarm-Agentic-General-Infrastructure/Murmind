@@ -187,7 +187,9 @@ class _Torch:
     name = "torch"
 
     def __init__(self, device):
-        import torch
+        from murmind._optional import need
+
+        torch = need("torch", "rl", "torch tensors in murmind.rl")
 
         self.t = torch
         self.device = torch.device(wp.device_to_torch(device))

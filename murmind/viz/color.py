@@ -67,6 +67,9 @@ class ClusterTracker:
 
     def __call__(self, xy: np.ndarray, yaw: np.ndarray, ids: np.ndarray) -> np.ndarray:
         """Color index (0..NB, NB is gray) per agent; ids are the agents' indices (to match frames)."""
+        from murmind._optional import need
+
+        need("scipy.spatial", "viz", "cluster colors")
         from scipy.sparse import coo_matrix
         from scipy.sparse.csgraph import connected_components
         from scipy.spatial import cKDTree

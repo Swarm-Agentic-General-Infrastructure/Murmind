@@ -152,7 +152,9 @@ def load_images(refs: Iterable[str]) -> list:
     """PIL images from image references (file paths or data URLs), e.g. for a trainer's `images` column."""
     import io
 
-    from PIL import Image
+    from murmind._optional import need
+
+    Image = need("PIL.Image", "viz", "loading decision-log images")
 
     out = []
     for ref in refs:

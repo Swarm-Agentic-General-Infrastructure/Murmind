@@ -1,0 +1,24 @@
+# Flocking from local rules only (examples/flocking/flocking.py without --hetero).
+#   murmind run examples/scenarios/flocking.yaml --set vars.n=2000 --out runs/flocking
+name: flocking
+description: Agents at random positions and headings run FLOCK with their 7 nearest neighbors.
+seed: 0
+vars:
+  n: 10000
+  density: 0.25                      # agents per m^2
+  half: ${0.5 * sqrt(n / density)}
+world: {half_size: "${half}", device: "cuda:0"}
+agents:
+  - name: flock
+    count: ${n}
+    body: {radius: 0.15, mass: 1.0, k_nearest: 7, sense_radius: 3.0}
+    placement: {shape: uniform, extent: 0.9}
+    # FLOCK: w_align, w_cohere, w_separate, sep_dist, speed, noise, w_wall
+    skill: {name: flock, params: [1.0, 0.05, 0.05, 0.4, 0.5, 0.05, 2.0]}
+duration: 120
+metrics:
+  every: 5.0
+  log: [order, groups]
+  summary: {local_order: tail_mean, polarization: tail_mean, largest_group: last,
+            time_to_order: {metric: local_order, time_to: 0.9}}
+record: {fps: 25}

@@ -9,6 +9,21 @@ description = "Large-scale embodied swarm simulation, powered by foundation mode
 readme = "README.md"
 license = "Apache-2.0"
 requires-python = ">=3.10"
+authors = [{name = "Tianfu Zhang"}]
+keywords = ["swarm", "swarm robotics", "multi-agent", "simulation", "gpu", "warp", "foundation models", "llm",
+            "embodied ai", "collective behavior"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Science/Research",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Scientific/Engineering",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Topic :: Scientific/Engineering :: Physics",
+]
 dependencies = ["warp-lang>=1.9", "numpy"]
 
 [project.optional-dependencies]
@@ -18,6 +33,12 @@ yaml = ["pyyaml>=5.1"]
 rl = ["torch"]  # zero-copy tensors in murmind.rl (numpy otherwise)
 viz = ["pillow", "scipy", "rerun-sdk>=0.23"]
 test = ["pytest>=7", "pillow", "pyyaml>=5.1"]
+all = ["pyyaml>=5.1", "pillow", "scipy", "rerun-sdk>=0.23", "usd-core", "torch"]
+
+[project.urls]
+Homepage = "https://swarm-agentic-general-infrastructure.github.io/Murmind-website/"
+Documentation = "https://swarm-agentic-general-infrastructure.github.io/Murmind-website/docs/"
+Repository = "https://github.com/Swarm-Agentic-General-Infrastructure/Murmind"
 
 [project.scripts]
 murmind = "murmind.cli:main"
@@ -27,6 +48,9 @@ version = {attr = "murmind.__version__"}
 
 [tool.setuptools.packages.find]
 include = ["murmind*"]
+
+[tool.setuptools.package-data]
+murmind = ["scenarios/*.yaml", "scenarios/*.txt"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
