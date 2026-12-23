@@ -24,6 +24,24 @@ murmind.skilllearn.SkillLibraries passes each agent's skill library on this way.
 (time, child, parent, generation), so lineages can be rebuilt, and `stats()` summarizes the traits of
 the living.
 
+A population policy (`population=`, a PopulationPolicy) bounds the number alive while selection by the
+reproduction rule goes on. At each birth round, after deaths, with N alive:
+
+    fixed     births earned by the rule are allowed up to the target (default: the number alive when
+              the Lifecycle starts); the slots still free below the target are refilled
+    floor     earned births as without a policy; below the minimum, slots are refilled up to it
+    cap       earned births only up to the maximum; no refills
+    logistic  earned births only up to the capacity K; each round adds r * N * (1 - N / K) * dt to a
+              running sum (dt the time between rounds), and its whole part is the number of agents
+              the round brings in, refilled where earned births fall short
+
+A refill is a birth without the rule: its parent is chosen among the living by a parent rule (kind
+"parent": uniform, fitness, tournament, local, or the user's own). Refills go through the same
+`reproduce` and `on_birth` path as earned births, so traits, skill libraries and generation are
+inherited; they are logged with "refill": true, and `reproduce` or an `on_birth` callback that takes the
+keyword `refill` gets a boolean mask of them. Earned births come first; a population with no living
+agent cannot be refilled.
+
 For evolution by generations instead (run, score every agent, breed the next population
 outside the simulator), use World.agent_state() after a run and World.spawn() to start the
 next one; no Lifecycle is needed.
@@ -40,7 +58,7 @@ from typing import Callable
 
 import numpy as np
 
-from murmind import skillkit
+from murmind import registry, skillkit
 from murmind.ecology import GENERATION
 from murmind.skills import Skill
 
@@ -136,6 +154,107 @@ def _accepts(fn, name: str) -> bool:
     return name in ps or any(p.kind == p.VAR_KEYWORD for p in ps.values())
 
 
+# ---- population control ------------------------------------------------------------------------
+# A parent rule is registered under kind "parent" as a factory(**options) -> rule; the rule is
+# rule(world, living, slots, rng) -> parents: one living agent (slot id) for each free slot to refill.
+def _scores(world, score) -> np.ndarray:
+    if callable(score):
+        return np.asarray(score(world), float)
+    a = world.attr[score] if score in world.attr else getattr(world, score)
+    return np.asarray(a.numpy(), float)
+
+
+@registry.register("parent", "uniform")
+def uniform_parent():
+    """Each refill's parent: a living agent drawn uniformly (with replacement)."""
+    def rule(world, living, slots, rng):
+        return living[rng.integers(0, len(living), len(slots))]
+    return rule
+
+
+@registry.register("parent", "fitness")
+def fitness_parent(score):
+    """Each refill's parent drawn with probability proportional to its score (negative scores count as 0; all 0:
+    uniform). `score`: an attribute name or fn(world) -> (N,) array."""
+    def rule(world, living, slots, rng):
+        s = np.maximum(_scores(world, score)[living], 0.0)
+        p = s / s.sum() if s.sum() > 0 else None
+        return living[rng.choice(len(living), len(slots), p=p)]
+    return rule
+
+
+@registry.register("parent", "tournament")
+def tournament_parent(score, k: int = 3):
+    """Each refill's parent: the best of k living agents drawn uniformly (with replacement; ties: the first drawn).
+    `score`: an attribute name or fn(world) -> (N,) array."""
+    assert k >= 1, "tournament size k must be at least 1"
+
+    def rule(world, living, slots, rng):
+        pick = rng.integers(0, len(living), (len(slots), k))
+        s = _scores(world, score)[living][pick]
+        return living[pick[np.arange(len(slots)), s.argmax(1)]]
+    return rule
+
+
+@registry.register("parent", "local")
+def local_parent(radius: float = 3.0):
+    """Each refill's parent: a living agent drawn uniformly among those within `radius` of the free slot's last
+    position (where its agent died), else the living agent nearest to it. The child appears beside that parent."""
+    def rule(world, living, slots, rng):
+        pos = world.pos.numpy()[:, :2]
+        q, p = pos[slots], pos[living]
+        out = np.empty(len(slots), np.int64)
+        step = max(1, 4_000_000 // max(len(living), 1))
+        for i in range(0, len(slots), step):
+            d2 = ((q[i:i + step, None, :] - p[None, :, :]) ** 2).sum(-1)
+            for j, row in enumerate(d2):
+                near = np.flatnonzero(row <= radius * radius)
+                out[i + j] = living[near[rng.integers(len(near))]] if len(near) else living[row.argmin()]
+        return out
+    return rule
+
+
+POPULATION_MODES = ("fixed", "floor", "cap", "logistic")
+
+
+@dataclass
+class PopulationPolicy:
+    """How many agents a Lifecycle keeps alive (see the module docstring): mode fixed, floor, cap or logistic."""
+
+    mode: str
+    size: int | None = None  # fixed: the target (default the number alive at the start); floor: the minimum;
+    # cap: the maximum; logistic: the capacity K
+    growth: float = 0.05  # logistic: growth rate r [1/s]
+    # refill parents: a parent rule name (kind "parent"), {"type": name, **options}, or rule(world, living, slots, rng)
+    parent: str | dict | Callable = "uniform"
+
+    def __post_init__(self):
+        if self.mode not in POPULATION_MODES:
+            raise ValueError(f"population mode {self.mode!r}: expected one of {', '.join(POPULATION_MODES)}")
+        if self.size is None and self.mode != "fixed":
+            raise ValueError(f"population mode {self.mode!r} needs a size")
+        if self.size is not None and self.size < 0:
+            raise ValueError("population size must be at least 0")
+        if self.mode == "logistic" and not self.growth > 0:
+            raise ValueError("population growth must be positive")
+
+    def parent_rule(self) -> Callable:
+        p = self.parent
+        if callable(p):
+            return p
+        if isinstance(p, str):
+            return registry.get("parent", p)()
+        opts = dict(p)
+        return registry.get("parent", opts.pop("type"))(**opts)
+
+    @classmethod
+    def of(cls, v) -> "PopulationPolicy | None":
+        """None, a PopulationPolicy, a mode name or a mapping of its fields."""
+        if v is None or isinstance(v, cls):
+            return v
+        return cls(v) if isinstance(v, str) else cls(**v)
+
+
 @dataclass
 class Lifecycle:
     world: object
@@ -156,8 +275,12 @@ class Lifecycle:
     ready: Callable | None = None
     # None: `skill`; "inherit": the parent's current skill; or fn(world, parents, rng) -> skill (name or id) per child
     offspring_skill: str | Callable | None = None
-    births: int = field(init=False, default=0)
+    # None: births as the rule allows; or a PopulationPolicy (or its mode name, or a mapping of its fields): fixed,
+    # floor, cap, logistic
+    population: PopulationPolicy | str | dict | None = None
+    births: int = field(init=False, default=0)  # every birth, refills included
     deaths_seen: int = field(init=False, default=0)
+    refills: int = field(init=False, default=0)
 
     def __post_init__(self):
         self.rng = np.random.default_rng(self.seed)
@@ -171,7 +294,7 @@ class Lifecycle:
         assert self.offspring_skill in (None, "inherit") or callable(self.offspring_skill), \
             "offspring_skill must be None, 'inherit' or a function"
         if self.reproduce is not None:  # the user's: the keywords it takes
-            self._kw = [k for k in ("parents", "skills", "world") if _accepts(self.reproduce, k)]
+            self._kw = [k for k in ("parents", "skills", "world", "refill") if _accepts(self.reproduce, k)]
         elif isinstance(self.genome, dict) or self.offspring_skill is not None:
             self.reproduce, self._kw = self._reproduce, ["parents", "skills"]
         else:
@@ -180,6 +303,12 @@ class Lifecycle:
         self.every = max(1, round(self.world.cfg.physics_hz / self.rate_hz))
         self._log = open(self.log_path, "w") if self.log_path else None
         self._was_alive = self.world.alive.numpy().astype(bool)
+        self.population = PopulationPolicy.of(self.population)
+        if self.population is not None:
+            p = self.population
+            self.target = int(self._was_alive.sum()) if p.size is None else int(p.size)
+            self._parent = p.parent_rule()
+            self._carry = 0.0  # logistic: growth not yet realized
         self.world.attach(self)
 
     def on_tick(self, world) -> None:
@@ -230,12 +359,16 @@ class Lifecycle:
         energy = w.energy.numpy() if has_energy else np.zeros(w.n, np.float32)
         free = np.nonzero(~alive)[0]
         parents = np.nonzero(alive & self._ready(w, energy))[0]
-        if len(free) and len(parents):
+        refill = None
+        if self.population is not None:
+            parents, refill = self._policy(w, alive, free, parents)
+        elif len(free) and len(parents):
             parents = self.rng.permutation(parents)[: len(free)]  # more parents than room: a random subset
+        if len(free) and len(parents):
             slots = free[: len(parents)]
             params = w.params.numpy().reshape(w.n, -1)
             kids = self._child_skills(w, parents)
-            extra = {"parents": parents, "skills": kids, "world": w}
+            extra = {"parents": parents, "skills": kids, "world": w, "refill": refill}
             kw = {k: extra[k] for k in self._kw}
             child_p, child_e, parent_e = self.reproduce(params[parents], energy[parents], self.rng, **kw)
             a = self.rng.uniform(0, 2 * np.pi, len(parents))
@@ -251,22 +384,67 @@ class Lifecycle:
                     energy=child_e if has_energy else None, generation=gen)
             self.births += len(slots)
             if self._log:
-                for c, p_, g in zip(slots, parents, gen):
-                    self._log.write(json.dumps({"t": round(w.time, 2), "child": int(c), "parent": int(p_), "gen": int(g)}) + "\n")
+                for j, (c, p_, g) in enumerate(zip(slots, parents, gen)):
+                    row = {"t": round(w.time, 2), "child": int(c), "parent": int(p_), "gen": int(g)}
+                    if refill is not None and refill[j]:
+                        row["refill"] = True
+                    self._log.write(json.dumps(row) + "\n")
             alive[slots] = True
+            mask = np.zeros(len(slots), bool) if refill is None else refill
             for fn in self.on_birth:
-                fn(slots, parents)
+                if _accepts(fn, "refill"):
+                    fn(slots, parents, refill=mask)
+                else:
+                    fn(slots, parents)
         self._was_alive = alive
+
+    def _policy(self, w, alive, free, ready) -> tuple[np.ndarray, np.ndarray]:
+        """Parents of this round under the population policy: earned births first (a random subset of the ready
+        agents when the policy or the free slots allow fewer), then refill parents; and the refill mask."""
+        p, n, room = self.population, int(alive.sum()), len(free)
+        size = self.target
+        goal = None  # number alive after the round that refills aim for
+        if p.mode == "fixed":
+            limit, goal = size - n, size
+        elif p.mode == "floor":
+            limit, goal = room, size
+        elif p.mode == "cap":
+            limit = size - n
+        else:  # logistic
+            limit = size - n
+            dt = self.every / w.cfg.physics_hz
+            self._carry += max(p.growth * n * (1.0 - n / size) * dt, 0.0) if size > 0 else 0.0
+            m = int(self._carry)
+            self._carry -= m
+            goal = min(size, n + m)
+        earn = max(0, min(len(ready), limit, room))
+        parents = self.rng.permutation(ready)[:earn] if earn else ready[:0]
+        k = 0 if goal is None or n == 0 else max(0, min(goal - n - earn, room - earn))
+        if k:
+            living = np.nonzero(alive)[0]
+            extra = np.asarray(self._parent(w, living, free[earn:earn + k], self.rng), np.int64)
+            assert extra.shape == (k,), f"a parent rule returned {extra.shape} parents for {k} slots"
+            parents = np.concatenate([parents.astype(np.int64), extra])
+            self.refills += k
+        refill = np.zeros(len(parents), bool)
+        refill[earn:] = True
+        return parents, refill
 
     # ---- checkpoints (murmind.checkpoint) ----------------------------------------------------
     def state_dict(self) -> dict:
-        return {"rng": self.rng.bit_generator.state, "births": self.births, "deaths_seen": self.deaths_seen,
-                "was_alive": self._was_alive}
+        d = {"rng": self.rng.bit_generator.state, "births": self.births, "deaths_seen": self.deaths_seen,
+             "was_alive": self._was_alive}
+        if self.population is not None:
+            d["population"] = {"target": self.target, "refills": self.refills, "carry": self._carry}
+        return d
 
     def load_state_dict(self, d: dict) -> None:
         self.rng.bit_generator.state = d["rng"]
         self.births, self.deaths_seen = int(d["births"]), int(d["deaths_seen"])
         self._was_alive = np.asarray(d["was_alive"], bool)
+        if self.population is not None and "population" in d:
+            p = d["population"]
+            self.target, self.refills, self._carry = int(p["target"]), int(p["refills"]), float(p["carry"])
 
     def reseed(self, seed: int) -> None:
         self.rng = np.random.default_rng([self.seed, seed])
@@ -287,6 +465,8 @@ class Lifecycle:
         w = self.world
         alive = w.alive.numpy().astype(bool)
         out = {"alive": int(alive.sum()), "births": self.births, "deaths": self.deaths_seen}
+        if self.population is not None:
+            out["refills"] = self.refills
         if not alive.any():
             return out
         x = w.params.numpy().reshape(w.n, -1)

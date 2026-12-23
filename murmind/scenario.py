@@ -331,6 +331,19 @@ class Cognition:
 
 
 @dataclass
+class PopulationRule:
+    mode: str = _doc(doc="fixed (keep the number alive at size) | floor (refill below size) | cap (no births above "
+                         "size) | logistic (growth r * N * (1 - N / size) per second, refilled where earned births "
+                         "fall short)")
+    size: int | None = _doc(None, "the target, minimum, maximum or capacity; fixed: default the number alive at the "
+                                  "start")
+    growth: float = _doc(0.05, "logistic: growth rate r [1/s]")
+    parent: Component | None = _doc(None, "refill parent rule (kind parent: uniform, fitness {score}, tournament "
+                                          "{score, k}, local {radius}); score: an attribute name or {type: <kind "
+                                          "score>, ...}; default uniform")
+
+
+@dataclass
 class Lifecycle:
     genome: str | dict = _doc("forage", "'forage', 'declared' (the skill's declared parameters and bounds), "
                                         "{sigma_scale, fixed, bounds} (the same with options) or {call: 'module:fn', ...} "
@@ -348,6 +361,9 @@ class Lifecycle:
     rate_hz: float = 2.0
     reproduce: str | dict | None = _doc(None, "{call: ...} or 'module:fn': (params, energy, rng) -> (child, e_child, e_parent)")
     log: bool | str = _doc(False, "birth log: true (births.jsonl in the output dir) or a path")
+    population: PopulationRule | str | None = _doc(None, "population policy (evolution.PopulationPolicy): a mode name "
+                                                         "or {mode, size, growth, parent}; refilled births are logged "
+                                                         "with refill: true")
 
 
 @dataclass
@@ -1265,6 +1281,7 @@ def _builtins() -> None:
     import murmind.comm  # noqa: F401  (channels)
     import murmind.placement  # noqa: F401  (placements)
     import murmind.regions  # noqa: F401
+    import murmind.evolution  # noqa: F401  (parent rules of population policies)
 
 
 def _skill(ref, path: str):
@@ -1442,9 +1459,36 @@ def _validate(sc: Scenario) -> None:
                 raise ScenarioError("lifecycle.ready: expected {attribute, at_least}, 'module:fn', {call: ...} or {ref: ...}")
         if isinstance(lc.offspring_skill, dict) and not ({"call", "ref"} & set(lc.offspring_skill)):
             raise ScenarioError("lifecycle.offspring_skill: expected 'inherit', 'module:fn', {call: ...} or {ref: ...}")
+        if lc.population is not None:
+            _validate_population(lc)
     _validate_learning(sc)
     for j, h in enumerate(s.hooks):
         _hook_target(sc, h, f"hooks.{j}")
+
+
+def _validate_population(lc) -> None:
+    from murmind.evolution import POPULATION_MODES
+
+    if isinstance(lc.population, str):
+        lc.population = PopulationRule(lc.population)
+    P, path = lc.population, "lifecycle.population"
+    if P.mode not in POPULATION_MODES:
+        raise ScenarioError(f"{path}.mode: {P.mode!r}{_hint(P.mode, POPULATION_MODES)}")
+    if P.size is None and P.mode != "fixed":
+        raise ScenarioError(f"{path}.size: mode {P.mode} needs a size")
+    if P.size is not None and P.size < 0:
+        raise ScenarioError(f"{path}.size: must be at least 0")
+    if P.mode == "logistic" and not P.growth > 0:
+        raise ScenarioError(f"{path}.growth: must be positive")
+    if P.parent is not None:
+        _check_options(_lookup("parent", P.parent.type, f"{path}.parent.type"), P.parent.options, f"{path}.parent")
+        sc_ = P.parent.options.get("score")
+        if isinstance(sc_, dict) and not ({"call", "ref"} & set(sc_)):
+            c = _check(Component, sc_, f"{path}.parent.score")
+            _check_options(_lookup("score", c.type, f"{path}.parent.score.type"), c.options, f"{path}.parent.score",
+                           ("run",))
+        elif sc_ is not None and not isinstance(sc_, (str, dict)):
+            raise ScenarioError(f"{path}.parent.score: expected an attribute name or {{type: <kind score>, ...}}")
 
 
 _SHAPES = ("uniform", "disc", "free", "points")
@@ -2399,7 +2443,25 @@ class Run:
         self._genome(sc)
         return Lifecycle(self.world, self.genome, skill=self._skillkit_id(lc.skill), reproduce_at=lc.reproduce_at,
                          birth_radius=lc.birth_radius, rate_hz=lc.rate_hz, reproduce=rep, log_path=log, seed=self.seed,
-                         ready=ready, offspring_skill=off)
+                         ready=ready, offspring_skill=off, population=self._population(sc, lc.population))
+
+    def _population(self, sc: Scenario, P):
+        from murmind.evolution import PopulationPolicy
+
+        if P is None:
+            return None
+        if isinstance(P, str):
+            P = PopulationRule(P)
+        parent = "uniform"
+        if P.parent is not None:
+            opts = _resolve_options(sc, P.parent.options, self.rng, self)
+            score = opts.get("score")
+            if isinstance(score, dict) and "type" in score:
+                o = dict(score)
+                fn = registry.get("score", o.pop("type"))
+                opts["score"] = lambda world, fn=fn, o=o: fn(self, **o)
+            parent = {"type": P.parent.type, **opts}
+        return PopulationPolicy(P.mode, P.size, P.growth, parent)
 
     @staticmethod
     def _skillkit_id(name):
@@ -3215,7 +3277,7 @@ def reference() -> str:
                   Subset: "agents[].subsets[]", Controller: "controller", ObjectSet: "objects[]",
                   ObjectSubset: "objects[].subsets[]",
                   RegionsSpec: "regions", RegionArea: "regions.areas[]", Skills: "skills", Cognition: "cognition",
-                  Lifecycle: "lifecycle", Libraries: "libraries", Transfer: "libraries.transfer", Generations: "generations",
+                  Lifecycle: "lifecycle", PopulationRule: "lifecycle.population", Libraries: "libraries", Transfer: "libraries.transfer", Generations: "generations",
                   Metrics: "metrics", Record: "record", Failure: "failures[]", ModelSwitch: "models[]", Action: "schedule[]",
                   Populations: "populations", Population: "populations.members[]", Checkpoint: "checkpoint",
                   Outputs: "outputs"}

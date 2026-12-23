@@ -31,6 +31,8 @@ Kinds and what is registered under them:
     event_kind an EventKind (why an agent is woken), defined with murmind.agents.event_kind(name, priority)
     region_shape  a RegionShape: a shape of murmind.regions.Region (disc, box, polygon, or the user's own)
     object_shape  an ObjectShape: a named object geometry for world.add_objects(shape=name) (murmind.objects)
+    parent     how a Lifecycle's population policy picks the parent of a refill, factory(**options) -> rule(world,
+               living, slots, rng) -> parents (murmind.evolution: uniform, fitness, tournament, local)
     task       a benchmark Task (murmind.bench.register)
     foraging_controller  a controller factory for the foraging benchmark (murmind.bench.foraging.register_controller)
 
@@ -71,7 +73,7 @@ from typing import Any, Callable
 KINDS = ("attribute", "field", "extension", "skill", "sensor", "channel", "backend", "formatter", "parser", "scene",
          "metric", "placement", "controller", "event", "latency", "operator", "selection", "score",
          "transfer_trigger", "transfer_accept", "event_kind", "region_shape", "object_shape", "task", "foraging_controller",
-         "action")
+         "action", "parent")
 GROUP = "murmind.plugins"
 
 

@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Population policies.** A Lifecycle can keep its population fixed, above a floor, under a cap or growing logistically toward a capacity while selection goes on. Free slots are refilled from parents chosen by a pluggable rule (`uniform`, `fitness`, `tournament`, `local`); refills inherit like any birth and are marked in the birth log. Scenario files set it under `lifecycle.population`.
+
 ## 0.1.0
 
 First release.

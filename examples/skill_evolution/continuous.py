@@ -8,7 +8,11 @@ foundation model and carries its own skill library), in one world that never res
     death      every robot lives --lifespan simulated seconds (the first robots: a random part of it)
     birth      a robot with --credit own deliveries not yet spent may have one offspring in a free
                slot beside it (murmind.evolution.Lifecycle with the reproduction rule `ready`); the
-               offspring spends the credit. More parents than free slots: a random subset of them
+               offspring spends the credit. More parents than free slots: a random subset of them.
+               With --population the Lifecycle's population policy bounds the population
+               (fixed, floor:N, cap:N, logistic:K[:r]); free slots it refills get a parent by
+               --parent (uniform, fitness, tournament[:k], local[:radius], scored by own
+               deliveries) and cost nobody credit
     heredity   the offspring inherits its parent's library and the parent's recent evidence, and the
                operators vary the copy (SkillLibraries.attach): Forget, Summarize, Chain
 
@@ -46,7 +50,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import foragers  # noqa: E402  (registers the controller "evolving")
 
 from murmind.bench.foraging import Foraging, build_scene  # noqa: E402
-from murmind.evolution import Genome, Lifecycle  # noqa: E402
+from murmind.evolution import Genome, Lifecycle, PopulationPolicy  # noqa: E402
 from murmind.inference import FunctionBackend, RemoteGateway, latency_model  # noqa: E402
 from murmind.records import DecisionLog  # noqa: E402
 from murmind.skilllearn import Chain, Forget, SkillLibraries, Summarize  # noqa: E402
@@ -129,9 +133,10 @@ class Demography:
                 return np.ones_like(ok)
         return ok
 
-    def on_birth(self, children, parents) -> None:
+    def on_birth(self, children, parents, refill=None) -> None:
         w = self.s.world
-        self.credit[parents] = np.maximum(self.credit[parents] - self.a.credit, 0.0)
+        paid = parents if refill is None or not refill.any() else parents[~refill]  # refills cost no credit
+        self.credit[paid] = np.maximum(self.credit[paid] - self.a.credit, 0.0)
         self.credit[children] = 0.0
         self.last[children] = self.s.regions.deliveries()[children]
         self.born[children] = w.time
@@ -184,6 +189,10 @@ def main() -> None:
     ap.add_argument("--credit", type=float, default=1.0, help="own deliveries one offspring costs")
     ap.add_argument("--refill", type=float, default=0.0,
                     help="seconds a slot may stay free before any living robot may fill it (0: never)")
+    ap.add_argument("--population", default=None,
+                    help="population policy: fixed[:N] | floor:N | cap:N | logistic:K[:r] (default none)")
+    ap.add_argument("--parent", default="uniform",
+                    help="parent of a refill: uniform | fitness | tournament[:k] | local[:radius] (scores: own deliveries)")
     ap.add_argument("--window", type=float, default=60.0, help="simulated seconds between evidence updates and records")
     ap.add_argument("--hours", type=float, default=10.0, help="simulated hours to run")
     ap.add_argument("--wall-limit", type=float, default=0.0, help="stop after this many wall seconds (0: no limit)")
@@ -238,7 +247,7 @@ def main() -> None:
         k += 1
         births_path = out / f"births_{k}.jsonl"
     life = Lifecycle(w, Genome([], [], [], []), skill="stop", ready=demo.ready, birth_radius=0.6, rate_hz=2.0,
-                     seed=a.seed, log_path=str(births_path))
+                     seed=a.seed, log_path=str(births_path), population=population(a, scene))
     libs.attach(life, vary=True)
     life.on_birth.append(demo.on_birth)
     extra = {"demography": demo}
@@ -305,6 +314,20 @@ def main() -> None:
     backend.close()
 
 
+def population(a, scene) -> PopulationPolicy | None:
+    """--population and --parent as a murmind.evolution.PopulationPolicy."""
+    if not a.population:
+        return None
+    mode, *v = a.population.split(":")
+    name, *o = a.parent.split(":")
+    score = lambda world: scene.regions.deliveries()  # noqa: E731  (each robot's own deliveries)
+    parent = {"uniform": lambda: {"type": "uniform"},
+              "fitness": lambda: {"type": "fitness", "score": score},
+              "tournament": lambda: {"type": "tournament", "score": score, "k": int(o[0]) if o else 3},
+              "local": lambda: {"type": "local", "radius": float(o[0]) if o else 3.0}}[name]()
+    return PopulationPolicy(mode, int(v[0]) if v else None, float(v[1]) if len(v) > 1 else 0.05, parent)
+
+
 def window_end(a, w, scene, ctrl, libs, life, log, demo, backend, out, wall) -> None:
     """Evidence, the record line, the decision log of this window."""
     alive = w.alive.numpy().astype(bool)
@@ -338,7 +361,7 @@ def window_end(a, w, scene, ctrl, libs, life, log, demo, backend, out, wall) -> 
                       births=dlt["births"], deaths=dlt["deaths"],
                       lineage={"mean": round(float(gen.mean()), 3), "max": int(gen.max()), "min": int(gen.min())},
                       decisions=dlt["decisions"], invalid=dlt["invalid"], wakes=dlt["wakes"], http_errors=dlt["http"],
-                      refill_rounds=demo.refills, credit_mean=round(float(demo.credit[alive].mean()), 3) if n_alive else 0.0,
+                      refill_rounds=demo.refills, **({"refills": life.refills} if a.population else {}), credit_mean=round(float(demo.credit[alive].mean()), 3) if n_alive else 0.0,
                       latency_p50=round(lat[len(lat) // 2], 3) if lat else None,
                       latency_p95=round(lat[int(0.95 * (len(lat) - 1))], 3) if lat else None,
                       wall_s=round(wall, 2))
