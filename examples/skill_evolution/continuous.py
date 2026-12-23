@@ -339,6 +339,13 @@ def main() -> None:
         rows = [r for r in (json.loads(x) for x in open(out / "generations.jsonl")) if r["window"] < done]
         with open(out / "generations.jsonl", "w") as f:
             f.writelines(json.dumps(r) + "\n" for r in rows)
+        dpath = out / "deliveries.jsonl"  # records past the checkpoint are written again
+        if dpath.exists():
+            keep = [x for x in open(dpath) if x.strip() and json.loads(x)["t"] <= w.time + 1e-6]
+            dpath.write_text("".join(keep))
+        for f in out.glob("decisions_w*.jsonl.gz"):
+            if int(f.name[len("decisions_w"):].split(".")[0]) >= done:
+                f.unlink()
         print(json.dumps({"resumed": str(ckpt), "window": done, "t": w.time}), flush=True)
     else:
         (out / "run.json").write_text(json.dumps({"args": vars(a), **meta}, indent=1))
