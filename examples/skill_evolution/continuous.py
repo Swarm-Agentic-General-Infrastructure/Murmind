@@ -48,12 +48,15 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import foragers  # noqa: E402  (registers the controller "evolving")
+import primitives  # noqa: E402  (registers the controller "primitive")
 
 from murmind.bench.foraging import Foraging, build_scene  # noqa: E402
 from murmind.evolution import Genome, Lifecycle, PopulationPolicy  # noqa: E402
 from murmind.inference import FunctionBackend, RemoteGateway, latency_model  # noqa: E402
 from murmind.records import DecisionLog  # noqa: E402
-from murmind.skilllearn import Chain, Forget, SkillLibraries, Summarize  # noqa: E402
+from murmind.skilllearn import (Chain, Forget, LeastRecentlyUsed, Periodic, SkillLibraries, SkillTransfer,  # noqa: E402
+                                Summarize)
+from murmind.skilllearn.libraries import _depth  # noqa: E402
 
 
 class Gateway(RemoteGateway):
@@ -85,6 +88,12 @@ class Demography:
         self.centers = np.array([pile_xy[owner == j].mean(0) for j in range(len(sizes))])
         self.sigma = np.array([0.3 * np.sqrt(k / np.pi) / 2.0 for k in sizes])
         self.pile = {int(o): int(j) for o, j in zip(scene.seed_ids, owner)}  # object -> its pile
+        self.cap = np.array(sizes, int)  # a pile regrows up to its first size
+        self.acc = np.zeros(len(sizes))  # regrowth owed to each pile [seeds]
+        self.t_last = 0.0
+        self.regrown = 0
+        self.idle_sum = 0.0  # robot-samples standing still after a skill ended (waiting for the model), this window
+        self.alive_sum = 0.0
         self.credit = np.zeros(n)
         self.last = np.zeros(n)
         self.born = np.zeros(n)
@@ -96,10 +105,12 @@ class Demography:
         self.t_window = 0.0
         self.delivered_window = 0
         self.stats_before = {"decisions": 0, "invalid": 0, "wakes": 0, "births": 0, "deaths": 0, "http": 0}
+        from murmind import skillkit
+        self.idle_ids = [int(skillkit.get(k).runs.id) for k in ("halt", "release", "stop")] if a.controller == "primitive" else []
 
     # checkpoint
     KEYS = ("credit", "last", "born", "death", "died", "refills", "seen", "births", "deaths", "window", "t_window", "delivered_window",
-            "stats_before", "pile")
+            "stats_before", "pile", "acc", "t_last", "regrown", "idle_sum", "alive_sum")
 
     def state_dict(self) -> dict:
         d = {k: getattr(self, k) for k in self.KEYS}
@@ -107,13 +118,15 @@ class Demography:
         d["rng"] = self.rng.bit_generator.state
         d["ctrl"] = {"site": {str(k): list(v) for k, v in self.ctrl.memory["site"].items()}, "saw": self.ctrl.saw,
                      "held_before": self.ctrl.held_before}
+        if hasattr(self.ctrl.cog, "extra_state"):
+            d["cog_extra"] = self.ctrl.cog.extra_state()
         return d
 
     def load_state_dict(self, d: dict) -> None:
         for k in self.KEYS:
             setattr(self, k, d[k])
         self.pile = {int(k): int(v) for k, v in d["pile"].items()}
-        for k in ("credit", "last", "born", "death", "died"):
+        for k in ("credit", "last", "born", "death", "died", "acc"):
             setattr(self, k, np.asarray(getattr(self, k), float))
         self.rng.bit_generator.state = d["rng"]
         c = d["ctrl"]
@@ -121,6 +134,8 @@ class Demography:
         self.ctrl.memory["site"].update({int(k): tuple(v) for k, v in c["site"].items()})
         self.ctrl.saw = np.asarray(c["saw"], bool)
         self.ctrl.held_before = np.asarray(c["held_before"], bool)
+        if "cog_extra" in d:
+            self.ctrl.cog.load_extra_state(d["cog_extra"])
 
     # the reproduction rule (Lifecycle.ready): the robot's own unspent credit; a slot free for longer than --refill
     # seconds lets every living robot reproduce (a birth without credit), so the population cannot die out
@@ -154,9 +169,22 @@ class Demography:
         log = s.regions.log()
         new = log[self.seen:]
         self.seen = len(log)
+        piles = []
         if new:
             self.delivered_window += len(new)
-            piles = [self.pile.pop(int(e["object"]), int(self.rng.integers(len(self.centers)))) for e in new]
+            gone = [self.pile.pop(int(e["object"]), None) for e in new]
+            if self.a.regrow <= 0:  # each delivered seed grows back at once in its own pile
+                piles = [int(self.rng.integers(len(self.centers))) if j is None else j for j in gone]
+        if self.a.regrow > 0:  # every pile regrows at a fixed rate, up to its first size
+            self.acc += self.a.regrow * max(w.time - self.t_last, 0.0)
+            have = np.bincount(np.fromiter(self.pile.values(), int, len(self.pile)), minlength=len(self.cap))
+            for j in range(len(self.cap)):
+                k = int(self.acc[j])
+                self.acc[j] -= k
+                piles += [j] * max(min(k, self.cap[j] - have[j]), 0)
+            self.regrown += len(piles)
+        self.t_last = w.time
+        if piles:
             half, keep = w.cfg.half_size - 0.6, s.nest_radius + 1.0
             pos = []
             for j in piles:
@@ -170,6 +198,10 @@ class Demography:
                                 friction=p["seed_friction"], damping=1.0, type_id=0)
             self.pile.update({int(o): j for o, j in zip(ids, piles)})
         alive = w.alive.numpy().astype(bool)
+        if self.idle_ids:  # standing still after a skill ended, not yet given a new one
+            sk = w.skill.numpy()
+            self.idle_sum += float((alive & np.isin(sk, self.idle_ids)).sum())
+            self.alive_sum += float(alive.sum())
         old = np.flatnonzero(alive & (self.death <= w.time))
         if len(old):
             w.objects.release(old)
@@ -208,6 +240,17 @@ def main() -> None:
     ap.add_argument("--forget-after", type=int, default=4, help="windows a learned skill may go uncalled")
     ap.add_argument("--memory", type=int, default=4, help="windows of a lineage's evidence the operators see")
     ap.add_argument("--control", action="store_true", help="no variation (Forget only): libraries stay empty")
+    ap.add_argument("--controller", choices=["evolving", "primitive"], default="evolving",
+                    help="evolving: the foraging skills (foragers.py); primitive: short motion primitives, one call per "
+                         "answer (primitives.py)")
+    ap.add_argument("--regrow", type=float, default=0.0,
+                    help="seeds per second each pile regrows, up to its first size (0: a delivered seed grows back at once)")
+    ap.add_argument("--message-cooldown", type=float, default=10.0,
+                    help="primitive: seconds between two message wakes of a robot")
+    ap.add_argument("--transfer", choices=["off", "periodic"], default="off",
+                    help="periodic: every --transfer-every seconds each robot sends the learned skill it called most to "
+                         "its neighbors (accepted, least recently used evicted)")
+    ap.add_argument("--transfer-every", type=float, default=30.0)
     ap.add_argument("--device", default="cuda:0")
     ap.add_argument("--out", default="runs/skill_evolution_continuous")
     ap.add_argument("--keep-logs", type=int, default=0, help="write the decision log of every k-th window")
@@ -221,7 +264,7 @@ def main() -> None:
     out.mkdir(parents=True, exist_ok=True)
     lat = latency_model(a.latency, seed=a.seed)
     p = dict(Foraging.defaults)
-    p.update(controller="evolving", n=a.n, seeds=a.seeds, half_size=a.half_size, distribution="clustered",
+    p.update(controller=a.controller, n=a.n, seeds=a.seeds, half_size=a.half_size, distribution="clustered",
              clusters=a.clusters, decide_every=0.25)
     if a.urls:
         backend = Gateway(a.urls, a.model, max_concurrency=a.max_concurrency, latency=lat,
@@ -229,15 +272,21 @@ def main() -> None:
     else:
         from skill_evolution import nest_radius
 
-        backend = FunctionBackend(foragers.mock_model(nest_radius(a.n), a.half_size), max_concurrency=8, model="mock",
-                                  latency=lat)
+        mock = (primitives if a.controller == "primitive" else foragers).mock_model(nest_radius(a.n), a.half_size)
+        backend = FunctionBackend(mock, max_concurrency=8, model="mock", latency=lat)
     ops = [Forget(after=a.forget_after)] + ([] if a.control else [Summarize(p=a.p_summarize), Chain(p=a.p_chain)])
-    libs = SkillLibraries(a.n, foragers.BASE, max_skills=a.max_skills, memory=a.memory, seed=a.seed, operators=ops)
+    base = primitives.BASE if a.controller == "primitive" else foragers.BASE
+    libs = SkillLibraries(a.n, base, max_skills=a.max_skills, memory=a.memory, seed=a.seed, operators=ops)
+    transfer = None
+    if a.transfer == "periodic":
+        transfer = SkillTransfer(libs, triggers=[Periodic(every=a.transfer_every, pick="most_used")],
+                                 accept=LeastRecentlyUsed(), seed=a.seed)
     log = DecisionLog(None, observations=False, meta={"scene": {"task": "foraging", "distribution": "clustered"}})
-    foragers.CONFIG.update(backend=backend, libraries=libs, log=log, heartbeat=a.heartbeat, encounter=0, pace=False)
+    foragers.CONFIG.update(backend=backend, libraries=libs, transfer=transfer, log=log, heartbeat=a.heartbeat, encounter=0,
+                           pace=False, message_cooldown=a.message_cooldown)
     scene = build_scene(p, a.seed, a.device)
     w = scene.world
-    ctrl = foragers.EvolvingForagers(scene, p, a.seed)
+    ctrl = (primitives.PrimitiveForagers if a.controller == "primitive" else foragers.EvolvingForagers)(scene, p, a.seed)
     sizes = [a.seeds // a.clusters + (1 if j < a.seeds % a.clusters else 0) for j in range(a.clusters)]
     xy = w.objects.pos.numpy()[scene.seed_ids, :2]
     demo = Demography(scene, ctrl, a, xy, sizes, a.seed)
@@ -252,7 +301,10 @@ def main() -> None:
     life.on_birth.append(demo.on_birth)
     extra = {"demography": demo}
     ckpt = out / "checkpoint.mckpt"
-    meta = {"design": "continuous", "control": a.control, "timing": backend.timing,
+    meta = {"design": "continuous", "control": a.control, "timing": backend.timing, "controller": a.controller,
+            "base": base, "primitive_s": primitives.PRIMITIVE_S if a.controller == "primitive" else None,
+            "transfer": transfer.describe() if transfer is not None else None,
+            "food": {"regrow_per_pile_s": a.regrow, "piles": a.clusters, "seeds": a.seeds},
             "selection": {"rule": "local reproduction", "ready": f"own unspent deliveries >= {a.credit}",
                           "lifespan_s": a.lifespan, "parents": "a random subset of the ready robots when slots are fewer"},
             "operators": [type(o).__name__ for o in ops], "p_summarize": 0.0 if a.control else a.p_summarize,
@@ -352,6 +404,17 @@ def window_end(a, w, scene, ctrl, libs, life, log, demo, backend, out, wall) -> 
            "deaths": demo.deaths, "http": gs.http_errors}
     dlt = {k: now[k] - demo.stats_before.get(k, 0) for k in now}
     demo.stats_before = now
+    dec_rows = [r for r in rows if r.get("type") is None and (r.get("decision") or {}).get("skill_calls")]
+    learned_calls = sum(1 for r in dec_rows if r["decision"]["skill_calls"][0]["skill"] not in libs.base)
+    held = [s for k, lib in enumerate(libs.libs) if alive[k] for s in lib]
+    depths = []
+    for s in held:
+        try:
+            depths.append(_depth([s]) - 1)
+        except Exception:
+            pass
+    idle = demo.idle_sum / demo.alive_sum if demo.alive_sum else None
+    demo.idle_sum = demo.alive_sum = 0.0
     gen = life.generation[alive] if alive.any() else np.zeros(1)
     n_alive = int(alive.sum())
     span = w.time - demo.t_window
@@ -361,12 +424,20 @@ def window_end(a, w, scene, ctrl, libs, life, log, demo, backend, out, wall) -> 
                       births=dlt["births"], deaths=dlt["deaths"],
                       lineage={"mean": round(float(gen.mean()), 3), "max": int(gen.max()), "min": int(gen.min())},
                       decisions=dlt["decisions"], invalid=dlt["invalid"], wakes=dlt["wakes"], http_errors=dlt["http"],
-                      refill_rounds=demo.refills, **({"refills": life.refills} if a.population else {}), credit_mean=round(float(demo.credit[alive].mean()), 3) if n_alive else 0.0,
+                      refill_rounds=demo.refills, **({"refills": life.refills} if a.population else {}),
+                      credit_mean=round(float(demo.credit[alive].mean()), 3) if n_alive else 0.0,
+                      decisions_per_delivery=round(dlt["decisions"] / demo.delivered_window, 3) if demo.delivered_window else None,
+                      calls=len(dec_rows), learned_call_share=round(learned_calls / len(dec_rows), 4) if dec_rows else 0.0,
+                      idle_share=round(idle, 4) if idle is not None else None,
+                      depth={"mean": round(float(np.mean(depths)), 3) if depths else 0.0, "max": int(max(depths, default=0))},
+                      regrown=demo.regrown, seeds_left=len(demo.pile),
+                      message_wakes_held=int(st.get("message_wakes_held", 0)),
                       latency_p50=round(lat[len(lat) // 2], 3) if lat else None,
                       latency_p95=round(lat[int(0.95 * (len(lat) - 1))], 3) if lat else None,
                       wall_s=round(wall, 2))
     print(json.dumps({"window": demo.window, "t": round(w.time), "alive": n_alive, "delivered": demo.delivered_window,
-                      "gen": row["lineage"]["mean"], "decisions": dlt["decisions"], "invalid": dlt["invalid"],
+                      "gen": row["lineage"]["mean"], "decisions": dlt["decisions"], "idle": row["idle_share"],
+                      "learned": row["learned_call_share"], "seeds_left": len(demo.pile), "invalid": dlt["invalid"],
                       "http": dlt["http"], "lib": row["library"]["mean_size"], "distinct": row["library"]["distinct"],
                       "top": list(row["library"]["frequency"].items())[:3], "wall_s": round(wall, 1)}), flush=True)
     demo.window += 1
