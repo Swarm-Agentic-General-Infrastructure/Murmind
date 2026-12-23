@@ -43,6 +43,7 @@ from murmind.skillkit import DONE, SkillContext, Step, composite, skill
 from murmind.skilllearn import leaf_skills
 
 PRIMITIVE_S = 3.0  # longest run of one primitive [s]
+STEP_TO_MIN = 1.0  # step_to is offered when the remembered pick-up place is farther than this [m]
 BASE = ["search_step", "step_to", "carry_step", "grab", "release"]
 CONFIG.setdefault("message_cooldown", 10.0)
 
@@ -90,7 +91,7 @@ What you know is in the observation: your position in the home frame (from odome
 
 Your robot runs one skill at a time. Each skill is short: it ends after at most {prim:g} s, or earlier when it is done, and then the robot stands still until your next answer arrives. You are woken when something happens: a skill finished or failed, a free seed came into sight, you delivered a seed, a message arrived, or some time passed. Decide what your robot does next.
 
-How to forage: when you carry a seed, carry_step again and again until the observation says you are inside the nest, then release it. When you carry nothing: grab if a free seed is in sight; else step_to your last pick-up place if other free seeds were there (until you are there); else search_step. Only the skills that apply now are offered to you, in the list "skills you can use now".
+How to forage: when you carry a seed, carry_step again and again until the observation says you are inside the nest, then release it. When you carry nothing: grab if a free seed is in sight; else step_to your last pick-up place if other free seeds were there and you are not there yet; else search_step. Only the skills that apply now are offered to you, in the list "skills you can use now".
 
 Answer with one JSON object on one line:
 {{"skill_calls": [{{"skill": <name>, "args": {{...}}}}], "messages": [{{"text": <short text>}}]}}
@@ -245,7 +246,7 @@ def mock_model(nest_radius: float, half_size: float):
             target = None
             if site and int(site.group(3)) >= 1 and not mem.get("done_site"):
                 target = (float(site.group(1)), float(site.group(2)))
-            if target is not None and pos and np.hypot(float(pos.group(1)) - target[0], float(pos.group(2)) - target[1]) > 0.7:
+            if target is not None and pos and np.hypot(float(pos.group(1)) - target[0], float(pos.group(2)) - target[1]) > STEP_TO_MIN + 0.05:
                 call = ("step_to", {"x": target[0], "y": target[1]})
             else:
                 call = ("search_step", {})
@@ -326,7 +327,8 @@ class PrimitiveForagers(foragers.EvolvingForagers):
 
     def offer(self, a: int, obs=None, event=None) -> list[str]:
         """The skills that apply in the robot's own situation: carrying, carry_step and release; not carrying,
-        search_step, grab when a free seed is in sight, step_to when it remembers a pick-up place. A learned skill
+        search_step, grab when a free seed is in sight, step_to when it remembers a pick-up place farther than
+        STEP_TO_MIN meters. A learned skill
         applies when its first primitive does."""
         held = bool(self.s.world.objects.held.numpy()[a] >= 0)
         if held:
@@ -336,7 +338,9 @@ class PrimitiveForagers(foragers.EvolvingForagers):
             objs = ((obs.sensors or {}).get("objects") or []) if obs is not None else []
             if any(o["holders"] == 0 and not o.get("held_by_me") for o in objs):
                 ok.add("grab")
-            if a in self.memory["site"]:
+            site = self.memory["site"].get(a)
+            home = (((obs.sensors or {}).get("home") or [{}])[0]) if obs is not None else {}
+            if site is not None and np.hypot(home.get("est_x", 0.0) - site[0], home.get("est_y", 0.0) - site[1]) > STEP_TO_MIN:
                 ok.add("step_to")
         names = self.libs.offer(a, obs, event) if self.libs is not None else list(BASE)
         out = []
