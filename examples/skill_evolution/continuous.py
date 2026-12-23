@@ -86,14 +86,15 @@ class Demography:
         self.born = np.zeros(n)
         self.death = self.rng.uniform(0.25, 1.25, n) * a.lifespan  # the first robots: staggered
         self.seen = 0  # deliveries in the regions log handled
-        self.births = self.deaths = 0
+        self.births = self.deaths = self.refills = 0
+        self.died = np.zeros(n)
         self.window = 0
         self.t_window = 0.0
         self.delivered_window = 0
         self.stats_before = {"decisions": 0, "invalid": 0, "wakes": 0, "births": 0, "deaths": 0, "http": 0}
 
     # checkpoint
-    KEYS = ("credit", "last", "born", "death", "seen", "births", "deaths", "window", "t_window", "delivered_window",
+    KEYS = ("credit", "last", "born", "death", "died", "refills", "seen", "births", "deaths", "window", "t_window", "delivered_window",
             "stats_before", "pile")
 
     def state_dict(self) -> dict:
@@ -108,7 +109,7 @@ class Demography:
         for k in self.KEYS:
             setattr(self, k, d[k])
         self.pile = {int(k): int(v) for k, v in d["pile"].items()}
-        for k in ("credit", "last", "born", "death"):
+        for k in ("credit", "last", "born", "death", "died"):
             setattr(self, k, np.asarray(getattr(self, k), float))
         self.rng.bit_generator.state = d["rng"]
         c = d["ctrl"]
@@ -117,13 +118,20 @@ class Demography:
         self.ctrl.saw = np.asarray(c["saw"], bool)
         self.ctrl.held_before = np.asarray(c["held_before"], bool)
 
-    # the reproduction rule (Lifecycle.ready): the robot's own unspent credit
+    # the reproduction rule (Lifecycle.ready): the robot's own unspent credit; a slot free for longer than --refill
+    # seconds lets every living robot reproduce (a birth without credit), so the population cannot die out
     def ready(self, world) -> np.ndarray:
-        return self.credit >= self.a.credit
+        ok = self.credit >= self.a.credit
+        if self.a.refill > 0:
+            dead = world.alive.numpy() == 0
+            if (dead & (world.time - self.died >= self.a.refill)).any():
+                self.refills += 1
+                return np.ones_like(ok)
+        return ok
 
     def on_birth(self, children, parents) -> None:
         w = self.s.world
-        self.credit[parents] -= self.a.credit
+        self.credit[parents] = np.maximum(self.credit[parents] - self.a.credit, 0.0)
         self.credit[children] = 0.0
         self.last[children] = self.s.regions.deliveries()[children]
         self.born[children] = w.time
@@ -162,6 +170,7 @@ class Demography:
             w.objects.release(old)
             w.kill(old)
             self.credit[old] = 0.0
+            self.died[old] = w.time
             self.deaths += len(old)
 
 
@@ -173,6 +182,8 @@ def main() -> None:
     ap.add_argument("--half-size", type=float, default=45.0)
     ap.add_argument("--lifespan", type=float, default=300.0, help="simulated seconds a robot lives")
     ap.add_argument("--credit", type=float, default=1.0, help="own deliveries one offspring costs")
+    ap.add_argument("--refill", type=float, default=0.0,
+                    help="seconds a slot may stay free before any living robot may fill it (0: never)")
     ap.add_argument("--window", type=float, default=60.0, help="simulated seconds between evidence updates and records")
     ap.add_argument("--hours", type=float, default=10.0, help="simulated hours to run")
     ap.add_argument("--wall-limit", type=float, default=0.0, help="stop after this many wall seconds (0: no limit)")
@@ -327,7 +338,7 @@ def window_end(a, w, scene, ctrl, libs, life, log, demo, backend, out, wall) -> 
                       births=dlt["births"], deaths=dlt["deaths"],
                       lineage={"mean": round(float(gen.mean()), 3), "max": int(gen.max()), "min": int(gen.min())},
                       decisions=dlt["decisions"], invalid=dlt["invalid"], wakes=dlt["wakes"], http_errors=dlt["http"],
-                      credit_mean=round(float(demo.credit[alive].mean()), 3) if n_alive else 0.0,
+                      refill_rounds=demo.refills, credit_mean=round(float(demo.credit[alive].mean()), 3) if n_alive else 0.0,
                       latency_p50=round(lat[len(lat) // 2], 3) if lat else None,
                       latency_p95=round(lat[int(0.95 * (len(lat) - 1))], 3) if lat else None,
                       wall_s=round(wall, 2))
