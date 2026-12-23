@@ -92,6 +92,7 @@ class Demography:
         self.acc = np.zeros(len(sizes))  # regrowth owed to each pile [seeds]
         self.t_last = 0.0
         self.regrown = 0
+        self.deliveries_log = None  # an open file: one line per robot delivery (t, agent, n)
         self.idle_sum = 0.0  # robot-samples standing still after a skill ended (waiting for the model), this window
         self.alive_sum = 0.0
         self.credit = np.zeros(n)
@@ -164,6 +165,10 @@ class Demography:
         """Every decision tick: credit new deliveries, regrow delivered seeds in their piles, retire the old."""
         s, w = self.s, self.s.world
         d = s.regions.deliveries().astype(float)
+        got = np.flatnonzero(d > self.last)
+        if len(got) and self.deliveries_log is not None:  # who delivered, when (records only)
+            for k in got.tolist():
+                self.deliveries_log.write(json.dumps({"t": round(w.time, 2), "agent": k, "n": int(d[k] - self.last[k])}) + "\n")
         self.credit += d - self.last
         self.last = d
         log = s.regions.log()
@@ -321,6 +326,7 @@ def main() -> None:
     else:
         (out / "run.json").write_text(json.dumps({"args": vars(a), **meta}, indent=1))
     mode = "a" if a.resume else "w"
+    demo.deliveries_log = open(out / "deliveries.jsonl", mode, buffering=1)
     libs._log = open(out / "generations.jsonl", mode)
     libs._tree = open(out / "skills.jsonl", mode)
 
