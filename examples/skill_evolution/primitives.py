@@ -6,9 +6,9 @@ three differences:
 
     skills     short primitives instead of whole foraging behaviours. Each runs for at most
                PRIMITIVE_S seconds of simulated time, and the robot stands still once it ends:
-                 wander      Levy walk; done when a free seed comes into sight
+                 search_step straight legs in random directions; done when a free seed comes into sight
                  step_to     drive toward (x, y) in the home frame; done there
-                 step_home   drive toward the nest; done inside it
+                 carry_step  carry the held seed toward the nest; done inside it, fails holding nothing
                  grab        go to the nearest seed in sight and grasp it; fails if none is in sight
                  release     let go of the seed (in the nest: delivered)
                The primitives are composites of the foraging skills (murmind.foraging) with a timeout
@@ -43,7 +43,7 @@ from murmind.skillkit import DONE, SkillContext, Step, composite, skill
 from murmind.skilllearn import leaf_skills
 
 PRIMITIVE_S = 3.0  # longest run of one primitive [s]
-BASE = ["wander", "step_to", "step_home", "grab", "release"]
+BASE = ["search_step", "step_to", "carry_step", "grab", "release"]
 CONFIG.setdefault("message_cooldown", 10.0)
 
 
@@ -57,14 +57,16 @@ def _primitive(name: str, step: Step, params: dict | None, description: str) -> 
 
 
 _INF = float("inf")
-_primitive("wander", Step("search", {}, timeout=PRIMITIVE_S, on_timeout="next"), None,
-           f"Wander (Levy walk) for up to {PRIMITIVE_S:g} s; done early when a free seed comes into sight.")
+_primitive("search_step", Step("search", {"step": 2.0, "mu": 2.0}, timeout=PRIMITIVE_S, on_timeout="next"), None,
+           f"Search: walk on in straight legs of random direction (at least 2 m each) for up to {PRIMITIVE_S:g} s; done early "
+           "when a free seed comes into sight.")
 _primitive("step_to", Step("go_to_site", {"x": "$x", "y": "$y"}, timeout=PRIMITIVE_S, on_timeout="next"),
            {"x": skillkit.Param("-half_size", "half_size", None), "y": skillkit.Param("-half_size", "half_size", None)},
            f"Drive toward (x, y) relative to home (your home-vector frame) for up to {PRIMITIVE_S:g} s; done early there.")
-_primitive("step_home", Step("go_home", {"tolerance": "$tolerance"}, timeout=PRIMITIVE_S, on_timeout="next"),
+_primitive("carry_step", Step("carry_home", {"tolerance": "$tolerance"}, timeout=PRIMITIVE_S, on_timeout="next"),
            {"tolerance": skillkit.Param(0.05, _INF, 1.0)},
-           f"Drive toward the nest for up to {PRIMITIVE_S:g} s (carrying what you hold); done early within `tolerance` of home.")
+           f"Carry the seed you hold toward the nest for up to {PRIMITIVE_S:g} s; done early within `tolerance` of home; fails "
+           "if you hold nothing.")
 _primitive("grab", Step("pick_up", {}, timeout=PRIMITIVE_S, on_timeout="next"), None,
            f"Go to the nearest free seed in sight and grasp it (up to {PRIMITIVE_S:g} s); fails if none is in sight.")
 # "release" is murmind.manipulation's: let go of the held object, done at once
@@ -88,14 +90,14 @@ What you know is in the observation: your position in the home frame (from odome
 
 Your robot runs one skill at a time. Each skill is short: it ends after at most {prim:g} s, or earlier when it is done, and then the robot stands still until your next answer arrives. You are woken when something happens: a skill finished or failed, a free seed came into sight, you delivered a seed, a message arrived, or some time passed. Decide what your robot does next.
 
-How to forage: when you carry a seed, step_home again and again until the observation says you are inside the nest, then release it. When you carry nothing: grab if a free seed is in sight; else step_to your last pick-up place if other free seeds were there (until you are there), else wander.
+How to forage: when you carry a seed, carry_step again and again until the observation says you are inside the nest, then release it. When you carry nothing: grab if a free seed is in sight; else step_to your last pick-up place if other free seeds were there (until you are there); else search_step.
 
 Answer with one JSON object on one line:
 {{"skill_calls": [{{"skill": <name>, "args": {{...}}}}], "messages": [{{"text": <short text>}}], "memory": {{<key>: <value>}}}}
 - skill_calls: one skill from the lists below (only the first is run). An empty list keeps the current skill running, or the robot standing still if it has ended.
 - messages: optional, at most one, received by the robots within {comm:.0f} m of you now.
 - memory: optional, facts to keep; they come back in your next observation.
-A seed counts once it lies inside the nest and nobody holds it: carry it home with step_home (use tolerance {tol:.1f}), then release it.
+A seed counts once it lies inside the nest and nobody holds it: carry it home with carry_step (use tolerance {tol:.1f}), then release it.
 
 Skills every robot has:
 {tools}"""
@@ -213,7 +215,7 @@ class OneCall(Cognition):
 # ---- a mock model ----------------------------------------------------------------------------------------
 def mock_model(nest_radius: float, half_size: float):
     """A stand-in for a language model over the primitives: go back to the last pick-up site when it had other
-    seeds, else wander; grab what is in sight; step home and release in the nest. It calls the longest learned
+    seeds, else search; grab what is in sight; step home and release in the nest. It calls the longest learned
     skill it is offered that starts with the primitive it would call."""
     tol = max(nest_radius - 1.0, 0.5 * nest_radius)
     learned_re = re.compile(r"^- ([a-z][a-z0-9_]*)\(", re.M)
@@ -237,7 +239,7 @@ def mock_model(nest_radius: float, half_size: float):
             return {"skill_calls": []}
         msgs, memory = [], None
         if carrying:
-            call = ("release", {}) if inside else ("step_home", {"tolerance": tol})
+            call = ("release", {}) if inside else ("carry_step", {"tolerance": tol})
         elif n_free:
             call = ("grab", {})
         else:
@@ -247,7 +249,7 @@ def mock_model(nest_radius: float, half_size: float):
             if target is not None and pos and np.hypot(float(pos.group(1)) - target[0], float(pos.group(2)) - target[1]) > 0.7:
                 call = ("step_to", {"x": target[0], "y": target[1]})
             else:
-                call = ("wander", {})
+                call = ("search_step", {})
         name, args = call
         if own and not retried:
             best = None
