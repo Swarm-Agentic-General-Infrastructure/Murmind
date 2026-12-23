@@ -75,8 +75,8 @@ def _forward(cmd: str, rest: list[str]) -> int:
 
 
 def _sweep_generations(sc, base: dict, grid: dict, seeds: int, out: str | None, device: str | None) -> list[dict]:
-    """A sweep of a scenario with generations: one row per grid point and seed (the last generation's numbers),
-    resumable like murmind.bench.sweep."""
+    """A sweep of a scenario with generations or populations: one row per grid point and seed (the last generation's
+    numbers; with populations, <population>/<metric>), resumable like murmind.bench.sweep."""
     from murmind import bench
 
     rows, done = [], set()
@@ -155,7 +155,7 @@ def main(argv: list[str] | None = None) -> int:
             for point in bench.grid_points(grid):  # every grid point must be a valid scenario before anything runs
                 sc.with_overrides(point)
             device = a.device or sc.spec.world.get("device", "cuda:0")
-            if sc.spec.generations is not None:
+            if sc.spec.generations is not None or sc.populations:
                 rows = _sweep_generations(sc, base, grid, a.seeds, a.out, device)
                 for row in bench.summarize(rows):
                     print(json.dumps(row))
@@ -179,6 +179,8 @@ def main(argv: list[str] | None = None) -> int:
             n = sum(g.count for g in s.agents)
             print(f"ok: {sc.name}: {n} agents in {len(s.agents)} group(s), {s.duration} s, "
                   f"world half_size {s.world['half_size']}")
+            for name, p in sc.populations:
+                print(f"  population {name}: {sum(g.count for g in p.spec.agents)} agents, seed {p.spec.seed}")
         elif a.cmd == "list":
             _list(a.kind)
         else:

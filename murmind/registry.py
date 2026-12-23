@@ -70,7 +70,8 @@ from typing import Any, Callable
 
 KINDS = ("attribute", "field", "extension", "skill", "sensor", "channel", "backend", "formatter", "parser", "scene",
          "metric", "placement", "controller", "event", "latency", "operator", "selection", "score",
-         "transfer_trigger", "transfer_accept", "event_kind", "region_shape", "object_shape", "task", "foraging_controller")
+         "transfer_trigger", "transfer_accept", "event_kind", "region_shape", "object_shape", "task", "foraging_controller",
+         "action")
 GROUP = "murmind.plugins"
 
 

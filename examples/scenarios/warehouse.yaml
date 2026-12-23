@@ -1,0 +1,49 @@
+# Warehouse traffic (examples/warehouse/warehouse.py): AMRs shuttle goods between pick faces in the rack aisles and
+# docks on the left and right walls, each on its own map, keeping right in oncoming traffic. At block_at a fallen rack
+# blocks the main cross aisle; a robot learns about it by seeing it or from a neighbor that knows, and only then
+# switches to its second map. The layout, the maps, the robots and the blockage are declared here; the task logic
+# (pick, dock, dwell) and the spread of the news are the hook, examples/warehouse/warehouse_hook.py. Same results as
+#   python examples/warehouse/warehouse.py --n 1500 --seconds 120 --block-at 40
+#   murmind run examples/scenarios/warehouse.yaml --set vars.n=700 duration=300 vars.block_at=60 --out runs/warehouse
+name: warehouse
+description: AMRs follow their own maps between pick faces and docks; a fallen rack blocks the cross aisle and the news spreads robot to robot.
+seed: 0
+vars:
+  n: 1500
+  block_at: 40.0                     # when the cross aisle is blocked [s]; past the duration: never
+  lane_bias: 0.6
+  jam_noise: 0.25
+  rack_x: "${[-30.0 + 4.0 * i for i in range(16)]}"                      # rack centers, 4 m apart
+  racks: "${[[x - 0.6, y0, x + 0.6, y1] for x in rack_x for y0, y1 in [[5.0, 30.0], [-30.0, -5.0]]]}"
+  aisles: "${[x + 2.0 for x in rack_x[:-1]]}"
+  # pick faces at three depths in every aisle, kept to one side so others can pass
+  picks: "${[[x + (0.7 if j % 2 else -0.7), sy * [10.0, 17.5, 25.0][j]] for x in aisles for j in range(3) for sy in [1, -1]]}"
+  # six docks along the side walls, each a line of goal points
+  docks: "${[[[sx * 36.0, y + (-3.0 + 0.5 * i)] for i in range(13)] for sx in [-1, 1] for y in [-20.0, 0.0, 20.0]]}"
+world: {half_size: 40.0}
+environment:
+  boxes: ${racks}
+  obstacles:
+    - {name: fallen_rack, box: [1.4, -5.0, 2.6, 5.0], active: false}   # across the cross aisle, in line with rack column 8
+  navigation:
+    goals: ${picks + docks}
+    maps: [[], [fallen_rack]]        # map 0: the warehouse as built; map 1: with the fallen rack
+agents:
+  - name: amrs
+    count: ${n}
+    body: {radius: 0.3, mass: 20.0, sense_radius: 3.0, k_nearest: 8}
+    placement: {shape: free_cells, cell: 1.0, clearance: 0.6, jitter: 0.2}
+    draws:
+      speed: {uniform: [0.9, 1.1]}
+    skill: field
+schedule:
+  - {at: "${block_at}", do: obstacle, name: fallen_rack}
+hooks:
+  - {call: "../warehouse/warehouse_hook.py:WarehouseTasks", picks: "${len(picks)}", docks: "${len(docks)}",
+     lane_bias: "${lane_bias}", jam_noise: "${jam_noise}"}
+duration: 120
+metrics:
+  every: 5.0
+  log: []
+  summary: {deliveries: last, knows: last, in_mid: last}
+record: {fps: 25}

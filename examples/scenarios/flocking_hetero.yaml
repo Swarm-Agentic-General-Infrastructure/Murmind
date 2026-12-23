@@ -1,0 +1,36 @@
+# Flocking with three agent types (examples/flocking/flocking.py --hetero): small and fast, medium, large and slow.
+# Each agent draws its type and its own jitter of size, mass and speed; the separation distance follows its size.
+#   murmind run examples/scenarios/flocking_hetero.yaml --set vars.n=2000 --out runs/flocking_hetero
+name: flocking_hetero
+description: Three agent types with different sizes, masses, speeds and neighbor counts run FLOCK together.
+seed: 0
+vars:
+  n: 10000
+  density: 0.25                      # agents per m^2
+  half: ${0.5 * sqrt(n / density)}
+world: {half_size: "${half}", device: "cuda:0"}
+agents:
+  - name: flock
+    count: ${n}
+    placement: {shape: uniform, extent: 0.9}
+    draws:                           # per agent, in this order, after the placement
+      kind: {integers: [0, 3]}       # 0 small and fast, 1 medium, 2 large and slow
+      size_jitter: {uniform: [0.95, 1.05]}
+      mass_jitter: {uniform: [0.8, 1.2]}
+      speed_jitter: {uniform: [0.9, 1.1]}
+    type_id: {each: kind}
+    body:
+      radius: {each: "[0.10, 0.15, 0.22][kind] * size_jitter"}
+      mass: {each: "[0.5, 1.0, 3.0][kind] * mass_jitter"}
+      k_nearest: {each: "[5, 7, 10][kind]"}
+      sense_radius: {each: "[2.0, 3.0, 4.0][kind]"}
+    # FLOCK: w_align, w_cohere, w_separate, sep_dist, speed, noise, w_wall
+    skill: {name: flock, params: [1.0, 0.05, 0.05, {each: 2.5 * radius}, {each: "[0.7, 0.5, 0.3][kind] * speed_jitter"},
+                                  0.05, 2.0]}
+duration: 120
+metrics:
+  every: 5.0
+  log: [order, groups]
+  summary: {local_order: tail_mean, polarization: tail_mean, largest_group: last,
+            time_to_order: {metric: local_order, time_to: 0.9}}
+record: {fps: 25}

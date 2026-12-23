@@ -17,12 +17,19 @@ Values: `vars` holds named values; any string "${expr}" elsewhere is replaced by
 arithmetic expression (vars, `seed`, pi, sqrt, min, max, radians, ...). Overrides are dotted keys
 into the file (`vars.n`, `environment.resources.length`, `agents.0.count` or `agents.flock.count`).
 
+Expressions may build lists: `[[x - 0.6, 5.0, x + 0.6, 30.0] for x in rack_x]`, slices, len, sum, range.
+
 Random draws use one generator, numpy.random.default_rng(seed), in a fixed order: for each agent
 group in turn, first the `fraction` subsets (one rng.random(count) each), then random initial skill
-parameters, then the placement, then the `count` subsets (rng.choice); then the placements of the
-object sets in order; objects built later with `{call: ...}` that take an `rng` argument get this
-generator (and the `run` while it is built, if they take it). Scene, resource and placement
-generators get `seed` unless it is given.
+parameters, then the placement, then the `count` subsets (rng.choice), then the group's `draws`
+(per-agent values, in order); then for each object set its placement and its subsets (a
+permutation each, unless the subset has its own `seed`); objects built later with `{call: ...}` that
+take an `rng` argument get this generator (and the `run` while it is built, if they take it). Scene,
+resource and placement generators get `seed` unless it is given.
+
+Per-agent values: body values, type_id and skill parameters (list form) may be `{each: expr}`, an
+expression evaluated elementwise over the group's draws, `index`, `count`, the body values and vars,
+e.g. `radius: {each: "[0.10, 0.15, 0.22][kind] * jitter"}` (functions: where, min, max, sqrt, ...).
 
 Build order: scene and resources, agents, the world, fields, initial skills, objects, regions,
 extensions, sensors, lifecycle, libraries, controllers and cognition (backends, channel, wake
@@ -38,6 +45,14 @@ state_dict / load_state_dict).
 Models (`models`): which agents ask which model of their backend, e.g. a LoRA adapter for a subset from
 the start and for everyone later: `[{agents: [scouts], model: forager-lora-v1}, {at: 60, model:
 forager-lora-v1}]`. A switch keeps each agent's formatter and parser and is written to the decision log.
+
+Schedule (`schedule`): timed actions by name (kind action): obstacle (switch an obstacle on or off),
+skill, kill, spawn, field, objects (add a set or remove one), region (add, change, remove), controller,
+call. They apply at the first step boundary at or after their time, before the hooks.
+
+Populations (`populations`): several variants of the scenario (each with its own dotted overrides) run
+side by side in one process, each with its own world and output subfolder, sharing the backends;
+paired populations use the same seeds, and so the same layouts, in every episode.
 
 What does not fit a declarative file goes into a hook (`hooks`): a Python object with optional
 `every` (simulated seconds) and `on_step(run)`, `sample(run) -> dict` (added to each measurement),
@@ -104,13 +119,25 @@ class Component:
 
 
 @dataclass
+class Obstacle:
+    box: list = _doc(doc="[x0, y0, x1, y1]")
+    name: str | None = _doc(None, "default obstacle<k>")
+    active: bool = _doc(True, "false: switched off at the start")
+
+
+@dataclass
 class Environment:
     scene: Component | None = _doc(None, "scene generator (kind scene: open_arena, pillars, wall_with_gaps, ...); "
                                          "gets half_size and seed")
     boxes: list = _doc(doc="extra obstacles [[x0, y0, x1, y1], ...]", factory=list)
     resources: Component | None = _doc(None, "resource field for the ecology (kind field: uniform_resources, "
                                              "random_resources, patchy_resources; short: uniform, random, patchy)")
-    navigation: dict | None = _doc(None, "shortest-path fields to goals: {goals: [[x, y], ...], cell, clearance}")
+    obstacles: list[Obstacle] = _doc(doc="named boxes after `boxes`, which may start switched off and be switched by "
+                                         "the schedule (action obstacle)", factory=list)
+    navigation: dict | None = _doc(None, "shortest-path fields to goals: {goals: [[x, y] or [[x, y], ...], ...], cell, "
+                                         "clearance, maps}; maps: lists of obstacle names, one map each (scene boxes "
+                                         "and boxes are on every map); field k * len(goals) + g leads to goal g on map "
+                                         "k; default one map with every box")
 
 
 @dataclass
@@ -125,11 +152,13 @@ class FieldSpec:
 
 @dataclass
 class Body:
-    radius: float = 0.15
-    mass: float = 1.0
-    sense_radius: float = 3.0
-    turn_rate: float = _doc(3.0, "max heading change [rad/s]")
-    k_nearest: int = 7
+    """Each value may be per agent: {each: expr} (see agents[].draws)."""
+
+    radius: float | dict = 0.15
+    mass: float | dict = 1.0
+    sense_radius: float | dict = 3.0
+    turn_rate: float | dict = _doc(3.0, "max heading change [rad/s]")
+    k_nearest: int | dict = 7
 
 
 @dataclass
@@ -161,6 +190,24 @@ class ObjectSet:
     fixed: bool = _doc(False, "fixed objects do not move")
     type_id: int | list = _doc(0, "object type (regions and sensors can tell types apart)")
     placement: Placement = _doc(doc="as for agents; drawn after the agents' placements", factory=Placement)
+    subsets: list[ObjectSubset] = _doc(doc="objects of this set with other properties (e.g. heavy ones), picked after "
+                                           "its placement, in order", factory=list)
+
+
+@dataclass
+class ObjectSubset:
+    name: str = _doc(doc="run.objects[name] holds their indices")
+    count: int | None = _doc(None, "this many objects of the set")
+    fraction: float | None = _doc(None, "round(fraction * count) objects of the set")
+    select: str = _doc("random", "random (the first of a random permutation) | first")
+    seed: int | None = _doc(None, "draw from default_rng(seed) instead of the scenario's generator")
+    radius: float | None = None
+    size: list | None = None
+    mass: float | None = None
+    friction: float | None = None
+    damping: float | None = None
+    angle: float | None = None
+    type_id: int | None = None
 
 
 @dataclass
@@ -214,7 +261,7 @@ class Subset:
     count: int | None = _doc(None, "this many agents of the parent")
     fraction: float | None = _doc(None, "each agent of the group with this probability (groups only)")
     select: str = _doc("random", "count: random (rng.choice) | first (the parent's first ones, in its order)")
-    type_id: int | None = None
+    type_id: int | dict | None = _doc(None, "a type or {each: expr}")
     body: dict = _doc(doc="body overrides", factory=dict)
     skill: str | SkillRef | None = None
     sensors: list = _doc(doc="sensors on these agents", factory=list)
@@ -228,9 +275,13 @@ class Group:
     count: int = _doc(doc="agent slots")
     name: str | None = _doc(None, "default group<k>")
     alive: int | None = _doc(None, "alive at the start (the rest are free slots, e.g. for offspring); default all")
-    type_id: int | None = _doc(None, "default: the group's index")
-    body: Body = _doc(doc="", factory=Body)
+    type_id: int | dict | None = _doc(None, "default: the group's index; or {each: expr}")
+    body: Body = _doc(doc="values or {each: expr}", factory=Body)
     placement: Placement = _doc(doc="", factory=Placement)
+    draws: dict = _doc(doc="per-agent random values, name -> {uniform: [lo, hi]} | {normal: [mean, sd]} | "
+                           "{integers: [lo, hi]} | {choice: [values], p: [weights]}, drawn in order after the "
+                           "placement and the count subsets; {each: expr} values (body, type_id, skill params) "
+                           "use them", factory=dict)
     skill: str | SkillRef = _doc("stop", "initial skill")
     sensors: list = _doc(doc="sensors (names or components) on these agents", factory=list)
     controller: Controller | None = _doc(None, "none: the agents just run their skill")
@@ -324,6 +375,26 @@ class Failure:
     fraction: float = _doc(doc="share of the agents that fail")
     agents: list | None = _doc(None, "group or subset names (default all)")
     action: str = _doc("stop", "stop (skill STOP) | kill")
+
+
+@dataclass
+class Action:
+    at: float = _doc(doc="simulated time [s]; applied at the first step boundary at or after it, before the hooks")
+    do: str = _doc(doc="action (kind action): obstacle, skill, kill, spawn, field, objects, region, controller, call")
+    options: dict = _doc(doc="the action's options (any other key)", factory=dict)
+
+
+@dataclass
+class Population:
+    name: str = _doc(doc="output subfolder and prefix of its final numbers")
+    set: dict = _doc(doc="dotted overrides of the scenario for this population (as --set)", factory=dict)
+
+
+@dataclass
+class Populations:
+    members: list[Population] = _doc(doc="the populations (a list given for `populations` is this list)", factory=list)
+    paired: bool = _doc(True, "the same seed (and so the same layouts) for every population in every episode; "
+                              "false: population k runs with seed + k")
 
 
 @dataclass
@@ -436,6 +507,10 @@ class Spec:
     failures: list[Failure] = _doc(doc="", factory=list)
     models: list[ModelSwitch] = _doc(doc="which agents use which model of their backend, from the start and at given times "
                                          "(in order; a later entry wins)", factory=list)
+    schedule: list[Action] = _doc(doc="timed actions, in time order (entries at the same time in file order)",
+                                  factory=list)
+    populations: Populations | None = _doc(None, "several populations of this scenario run side by side in one "
+                                                 "process, sharing the backends; a list is the members")
     hooks: list = _doc(doc="'module', 'module:factory' or {call: ..., options}; see the module docstring", factory=list)
     outputs: Outputs = _doc(doc="", factory=Outputs)
 
@@ -606,7 +681,12 @@ def _import_plugin(p: str, base: Path, path: str) -> None:
 # ---- expressions -------------------------------------------------------------------------------
 _FUNCS = {k: getattr(math, k) for k in ("sqrt", "sin", "cos", "tan", "atan2", "exp", "log", "log10", "radians",
                                         "degrees", "floor", "ceil", "hypot")}
-_FUNCS.update(min=min, max=max, abs=abs, round=round, int=int, float=float, len=len)
+_FUNCS.update(min=min, max=max, abs=abs, round=round, int=int, float=float, len=len, range=range, sum=sum)
+# per-agent values ({each: expr}): the same names, elementwise over arrays
+_NP_FUNCS = {**{k: getattr(np, k) for k in ("sqrt", "sin", "cos", "tan", "exp", "log", "log10", "radians", "degrees",
+                                           "floor", "ceil", "hypot", "abs", "round", "where", "clip")},
+             "atan2": np.arctan2, "min": np.minimum, "max": np.maximum, "len": len, "range": range, "sum": sum,
+             "int": lambda x: np.asarray(x).astype(np.int64), "float": lambda x: np.asarray(x, np.float64)}
 _CONST = {"pi": math.pi, "e": math.e, "inf": math.inf}
 _OPS = {ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul, ast.Div: operator.truediv,
         ast.FloorDiv: operator.floordiv, ast.Mod: operator.mod, ast.Pow: operator.pow, ast.USub: operator.neg,
@@ -614,52 +694,96 @@ _OPS = {ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul, as
         ast.Lt: operator.lt, ast.LtE: operator.le, ast.Gt: operator.gt, ast.GtE: operator.ge}
 
 
-def evaluate(expr: str, names: dict, path: str = "expression"):
-    """Value of an arithmetic expression over `names` (no attribute access, no other calls)."""
+def evaluate(expr: str, names: dict, path: str = "expression", funcs: dict | None = None):
+    """Value of an arithmetic expression over `names` (no attribute access, no other calls). Lists, list
+    comprehensions ([2 * x for x in range(4) if x != 1]), indexing and slicing are allowed; a list indexed by an
+    array gives an array. `funcs` replaces the functions (e.g. elementwise ones for per-agent values)."""
+    funcs = _FUNCS if funcs is None else funcs
     try:
         tree = ast.parse(expr.strip(), mode="eval")
     except SyntaxError as e:
         raise ScenarioError(f"{path}: cannot parse {expr!r} ({e.msg})") from None
 
-    def ev(n):
+    def bind(t, v, scope):
+        if isinstance(t, ast.Name):
+            scope[t.id] = v
+        elif isinstance(t, (ast.Tuple, ast.List)):
+            vs = list(v)
+            if len(vs) != len(t.elts):
+                raise ScenarioError(f"{path}: cannot unpack {v!r} into {ast.unparse(t)!r}")
+            for a, b in zip(t.elts, vs):
+                bind(a, b, scope)
+        else:
+            raise ScenarioError(f"{path}: {ast.unparse(t)!r} is not allowed as a loop variable")
+
+    def ev(n, scope):
         if isinstance(n, ast.Expression):
-            return ev(n.body)
+            return ev(n.body, scope)
         if isinstance(n, ast.Constant) and (n.value is None or isinstance(n.value, (int, float, str, bool))):
             return n.value
         if isinstance(n, ast.Name):
-            if n.id in names:
-                return names[n.id]
+            if n.id in scope:
+                return scope[n.id]
             if n.id in _CONST:
                 return _CONST[n.id]
-            raise ScenarioError(f"{path}: unknown name {n.id!r} in {expr!r}{_hint(n.id, [*names, *_CONST])}")
+            raise ScenarioError(f"{path}: unknown name {n.id!r} in {expr!r}{_hint(n.id, [*scope, *_CONST])}")
         if isinstance(n, ast.BinOp) and type(n.op) in _OPS:
-            return _OPS[type(n.op)](ev(n.left), ev(n.right))
+            return _OPS[type(n.op)](ev(n.left, scope), ev(n.right, scope))
         if isinstance(n, ast.UnaryOp) and type(n.op) in _OPS:
-            return _OPS[type(n.op)](ev(n.operand))
+            return _OPS[type(n.op)](ev(n.operand, scope))
         if isinstance(n, ast.BoolOp):
-            vals = [ev(x) for x in n.values]
+            vals = [ev(x, scope) for x in n.values]
             return all(vals) if isinstance(n.op, ast.And) else any(vals)
         if isinstance(n, ast.Compare) and all(type(o) in _OPS for o in n.ops):
-            left = ev(n.left)
+            left, out = ev(n.left, scope), True
             for o, c in zip(n.ops, n.comparators):
-                right = ev(c)
-                if not _OPS[type(o)](left, right):
+                right = ev(c, scope)
+                r = _OPS[type(o)](left, right)
+                if isinstance(r, np.ndarray):  # elementwise (per-agent values)
+                    out = r if out is True else out & r
+                elif not r:
                     return False
                 left = right
-            return True
+            return out
         if isinstance(n, ast.IfExp):
-            return ev(n.body) if ev(n.test) else ev(n.orelse)
+            return ev(n.body, scope) if ev(n.test, scope) else ev(n.orelse, scope)
         if isinstance(n, (ast.List, ast.Tuple)):
-            return [ev(x) for x in n.elts]
+            return [ev(x, scope) for x in n.elts]
+        if isinstance(n, ast.ListComp):
+            out = []
+
+            def gen(k, sc):
+                if k == len(n.generators):
+                    out.append(ev(n.elt, sc))
+                    return
+                g = n.generators[k]
+                for v in ev(g.iter, sc):
+                    inner = dict(sc)
+                    bind(g.target, v, inner)
+                    if all(ev(c, inner) for c in g.ifs):
+                        gen(k + 1, inner)
+
+            gen(0, scope)
+            return out
+        if isinstance(n, ast.Slice):
+            return slice(*(None if x is None else ev(x, scope) for x in (n.lower, n.upper, n.step)))
         if isinstance(n, ast.Subscript):
-            return ev(n.value)[ev(n.slice)]
+            v, i = ev(n.value, scope), ev(n.slice, scope)
+            if isinstance(v, list) and isinstance(i, np.ndarray):
+                return np.asarray(v)[i]
+            return v[i]
         if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and not n.keywords:
-            if n.func.id not in _FUNCS:
-                raise ScenarioError(f"{path}: unknown function {n.func.id!r}{_hint(n.func.id, _FUNCS)}")
-            return _FUNCS[n.func.id](*[ev(a) for a in n.args])
+            if n.func.id not in funcs:
+                raise ScenarioError(f"{path}: unknown function {n.func.id!r}{_hint(n.func.id, funcs)}")
+            return funcs[n.func.id](*[ev(a, scope) for a in n.args])
         raise ScenarioError(f"{path}: {ast.unparse(n)!r} is not allowed in an expression")
 
-    return ev(tree)
+    try:
+        return ev(tree, dict(names))
+    except ScenarioError:
+        raise
+    except (TypeError, ValueError, IndexError, KeyError, ZeroDivisionError, OverflowError) as e:
+        raise ScenarioError(f"{path}: {expr!r}: {e}") from None
 
 
 _FULL = re.compile(r"^\$\{(.*)\}$", re.S)
@@ -688,7 +812,7 @@ def resolve(raw: dict) -> tuple[dict, dict]:
         raise ScenarioError("vars: expected a mapping")
     for k, v in vs.items():
         names[k] = _substitute(v, names, f"vars.{k}")
-    out = {k: (v if k == "vars" else _substitute(v, names, k)) for k, v in raw.items()}
+    out = {k: (v if k in ("vars", "populations") else _substitute(v, names, k)) for k, v in raw.items()}
     out["vars"] = {k: names[k] for k in vs}
     return out, names
 
@@ -792,8 +916,13 @@ class Scenario:
         values, self.names = resolve(raw)
         if isinstance(values.get("regions"), list):
             values["regions"] = {"areas": values["regions"]}
+        if isinstance(values.get("populations"), list):
+            values["populations"] = {"members": values["populations"]}
         self.spec: Spec = _make(Spec, values, "")
         _validate(self)
+        self.populations: list[tuple[str, Scenario]] = []
+        if self.spec.populations is not None:
+            self.populations = _populations(self)
 
     @property
     def name(self) -> str:
@@ -819,11 +948,17 @@ class Scenario:
     def run(self, out: str | Path | None = None, device: str | None = None, verbose: bool = False,
             resume: str | Path | None = None) -> dict:
         """Run once (murmind.bench.run) and return its time series and final numbers; with `out`, write them.
-        With `generations`, run every generation (see run_generations). `resume`: a checkpoint to continue from."""
+        With `generations`, run every generation (see run_generations); with `populations`, every population side by
+        side (see run_populations). `resume`: a checkpoint to continue from."""
         from murmind import bench
 
         out = out if out is not None else self.spec.outputs.dir
         device = device or self.spec.world.get("device", "cuda:0")
+        if self.populations:
+            if resume is not None:
+                raise ScenarioError("resume: not with populations (resume each population's checkpoint with its "
+                                    "overrides)")
+            return self.run_populations(out, device, verbose)
         if self.spec.generations is not None:
             if resume is not None:
                 raise ScenarioError("resume: not with generations")
@@ -835,15 +970,16 @@ class Scenario:
             r = bench.run(task, {}, seed=self.spec.seed, device=device, sample_every=self.spec.metrics.every,
                           verbose=verbose)
         if out is not None:
-            o = Path(out)
-            o.mkdir(parents=True, exist_ok=True)
-            with open(o / self.spec.outputs.metrics, "w") as f:
-                for row in r["series"]:
-                    f.write(json.dumps(row) + "\n")
-            (o / self.spec.outputs.result).write_text(json.dumps({k: v for k, v in r.items() if k != "series"}, indent=1))
-            (o / "scenario.json").write_text(json.dumps(self.raw, indent=1))
+            self._write(Path(out), r)
         return r
 
+    def _write(self, o: Path, r: dict) -> None:
+        o.mkdir(parents=True, exist_ok=True)
+        with open(o / self.spec.outputs.metrics, "w") as f:
+            for row in r["series"]:
+                f.write(json.dumps(row) + "\n")
+        (o / self.spec.outputs.result).write_text(json.dumps({k: v for k, v in r.items() if k != "series"}, indent=1))
+        (o / "scenario.json").write_text(json.dumps(self.raw, indent=1))
 
     def run_generations(self, out: str | Path | None = None, device: str = "cuda:0", verbose: bool = False) -> dict:
         """Episodes one after the other (generations.count), each with seed generations.seed, sharing the backends and
@@ -855,58 +991,201 @@ class Scenario:
 
         from murmind import bench
 
-        s, G = self.spec, self.spec.generations
+        t_run = time.perf_counter()
+        ev = _Evolution(self, out, {})
+        try:
+            for g in range(self.spec.generations.count):
+                t0 = time.perf_counter()
+                task, seed_g = ev.task(g)
+                r = bench.run(task, {}, seed=seed_g, device=device, sample_every=self.spec.metrics.every)
+                ev.after(g, r, time.perf_counter() - t0, verbose)
+        finally:
+            ev.close()
+            ev.close_backends()
+        return ev.finish(time.perf_counter() - t_run)
+
+    def run_populations(self, out: str | Path | None = None, device: str = "cuda:0", verbose: bool = False) -> dict:
+        """Every population (`populations`) in this process, side by side: each has its own world and output
+        subfolder <out>/<name>, all share the backends (one instance per backend, so the model servers see the load
+        of every population). The population furthest behind in simulated time takes the next step (one measurement
+        interval). With generations, every generation runs the populations side by side, each with its own
+        libraries. Returns the final numbers as <name>/<metric> and each population's own result."""
+        import time
+
         o = Path(out) if out is not None else None
         if o is not None:
             o.mkdir(parents=True, exist_ok=True)
             (o / "scenario.json").write_text(json.dumps(self.raw, indent=1))
-        n = sum(g.count for g in s.agents)
-        libs = make_libraries(self, n, o)
-        sel = s.libraries.selection
-        select = registry.get("selection", sel.type)(**_resolve_options(self, sel.options, None)) if sel is not None \
-            else registry.get("selection", "tournament")()
-        shared = {"libraries": libs, "backends": {}, "seed": s.seed}
-        curve, t_run, r = [], time.perf_counter(), None
-        try:
-            for g in range(G.count):
-                t0 = time.perf_counter()
-                seed_g = _episode_seed(self, g)
-                shared["generation"] = g
-                task = ScenarioTask(self, (), out=(o / f"g{g:04d}") if (o is not None and G.keep) else None, shared=shared)
-                r = bench.run(task, {}, seed=seed_g, device=device, sample_every=s.metrics.every)
-                run = task.last_run
-                scores = np.asarray(_score(self, run), float)
-                cog = run.cognition
-                stats = dict(cog.stats) if cog is not None else {}
-                if run.decision_log is not None and run.decision_log.rows is not None:
-                    libs.observe(run.decision_log.rows)
-                timing = next((b.timing for b in shared["backends"].values() if hasattr(b, "timing")), None)
-                row = libs.record(metric=r["result"], decisions=stats.get("decisions"), wakes=stats.get("wakes"),
-                                  invalid=stats.get("invalid"), by_event=stats.get("by_event"),
-                                  score={"mean": round(float(scores.mean()), 3), "max": float(scores.max()) if
-                                         not float(scores.max()).is_integer() else int(scores.max()),
-                                         "zero": int((scores == 0).sum())},
-                                  sim_seconds=s.duration, wall_s=round(time.perf_counter() - t0, 2), timing=timing)
-                curve.append({"generation": g, "seed": seed_g, **r["result"], "decisions": stats.get("decisions"),
-                              "distinct_skills": row["library"]["distinct"], "mean_library": row["library"]["mean_size"]})
-                if verbose:
-                    print(json.dumps({"generation": g, **r["result"], "library": row["library"]["mean_size"],
-                                      "distinct": row["library"]["distinct"], "new": len(row["new"])}), flush=True)
-                if g < G.count - 1:
-                    libs.next_generation(scores, select)
-        finally:
-            libs.close()
-            for b in shared["backends"].values():
-                if hasattr(b, "close"):
-                    b.close()
+        pops = self.populations
+        backends: dict = {}
+        specs: dict = {}  # backend name -> configuration, shared by the populations
+        t_run = time.perf_counter()
+        results: dict = {}
+        if pops[0][1].spec.generations is None:
+            tasks = []
+            for name, psc in pops:
+                shared = {"backends": backends, "backend_specs": specs, "seed": self.spec.seed, "population": name}
+                tasks.append((ScenarioTask(psc, (), out=(o / name) if o is not None else None, shared=shared),
+                              psc.spec.seed, psc.spec.metrics.every))
+            try:
+                rs = _lockstep(tasks, device, verbose, [n for n, _ in pops])
+                for (name, psc), (task, _, _), r in zip(pops, tasks, rs):
+                    run = task.last_run
+                    if run.libraries is not None:
+                        run.libraries.close()
+                    results[name] = r
+                    if o is not None:
+                        psc._write(o / name, r)
+            finally:
+                _close_backends(backends)
+        else:
+            evs = [_Evolution(psc, (o / name) if o is not None else None, backends, name, specs) for name, psc in pops]
+            try:
+                for g in range(pops[0][1].spec.generations.count):
+                    t0 = time.perf_counter()
+                    tasks = [(*ev.task(g), psc.spec.metrics.every) for ev, (_, psc) in zip(evs, pops)]
+                    rs = _lockstep(tasks, device, False, [n for n, _ in pops])
+                    for ev, r in zip(evs, rs):
+                        ev.after(g, r, time.perf_counter() - t0, verbose)
+            finally:
+                for ev in evs:
+                    ev.close()
+                _close_backends(backends)
+            wall = time.perf_counter() - t_run
+            results = {name: ev.finish(wall) for (name, _), ev in zip(pops, evs)}
         wall = time.perf_counter() - t_run
-        summary = {"generations": G.count, "curve": curve, "final_library": dict(libs.frequencies().most_common()),
+        flat = {f"{name}/{k}": v for name, r in results.items() for k, v in r["result"].items()}
+        sim = sum(r.get("generations", 1) * psc.spec.duration for (_, psc), r in zip(pops, results.values()))
+        out_r = {"task": self.name, "seed": self.spec.seed, "result": flat,
+                 "series": [{"population": name, **row} for name, r in results.items() for row in r["series"]],
+                 "populations": {name: {k: v for k, v in r.items() if k != "series"} for name, r in results.items()},
+                 "wall_s": round(wall, 2), "realtime_factor": round(sim / max(wall, 1e-9), 2)}
+        if o is not None:
+            (o / self.spec.outputs.result).write_text(json.dumps({k: v for k, v in out_r.items() if k != "series"},
+                                                                 indent=1, default=float))
+        return out_r
+
+
+def _close_backends(backends: dict) -> None:
+    for b in backends.values():
+        if hasattr(b, "close"):
+            b.close()
+
+
+def _lockstep(tasks: list, device: str, verbose: bool, names: list) -> list[dict]:
+    """Run episodes side by side, as murmind.bench.run runs one: tasks are (task, seed, sample_every); the episode
+    furthest behind in simulated time steps next, one measurement interval."""
+    import time
+
+    from murmind.bench.core import _round
+
+    eps = []
+    for task, seed, every in tasks:
+        ep = task.build({}, seed, device)
+        eps.append({"ep": ep, "seed": seed, "every": every, "task": task})
+    for e in eps:
+        w = e["ep"].world
+        w.step(1)
+        w.sync()
+        e["series"] = [{"t": 0.0, **_round(e["ep"].sample())}]
+    t0 = time.perf_counter()
+    while True:
+        left = [e for e in eps if e["ep"].world.time < e["ep"].seconds - 1e-9]
+        if not left:
+            break
+        e = min(left, key=lambda x: x["ep"].world.time)
+        ep, w = e["ep"], e["ep"].world
+        dt = min(e["every"], ep.seconds - w.time)
+        (ep.step or (lambda dt: w.step(int(round(dt * w.cfg.physics_hz)))))(dt)
+        w.sync()
+        row = {"t": round(w.time, 3), **_round(ep.sample())}
+        e["series"].append(row)
+        if verbose:
+            print(json.dumps({"population": names[eps.index(e)], **row}), flush=True)
+    wall = time.perf_counter() - t0
+    out = []
+    for e in eps:
+        ep = e["ep"]
+        result = _round(ep.summarize(e["series"]))
+        if ep.close:
+            ep.close()
+        out.append({"task": e["task"].name, "params": {"fail_fraction": 0.0, "fail_at": 0.0}, "seed": e["seed"],
+                    "result": result, "series": e["series"], "wall_s": round(wall, 2),
+                    "realtime_factor": round(ep.seconds / max(wall, 1e-9), 2), **ep.info})
+    return out
+
+
+class _Evolution:
+    """The generations of one scenario: libraries, selection, the per-generation log and the curve."""
+
+    def __init__(self, sc: Scenario, out, backends: dict, population: str | None = None, specs: dict | None = None):
+        s = sc.spec
+        self.sc, self.s = sc, s
+        self.o = o = Path(out) if out is not None else None
+        if o is not None:
+            o.mkdir(parents=True, exist_ok=True)
+            (o / "scenario.json").write_text(json.dumps(sc.raw, indent=1))
+        n = sum(g.count for g in s.agents)
+        self.libs = make_libraries(sc, n, o)
+        sel = s.libraries.selection
+        self.select = registry.get("selection", sel.type)(**_resolve_options(sc, sel.options, None)) if sel is not None \
+            else registry.get("selection", "tournament")()
+        self.shared = {"libraries": self.libs, "backends": backends, "seed": s.seed}
+        if population is not None:
+            self.shared.update(population=population, backend_specs=specs if specs is not None else {})
+        self.curve, self.r, self.task_g = [], None, None
+
+    def task(self, g: int):
+        seed_g = _episode_seed(self.sc, g)
+        self.shared["generation"] = g
+        self.seed_g = seed_g
+        o, keep = self.o, self.s.generations.keep
+        self.task_g = ScenarioTask(self.sc, (), out=(o / f"g{g:04d}") if (o is not None and keep) else None,
+                                   shared=self.shared)
+        return self.task_g, seed_g
+
+    def after(self, g: int, r: dict, wall: float, verbose: bool) -> None:
+        s, libs = self.s, self.libs
+        self.r = r
+        run = self.task_g.last_run
+        scores = np.asarray(_score(self.sc, run), float)
+        cog = run.cognition
+        stats = dict(cog.stats) if cog is not None else {}
+        if run.decision_log is not None and run.decision_log.rows is not None:
+            libs.observe(run.decision_log.rows)
+        timing = next((b.timing for b in self.shared["backends"].values() if hasattr(b, "timing")), None)
+        row = libs.record(metric=r["result"], decisions=stats.get("decisions"), wakes=stats.get("wakes"),
+                          invalid=stats.get("invalid"), by_event=stats.get("by_event"),
+                          score={"mean": round(float(scores.mean()), 3), "max": float(scores.max()) if
+                                 not float(scores.max()).is_integer() else int(scores.max()),
+                                 "zero": int((scores == 0).sum())},
+                          sim_seconds=s.duration, wall_s=round(wall, 2), timing=timing)
+        self.curve.append({"generation": g, "seed": self.seed_g, **r["result"], "decisions": stats.get("decisions"),
+                           "distinct_skills": row["library"]["distinct"], "mean_library": row["library"]["mean_size"]})
+        if verbose:
+            pre = {"population": self.shared["population"]} if "population" in self.shared else {}
+            print(json.dumps({**pre, "generation": g, **r["result"], "library": row["library"]["mean_size"],
+                              "distinct": row["library"]["distinct"], "new": len(row["new"])}), flush=True)
+        if g < s.generations.count - 1:
+            libs.next_generation(scores, self.select)
+
+    def close(self) -> None:
+        self.libs.close()
+
+    def close_backends(self) -> None:
+        _close_backends(self.shared["backends"])
+
+    def finish(self, wall: float) -> dict:
+        s, libs, o, G = self.s, self.libs, self.o, self.s.generations
+        summary = {"generations": G.count, "curve": self.curve, "final_library": dict(libs.frequencies().most_common()),
                    "pool": len(libs.pool)}
+        r = self.r
         if o is not None:
             (o / "summary.json").write_text(json.dumps(summary, indent=1, default=float))
             (o / s.outputs.result).write_text(json.dumps({"result": r["result"], **summary}, indent=1, default=float))
-        return {"task": self.name, "seed": s.seed, "result": r["result"], "series": curve, "generations": G.count,
-                "wall_s": round(wall, 2), "realtime_factor": round(G.count * s.duration / max(wall, 1e-9), 2)}
+        return {"task": self.sc.name, "seed": s.seed, "result": r["result"], "series": self.curve,
+                "generations": G.count, "wall_s": round(wall, 2),
+                "realtime_factor": round(G.count * s.duration / max(wall, 1e-9), 2)}
 
 
 def make_libraries(sc: Scenario, n: int, out: Path | None):
@@ -1063,6 +1342,9 @@ def _validate(sc: Scenario) -> None:
             if g.alive is not None and not 0 <= g.alive <= g.count:
                 raise ScenarioError(f"{path}.alive: must be between 0 and count ({g.count})")
             _validate_placement(g.placement, f"{path}.placement")
+            for f in fields(Body):
+                _each(getattr(g.body, f.name), f"{path}.body.{f.name}")
+            _validate_draws(g.draws, f"{path}.draws")
         else:
             if (g.count is None) == (g.fraction is None):
                 raise ScenarioError(f"{path}: give count or fraction")
@@ -1071,6 +1353,9 @@ def _validate(sc: Scenario) -> None:
             if g.select not in ("random", "first"):
                 raise ScenarioError(f"{path}.select: {g.select!r}{_hint(g.select, ['random', 'first'])}")
             _check_options(Body, g.body, f"{path}.body")
+            for k, v in g.body.items():
+                _each(v, f"{path}.body.{k}")
+        _each(g.type_id, f"{path}.type_id")
         name = g.name
         if name is not None:
             if name in names:
@@ -1088,6 +1373,14 @@ def _validate(sc: Scenario) -> None:
                     raise ScenarioError(f"{path}.skill.params: 'genome' needs a lifecycle section")
                 if isinstance(g.skill.params, str) and g.skill.params != "genome":
                     raise ScenarioError(f"{path}.skill.params: expected a list, a mapping or 'genome'")
+                if isinstance(g.skill.params, list):
+                    for k, v in enumerate(g.skill.params):
+                        _each(v, f"{path}.skill.params.{k}")
+                elif isinstance(g.skill.params, dict) and "sample" not in g.skill.params:
+                    for k, v in g.skill.params.items():
+                        if isinstance(v, dict):
+                            raise ScenarioError(f"{path}.skill.params.{k}: per-agent values ({{each: expr}}) in the "
+                                                "list form of params")
                 if depth and isinstance(g.skill.params, (str, dict)) and (g.skill.params == "genome" or "sample" in g.skill.params):
                     raise ScenarioError(f"{path}.skill.params: random initial parameters only for whole groups")
         for j, x in enumerate(g.sensors):
@@ -1111,6 +1404,7 @@ def _validate(sc: Scenario) -> None:
         for a in f.agents or []:
             if a not in names:
                 raise ScenarioError(f"failures.{j}.agents: no group or subset {a!r}{_hint(a, names)}")
+    _validate_schedule(sc, names)
     for j, m in enumerate(s.models):
         if m.pending not in ("drop", "land"):
             raise ScenarioError(f"models.{j}.pending: {m.pending!r}{_hint(m.pending, ['drop', 'land'])}")
@@ -1160,7 +1454,155 @@ def _validate_placement(p: Placement, path: str) -> None:
         return
     if not registry.has("placement", p.shape):
         raise ScenarioError(f"{path}.shape: {p.shape!r}{_hint(p.shape, [*_SHAPES, *registry.names('placement')])}")
-    _check_options(registry.get("placement", p.shape), _placement_options(p), path, ("n", "half_size"))
+    _check_options(registry.get("placement", p.shape), _placement_options(p), path, ("n", "half_size", "boxes"))
+
+
+def _each(v, path: str) -> bool:
+    """True for a per-agent value {each: expr}; other mappings are an error."""
+    if not isinstance(v, dict):
+        return False
+    if set(v) != {"each"} or not isinstance(v["each"], str):
+        raise ScenarioError(f"{path}: expected a value or {{each: expr}}, got {v!r}")
+    return True
+
+
+_DRAWS = {"uniform": 2, "normal": 2, "integers": 2, "choice": None}
+
+
+def _validate_draws(draws: dict, path: str) -> None:
+    taken = {f.name for f in fields(Body)} | {"type_id", "index", "count"}
+    for name, d in draws.items():
+        p = f"{path}.{name}"
+        if name in taken:
+            raise ScenarioError(f"{p}: {name!r} is taken (body values, type_id, index and count are names in "
+                                "per-agent expressions)")
+        if not isinstance(d, dict) or not d:
+            raise ScenarioError(f"{p}: expected {{uniform: [lo, hi]}}, {{normal: [mean, sd]}}, {{integers: [lo, hi]}} "
+                                "or {choice: [values], p: [weights]}")
+        kinds = [k for k in d if k in _DRAWS]
+        extra = [k for k in d if k not in _DRAWS and not (k == "p" and kinds == ["choice"])]
+        if len(kinds) != 1 or extra:
+            k = (extra or list(d))[0]
+            raise ScenarioError(f"{p}: one of {', '.join(_DRAWS)} (choice may have p), got {k!r}{_hint(k, _DRAWS)}")
+        args = d[kinds[0]]
+        if not isinstance(args, list) or (_DRAWS[kinds[0]] and len(args) != _DRAWS[kinds[0]]) or not args:
+            raise ScenarioError(f"{p}.{kinds[0]}: expected a list of {_DRAWS[kinds[0]] or 'values'}")
+
+
+def _draw(rng, d: dict, n: int) -> np.ndarray:
+    if "uniform" in d:
+        return rng.uniform(*d["uniform"], n)
+    if "normal" in d:
+        return rng.normal(*d["normal"], n)
+    if "integers" in d:
+        return rng.integers(*d["integers"], n)
+    return rng.choice(np.asarray(d["choice"]), n, p=d.get("p"))
+
+
+def _per_agent(v, names: dict, n: int, path: str, dtype=np.float64) -> np.ndarray:
+    """A value or {each: expr} as an array of n values."""
+    if isinstance(v, dict):
+        v = evaluate(v["each"], names, path, _NP_FUNCS)
+    a = np.asarray(v)
+    try:
+        return np.broadcast_to(a, (n,)).astype(dtype)
+    except ValueError:
+        raise ScenarioError(f"{path}: expected one value or {n}, got shape {a.shape}") from None
+
+
+def _validate_objects(s: Spec) -> None:
+    for j, o in enumerate(s.objects):
+        for k, sub in enumerate(o.subsets):
+            p = f"objects.{j}.subsets.{k}"
+            if (sub.count is None) == (sub.fraction is None):
+                raise ScenarioError(f"{p}: give count or fraction")
+            if sub.select not in ("random", "first"):
+                raise ScenarioError(f"{p}.select: {sub.select!r}{_hint(sub.select, ['random', 'first'])}")
+            m = sub.count if sub.count is not None else int(round(sub.fraction * o.count))
+            if not 0 <= m <= o.count:
+                raise ScenarioError(f"{p}: {m} objects of a set of {o.count}")
+            if sub.size is not None and o.shape != "box":
+                raise ScenarioError(f"{p}.size: only for boxes")
+
+
+def _obstacle_names(s: Spec) -> list:
+    return [o.name or f"obstacle{k}" for k, o in enumerate(s.environment.obstacles)]
+
+
+def _validate_environment(s: Spec) -> None:
+    env = s.environment
+    names = _obstacle_names(s)
+    for k, o in enumerate(env.obstacles):
+        if len(o.box) != 4:
+            raise ScenarioError(f"environment.obstacles.{k}.box: expected [x0, y0, x1, y1]")
+        if names.count(names[k]) > 1:
+            raise ScenarioError(f"environment.obstacles.{k}.name: {names[k]!r} is used twice")
+    nav = env.navigation
+    if nav is not None:
+        from murmind.environment import nav_fields
+
+        _check_options(nav_fields, {k: v for k, v in nav.items() if k != "maps"}, "environment.navigation",
+                       ("half_size", "boxes"))
+        if "goals" not in nav:
+            raise ScenarioError("environment.navigation: missing required key 'goals'")
+        maps = nav.get("maps")
+        if maps is not None:
+            if not isinstance(maps, list) or not maps or not all(isinstance(m, list) for m in maps):
+                raise ScenarioError("environment.navigation.maps: expected a list of lists of obstacle names")
+            for i, m in enumerate(maps):
+                for x in m:
+                    if x not in names:
+                        raise ScenarioError(f"environment.navigation.maps.{i}: no obstacle {x!r}{_hint(x, names)}")
+
+
+def _validate_schedule(sc: Scenario, groups: set) -> None:
+    s = sc.spec
+    for j, a in enumerate(s.schedule):
+        p = f"schedule.{j}"
+        if a.at < 0:
+            raise ScenarioError(f"{p}.at: a time >= 0")
+        fn = _lookup("action", a.do, f"{p}.do")
+        _check_options(fn, a.options, p, ("run",))
+        for g in a.options.get("agents") or []:
+            if g not in groups:
+                raise ScenarioError(f"{p}.agents: no group or subset {g!r}{_hint(g, groups)}")
+        check = getattr(fn, "validate", None)
+        if check is not None:
+            check(sc, a.options, p)
+    times = [a.at for a in s.schedule]
+    if times != sorted(times):
+        raise ScenarioError("schedule: entries in time order")
+
+
+def _populations(sc: Scenario) -> list:
+    """(name, scenario) of each population: the scenario without `populations`, with the population's overrides."""
+    P = sc.spec.populations
+    if not P.members:
+        raise ScenarioError("populations: at least one population")
+    raw = {k: v for k, v in sc.raw.items() if k != "populations"}
+    out, seen = [], set()
+    for k, m in enumerate(P.members):
+        path = f"populations.members.{k}"
+        if m.name in seen:
+            raise ScenarioError(f"{path}.name: {m.name!r} is used twice")
+        if not m.name or "/" in m.name:
+            raise ScenarioError(f"{path}.name: a folder name")
+        seen.add(m.name)
+        ov = dict(m.set)
+        if any(x == "populations" or x.startswith("populations.") for x in ov):
+            raise ScenarioError(f"{path}.set: populations do not nest")
+        if "seed" in ov and P.paired:
+            raise ScenarioError(f"{path}.set.seed: paired populations share the seed (set populations.paired false)")
+        if not P.paired and "seed" not in ov:
+            ov["seed"] = sc.spec.seed + k
+        try:
+            out.append((m.name, Scenario(raw, sc.base_dir, sc.source, ov)))
+        except ScenarioError as e:
+            raise ScenarioError(f"{path}: {e}") from None
+    gens = {(p.spec.generations.count if p.spec.generations is not None else None) for _, p in out}
+    if len(gens) > 1:
+        raise ScenarioError("populations: either all run the same number of generations or none has generations")
+    return out
 
 
 def _register_folders(folder: Path, path: str) -> list:
@@ -1190,6 +1632,8 @@ def _validate_world_parts(sc: Scenario) -> None:
     from murmind.objects import SHAPES, ObjectConfig
 
     s = sc.spec
+    _validate_environment(s)
+    _validate_objects(s)
     seen = set()
     for j, o in enumerate(s.objects):
         p = f"objects.{j}"
@@ -1544,11 +1988,33 @@ class Run:
             gen = _lookup("field", env.resources.type, "", ("{}_resources",))
             self.resources = gen(**_with_injected(gen, _resolve_options(sc, env.resources.options, rng), half_size=half,
                                                   seed=seed))
+        active = self.scene.env.active if not env.boxes else None
+        self.obstacles: dict[str, int] = {}
+        self.boxes = np.asarray(boxes, np.float64)  # every box (the obstacles exactly as given), for placements
+        if env.obstacles:
+            base = len(boxes)
+            ob = np.asarray([o.box for o in env.obstacles], np.float64).reshape(-1, 4)
+            self.boxes = np.concatenate([self.boxes, ob])
+            active = np.r_[np.ones(base, bool) if active is None else np.asarray(active, bool),
+                           [o.active for o in env.obstacles]]
+            self.obstacles = {name: base + k for k, name in enumerate(_obstacle_names(s))}
+            boxes = self.boxes
         nav = None
         if env.navigation is not None:
-            nav = nav_fields(half, boxes, **env.navigation)
-        self.env = Env(boxes=boxes, active=self.scene.env.active if not env.boxes else None, fields=nav,
-                       resources=self.resources)
+            opts = _resolve_options(sc, {k: v for k, v in env.navigation.items() if k != "maps"}, rng)
+            maps = env.navigation.get("maps")
+            if maps is None:
+                nav = nav_fields(half, boxes, **opts)
+            else:  # one set of fields per map, each with its obstacles
+                per = []
+                for m in maps:
+                    keep = np.ones(len(self.boxes), bool)
+                    keep[[i for name, i in self.obstacles.items() if name not in m]] = False
+                    per.append(nav_fields(half, self.boxes[keep], **opts))
+                nav = per[0]
+                nav.direction = np.concatenate([f.direction for f in per])
+                nav.distance = np.concatenate([f.distance for f in per])
+        self.env = Env(boxes=boxes, active=active, fields=nav, resources=self.resources)
 
         agents, members, plan = self._place(sc, half)
         cfg = WorldConfig(**{**s.world, "seed": seed,
@@ -1622,6 +2088,16 @@ class Run:
                                      maps=tuple(s.record.maps), map_every=s.record.map_every)
         self.metrics = [(registry.get("metric", c.type), c.options)
                         for c in (_check(Component, m, "metric") for m in s.metrics.log)]
+        self.schedule = []  # (tick, action) still to come
+        hz = world.cfg.physics_hz
+        for j, a in enumerate(s.schedule):
+            fn = registry.get("action", a.do)
+            opts = _resolve_options(sc, {k: v for k, v in a.options.items() if k not in ("controller", "add")}, rng, self)
+            opts.update({k: a.options[k] for k in ("controller", "add") if k in a.options})  # built by the action
+            act = fn(**_with_injected(fn, opts, run=self))
+            self.schedule.append((int(round(a.at * hz)), act))
+        while self.schedule and self.schedule[0][0] <= 0:
+            self.schedule.pop(0)[1](self)
         self.hooks = []
         for j, h in enumerate(s.hooks):
             obj, opts = _hook_target(sc, h, f"hooks.{j}")
@@ -1642,13 +2118,16 @@ class Run:
         pos, cols = [], {k: [] for k in ("radius", "mass", "sense_radius", "turn_rate", "k_nearest", "type_id")}
         members: dict[str, np.ndarray] = {}
         plan = {"skills": [], "dead": [], "sensors": [], "controllers": [], "memory": []}
+        self.draws: dict[str, dict] = {}
         off = 0
         for gi, g in enumerate(s.agents):
             n = g.count
             ids = np.arange(off, off + n)
-            body = {k: np.full(n, getattr(g.body, k), np.float64) for k in ("radius", "mass", "sense_radius", "turn_rate")}
-            body["k_nearest"] = np.full(n, g.body.k_nearest, np.int64)
-            body["type_id"] = np.full(n, gi if g.type_id is None else g.type_id, np.int64)
+            each = any(isinstance(getattr(g.body, f.name), dict) for f in fields(Body)) or isinstance(g.type_id, dict)
+            body = {k: np.full(n, 0.0 if isinstance(getattr(g.body, k), dict) else getattr(g.body, k), np.float64)
+                    for k in ("radius", "mass", "sense_radius", "turn_rate")}
+            body["k_nearest"] = np.full(n, 0 if isinstance(g.body.k_nearest, dict) else g.body.k_nearest, np.int64)
+            body["type_id"] = np.full(n, gi if g.type_id is None or isinstance(g.type_id, dict) else g.type_id, np.int64)
             local: dict[int, np.ndarray] = {}
             for j, sub in enumerate(g.subsets):  # 1. fraction subsets, before the placement
                 if sub.fraction is not None:
@@ -1677,6 +2156,17 @@ class Run:
 
             subsets(np.arange(n), g.subsets)
             gname = g.name or f"group{gi}"
+            drawn = {k: _draw(rng, d, n) for k, d in g.draws.items()}  # 5. per-agent draws
+            self.draws[gname] = drawn
+            names = {**self.vars, **drawn, "index": np.arange(n), "count": n}
+            gp = f"agents.{gi}"
+            if each:
+                for k in ("radius", "mass", "sense_radius", "turn_rate", "k_nearest"):
+                    v = getattr(g.body, k)
+                    if isinstance(v, dict):
+                        body[k] = _per_agent(v, {**names, **body}, n, f"{gp}.body.{k}", body[k].dtype)
+                if isinstance(g.type_id, dict):
+                    body["type_id"] = _per_agent(g.type_id, {**names, **body}, n, f"{gp}.type_id", np.int64)
             members[gname] = ids
             ctrl = [(np.arange(n), g.controller, g.memory)]
             skill = [(np.arange(n), g.skill, params)]
@@ -1686,9 +2176,11 @@ class Run:
                 for sub in subs:
                     loc = local[id(sub)]
                     if sub.type_id is not None:
-                        body["type_id"][loc] = sub.type_id
+                        body["type_id"][loc] = _per_agent(sub.type_id, {**names, **body}, n, f"subset {sub.name!r} type_id",
+                                                          np.int64)[loc] if isinstance(sub.type_id, dict) else sub.type_id
                     for k, v in sub.body.items():
-                        body[k][loc] = v
+                        body[k][loc] = _per_agent(v, {**names, **body}, n, f"subset {sub.name!r} body.{k}",
+                                                  body[k].dtype)[loc] if isinstance(v, dict) else v
                     members[sub.name] = ids[loc]
                     if sub.skill is not None:
                         skill.append((loc, sub.skill, sub.skill.params if isinstance(sub.skill, SkillRef) else None))
@@ -1698,6 +2190,10 @@ class Run:
                     apply(sub.subsets)
 
             apply(g.subsets)
+            for j, (loc, sk, p) in enumerate(skill):  # per-agent parameters, over the final body values
+                if isinstance(p, list) and any(isinstance(v, dict) for v in p):
+                    skill[j] = (loc, sk, np.stack([_per_agent(v, {**names, **body}, n, f"{gp} skill params.{k}")
+                                                   for k, v in enumerate(p)], 1).astype(np.float32))
             for loc, sk, p in skill:
                 plan["skills"].append((ids[loc], sk.name if isinstance(sk, SkillRef) else sk,
                                        p[loc] if isinstance(p, np.ndarray) else p))
@@ -1723,7 +2219,8 @@ class Run:
             fn = registry.get("placement", p.shape)
             opts = _resolve_options(self.scenario, _placement_options(p), rng)
             names, _ = _accepts(fn)
-            given = {k: v for k, v in (("half_size", half), ("seed", self.seed), ("rng", rng)) if k in names and k not in opts}
+            given = {k: v for k, v in (("half_size", half), ("seed", self.seed), ("rng", rng), ("boxes", self.boxes))
+                     if k in names and k not in opts}
             xy = np.asarray(fn(n=n, **given, **opts))
             if xy.shape != (n, 2):
                 raise ScenarioError(f"placement {p.shape}: expected ({n}, 2), got {xy.shape}")
@@ -1753,21 +2250,16 @@ class Run:
         """Objects (after the agents' placements, in order), then regions, then extensions."""
         s, world = sc.spec, self.world
         self.objects: dict[str, np.ndarray] = {}
-        if s.objects:
+        later = sum(int(a.options["add"].get("count", 0)) for a in s.schedule
+                    if a.do == "objects" and isinstance(a.options.get("add"), dict))
+        self._object_config = None
+        if s.objects or later:
             from murmind.objects import ObjectConfig
 
-            cfg = ObjectConfig(**{"capacity": max(1, sum(o.count for o in s.objects)), **(s.object_config or {})})
-
-            def col(v):
-                return np.asarray(v) if isinstance(v, list) else v
-
+            cfg = ObjectConfig(**{"capacity": max(1, sum(o.count for o in s.objects) + later), **(s.object_config or {})})
+            self._object_config = cfg
             for j, o in enumerate(s.objects):
-                xy = self._positions(o.placement, o.count, half)
-                size = None if o.size is None else np.asarray(o.size, float)
-                self.objects[o.name or f"objects{j}"] = world.add_objects(
-                    xy, shape=o.shape, radius=col(o.radius), size=size, mass=col(o.mass), friction=col(o.friction),
-                    damping=col(o.damping), angle=col(o.angle), fixed=o.fixed, type_id=col(o.type_id), config=cfg,
-                    **({"shape_args": o.shape_args} if o.shape_args else {}))
+                self._add_object_set(o, f"objects{j}", cfg)
         self.regions = None
         if s.regions is not None:
             from murmind.regions import Region, Regions
@@ -1790,6 +2282,41 @@ class Run:
                 ex = BatchExecutor(world, ls["name"])
                 world.attach(ex)
                 self.extensions.append(ex)
+
+    def _add_object_set(self, o: ObjectSet, default_name: str, cfg=None) -> np.ndarray:
+        """Place and add one object set (and its subsets); run.objects[name] holds the indices."""
+        half = self.spec.world["half_size"]
+        xy = self._positions(o.placement, o.count, half)
+        props = {k: (np.asarray(getattr(o, k)) if isinstance(getattr(o, k), list) else getattr(o, k))
+                 for k in ("radius", "mass", "friction", "damping", "angle", "type_id")}
+        props["size"] = None if o.size is None else np.asarray(o.size, float)
+        picks = []
+        for sub in o.subsets:  # each subset: its objects, then their properties
+            rng = self.rng if sub.seed is None else np.random.default_rng(sub.seed)
+            m = sub.count if sub.count is not None else int(round(sub.fraction * o.count))
+            pick = rng.permutation(o.count)[:m] if sub.select == "random" else np.arange(m)
+            picks.append((sub.name, pick))
+            if m == 0:
+                continue
+            for k in ("radius", "mass", "friction", "damping", "angle", "type_id", "size"):
+                v = getattr(sub, k)
+                if v is None:
+                    continue
+                if k == "size":
+                    base = np.broadcast_to(np.asarray(props["size"], float), (o.count, 2)).copy()
+                    base[pick] = v
+                else:
+                    base = np.broadcast_to(np.asarray(props[k]), (o.count,)).copy()
+                    if k != "type_id" and base.dtype.kind != "f":
+                        base = base.astype(np.float64)
+                    base[pick] = v
+                props[k] = base
+        ids = self.world.add_objects(xy, shape=o.shape, size=props.pop("size"), fixed=o.fixed, config=cfg,
+                                     **props, **({"shape_args": o.shape_args} if o.shape_args else {}))
+        self.objects[o.name or default_name] = ids
+        for name, pick in picks:
+            self.objects[name] = ids[np.sort(pick)]
+        return ids
 
     def _fields(self, sc: Scenario) -> None:
         from murmind.ecology import ResourceField
@@ -1878,6 +2405,11 @@ class Run:
 
     def _backend(self, sc: Scenario, key: str, c: Component):
         shared = self.shared.setdefault("backends", {}) if self.shared is not None else None
+        specs = self.shared.get("backend_specs") if self.shared is not None else None
+        if specs is not None:  # populations: one instance per backend configuration
+            spec = json.dumps([c.type, c.options], sort_keys=True, default=str)
+            if specs.setdefault(key, spec) != spec:
+                key = f"{key}@{self.shared['population']}"
         if shared is not None and key in shared:
             return shared[key]
         fn = registry.get("backend", c.type)
@@ -1898,11 +2430,48 @@ class Run:
             shared[key] = b
         return b
 
-    def _cognition(self, sc: Scenario, plan: dict) -> None:
+    def _controller(self, sc: Scenario, c: Controller):
+        """(the controller of a `controller` entry, its backend or None)."""
         from murmind.agents import Decision, RuleController, SkillCall
+        from murmind.inference import ModelController, parse_json_decision
+
+        if c.type == "rule":
+            if c.call:
+                fn = _import(c.call, "controller.call", sc.base_dir)
+            else:
+                fn = (lambda name: lambda i, e, o: Decision([SkillCall(name)]))(c.skill)
+            return RuleController(fn), None
+        if c.type == "model":
+            if isinstance(c.backend, str):
+                b = self.backends[c.backend]
+            else:
+                k = f"_{len(self.backends)}"
+                b = self.backends[k] = self._backend(sc, k, c.backend)
+            fc = c.formatter or Component("json")
+            ffn = registry.get("formatter", fc.type)
+            fopts = _resolve_options(sc, fc.options, self.rng, self)
+            if isinstance(fopts.get("images"), str):  # a sensor name: its images (e.g. image_camera)
+                if fopts["images"] not in self.sensors:
+                    raise ScenarioError(f"formatter images: no sensor {fopts['images']!r}"
+                                        f"{_hint(fopts['images'], sorted(self.sensors))}")
+                fopts["images"] = self.sensors[fopts["images"]].images
+            fmt = ffn(**_with_injected(ffn, fopts, run=self))
+            if c.parser is None:
+                parse = parse_json_decision
+            else:
+                pfn = registry.get("parser", c.parser.type)
+                popts = _resolve_options(sc, c.parser.options, self.rng, self)
+                if "run" in _accepts(pfn)[0]:  # only a parser that names it (**bounds go to skill schemas)
+                    popts = _with_injected(pfn, popts, run=self)
+                parse = pfn(**popts)
+            return ModelController(b, fmt, max_tokens=c.max_tokens, parse=parse, model=c.model, version=c.version,
+                                   name=c.name), b
+        fn = registry.get("controller", c.type)
+        return fn(**_with_injected(fn, _resolve_options(sc, c.options, self.rng, self), run=self)), None
+
+    def _cognition(self, sc: Scenario, plan: dict) -> None:
         from murmind.cognition import Cognition as CognitionLayer, CognitionConfig
         from murmind.comm import ChannelConfig, LocalChannel
-        from murmind.inference import ModelController, parse_json_decision
 
         cs = sc.spec.cognition or Cognition()
         for k, b in sc.spec.backends.items():
@@ -1911,41 +2480,8 @@ class Run:
         for ids, c in plan["controllers"]:
             key = id(c)
             if key not in made:
-                if c.type == "rule":
-                    if c.call:
-                        fn = _import(c.call, "controller.call", sc.base_dir)
-                    else:
-                        fn = (lambda name: lambda i, e, o: Decision([SkillCall(name)]))(c.skill)
-                    made[key] = RuleController(fn)
-                elif c.type == "model":
-                    if isinstance(c.backend, str):
-                        b = self.backends[c.backend]
-                    else:
-                        k = f"_{len(self.backends)}"
-                        b = self.backends[k] = self._backend(sc, k, c.backend)
-                    first = first or b
-                    fc = c.formatter or Component("json")
-                    ffn = registry.get("formatter", fc.type)
-                    fopts = _resolve_options(sc, fc.options, self.rng, self)
-                    if isinstance(fopts.get("images"), str):  # a sensor name: its images (e.g. image_camera)
-                        if fopts["images"] not in self.sensors:
-                            raise ScenarioError(f"formatter images: no sensor {fopts['images']!r}"
-                                                f"{_hint(fopts['images'], sorted(self.sensors))}")
-                        fopts["images"] = self.sensors[fopts["images"]].images
-                    fmt = ffn(**_with_injected(ffn, fopts, run=self))
-                    if c.parser is None:
-                        parse = parse_json_decision
-                    else:
-                        pfn = registry.get("parser", c.parser.type)
-                        popts = _resolve_options(sc, c.parser.options, self.rng, self)
-                        if "run" in _accepts(pfn)[0]:  # only a parser that names it (**bounds go to skill schemas)
-                            popts = _with_injected(pfn, popts, run=self)
-                        parse = pfn(**popts)
-                    made[key] = ModelController(b, fmt, max_tokens=c.max_tokens, parse=parse, model=c.model,
-                                                version=c.version, name=c.name)
-                else:
-                    fn = registry.get("controller", c.type)
-                    made[key] = fn(**_with_injected(fn, _resolve_options(sc, c.options, self.rng, self), run=self))
+                made[key], b = self._controller(sc, c)
+                first = first or b
             ctrls.append((ids, made[key]))
         own = np.full(self.world.n, -1)
         for k, (ids, _) in enumerate(ctrls):
@@ -1962,6 +2498,8 @@ class Run:
             meta = d.get("meta")
             if self.shared is not None and "generation" in self.shared:
                 meta = {**(meta or {}), "generation": self.shared["generation"]}
+            if self.shared is not None and "population" in self.shared:
+                meta = {**(meta or {}), "population": self.shared["population"]}
             # with libraries the rows stay in memory (libraries.observe) and are written at close
             self._log_file = self._file(path) if path and self.write else None
             in_memory = self.libraries is not None
@@ -2197,6 +2735,7 @@ class ScenarioTask:
         fails = sorted(((int(round(f.at * hz)), f) for f in s.failures), key=lambda x: x[0])
         ecology = s.ecology is not None
         holder = {}
+        sched = run.schedule
 
         def fail(f) -> None:
             pool = np.concatenate([run.groups[a] for a in f.agents]) if f.agents else np.arange(world.n)
@@ -2210,7 +2749,11 @@ class ScenarioTask:
             target = min((world.tick // every + 1) * every, end)
             while world.tick < target:
                 stops = [target] + [(world.tick // k + 1) * k for _, k in hooks] + [t for t, _ in fails if t > world.tick]
+                if sched:
+                    stops.append(max(sched[0][0], world.tick + 1))
                 world.step(min(stops) - world.tick)
+                while sched and sched[0][0] <= world.tick:  # timed actions, before the hooks
+                    sched.pop(0)[1](run)
                 for h, k in hooks:
                     if world.tick % k == 0:
                         h.on_step(run)
@@ -2270,6 +2813,7 @@ class ScenarioTask:
         run, world = self.last_run, ep.world
         world.restore(path, extra=self._extra(run))
         self._fails[:] = [x for x in self._fails if x[0] > world.tick]
+        run.schedule[:] = [x for x in run.schedule if x[0] > world.tick]
         series = list(self._state.series)
         every = self.scenario.spec.metrics.every
         t_start, t0 = world.time, time.perf_counter()
@@ -2453,15 +2997,218 @@ def attribute_score(run, name: str) -> np.ndarray:
     return np.asarray(getattr(run.world, name).numpy(), float)
 
 
+@registry.register("placement", "free_cells")
+def free_cells(n: int, half_size: float, rng, boxes, cell: float = 1.0, clearance: float = 0.6,
+               jitter: float = 0.2) -> np.ndarray:
+    """One point in each of n grid cells drawn without replacement among the free ones (cells of `cell` m whose
+    center is more than `clearance` from every box, switched off or not, and the walls), moved by up to `jitter`."""
+    from murmind.environment import occupancy
+
+    occ, origin = occupancy(half_size, boxes, cell, clearance)
+    i, j = np.nonzero(~occ)
+    if len(i) < n:
+        raise ScenarioError(f"placement free_cells: only {len(i)} free cells for {n}")
+    pick = rng.choice(len(i), n, replace=False)
+    return np.stack([origin[0] + j[pick] * cell + 0.5 * cell, origin[1] + i[pick] * cell + 0.5 * cell], 1) + \
+        rng.uniform(-jitter, jitter, (n, 2))
+
+
+# ---- built-in actions (schedule) ---------------------------------------------------------------
+# An action is registered under kind "action": a factory fn(run, **options), called when the run is built, that
+# returns what to do at the time, a callable (run) -> None. A factory may have `validate(scenario, options, path)`.
+def _ids(run, agents) -> np.ndarray:
+    if not agents:
+        return np.arange(run.world.n)
+    return np.unique(np.concatenate([np.asarray(run.groups[a], int) for a in agents]))
+
+
+def _known(name, names, path, what):
+    if name not in names:
+        raise ScenarioError(f"{path}: no {what} {name!r}{_hint(name, names)}")
+
+
+@registry.register("action", "obstacle")
+def obstacle_action(run, name: str, active: bool = True):
+    """Switch an obstacle (environment.obstacles) on or off."""
+    i = run.obstacles[name]
+    return lambda run: run.world.set_box_active(i, active)
+
+
+obstacle_action.validate = lambda sc, o, p: _known(o.get("name"), _obstacle_names(sc.spec), f"{p}.name", "obstacle")
+
+
+@registry.register("action", "skill")
+def skill_action(run, skill: str, params: list | dict | None = None, agents: list | None = None):
+    """Give agents (groups or subsets, default all) a skill with parameters."""
+    ids = _ids(run, agents)
+    return lambda run: run.world.set_skill(ids, skill, params)
+
+
+skill_action.validate = lambda sc, o, p: _skill(o.get("skill"), f"{p}.skill")
+
+
+@registry.register("action", "kill")
+def kill_action(run, agents: list | None = None, fraction: float = 1.0):
+    """Remove agents: a share `fraction` of the living ones among `agents` (drawn from the scenario's generator)."""
+    ids = _ids(run, agents)
+
+    def act(run):
+        alive = ids[run.world.alive.numpy()[ids] > 0]
+        k = int(round(fraction * len(alive)))
+        run.world.kill(alive if k == len(alive) else run.rng.choice(alive, k, replace=False))
+    return act
+
+
+@registry.register("action", "spawn")
+def spawn_action(run, group: str, count: int | None = None, placement: dict | None = None, skill: str = "stop",
+                 params: list | dict | None = None):
+    """Bring free slots of a group to life (the first `count` dead ones, default all), placed by `placement`."""
+    ids, where = run.groups[group], _make(Placement, placement or {}, "placement")
+    half = run.spec.world["half_size"]
+
+    def act(run):
+        w = run.world
+        dead = ids[w.alive.numpy()[ids] == 0][:count]
+        if len(dead):
+            _, q = w._skill_row(skill, params)
+            w.spawn(dead, run._positions(where, len(dead), half), skill, q)
+    return act
+
+
+def _spawn_check(sc, o, p):
+    _known(o.get("group"), [x for _, g, _ in _walk_groups(sc.spec) if (x := g.name)], f"{p}.group", "group")
+    _skill(o.get("skill", "stop"), f"{p}.skill")
+    _validate_placement(_make(Placement, o.get("placement") or {}, f"{p}.placement"), f"{p}.placement")
+
+
+spawn_action.validate = _spawn_check
+
+
+@registry.register("action", "field")
+def field_action(run, name: str, value: Any = None, scale: float | None = None, add: float | None = None):
+    """Change a world field: set it to `value` (a number or values), or multiply by `scale`, or add `add`."""
+    f = run.world.fields[name]
+
+    def act(run):
+        v = f.numpy()
+        f.set(np.broadcast_to(np.asarray(value, v.dtype), v.shape) if value is not None else
+              v * scale if scale is not None else v + add)
+    return act
+
+
+def _field_check(sc, o, p):
+    if sum(o.get(k) is not None for k in ("value", "scale", "add")) != 1:
+        raise ScenarioError(f"{p}: give one of value, scale, add")
+
+
+field_action.validate = _field_check
+
+
+@registry.register("action", "objects")
+def objects_action(run, add: dict | None = None, remove: str | None = None):
+    """Add an object set (as in `objects`, placed at the time) or remove one by name."""
+    spec = _make(ObjectSet, add, "add") if add is not None else None
+
+    def act(run):
+        if spec is not None:
+            run._add_object_set(spec, f"objects{len(run.objects)}", run._object_config)
+        if remove is not None:
+            run.world.remove_objects(run.objects[remove])
+    return act
+
+
+def _objects_check(sc, o, p):
+    if (o.get("add") is None) == (o.get("remove") is None):
+        raise ScenarioError(f"{p}: give add or remove")
+    if o.get("add") is not None:
+        ob = _make(ObjectSet, o["add"], f"{p}.add")
+        _validate_placement(ob.placement, f"{p}.add.placement")
+        if not ob.name:
+            raise ScenarioError(f"{p}.add.name: objects added later need a name")
+
+
+objects_action.validate = _objects_check
+
+
+@registry.register("action", "region")
+def region_action(run, name: str, remove: bool = False, center: list | None = None, radius: float = 1.0,
+                  box: list | None = None, polygon: list | None = None, shape: str | None = None, args: dict | None = None,
+                  deliver: str | None = None, released: bool = False, types: list | None = None):
+    """Add a region, or give an existing one new geometry and rules; `remove` empties it (it keeps its index and
+    counts and contains nothing)."""
+    from murmind.regions import Region
+
+    if remove:
+        r = Region(name, (1e9, 1e9), 0.0)
+    else:
+        r = Region(name, tuple(center or (0.0, 0.0)), radius, None if box is None else tuple(box), deliver, released,
+                   None if types is None else tuple(types), polygon=polygon, shape=shape, args=dict(args or {}))
+
+    def act(run):
+        regs = run.regions
+        if any(x.name == name for x in regs.regions):
+            regs.replace(name, r)
+        else:
+            regs.add(r)
+    return act
+
+
+def _region_check(sc, o, p):
+    if sc.spec.regions is None:
+        raise ScenarioError(f"{p}: needs a regions section")
+    if o.get("deliver") not in (None, "count", "remove"):
+        raise ScenarioError(f"{p}.deliver: {o['deliver']!r}{_hint(o['deliver'], ['count', 'remove'])}")
+
+
+region_action.validate = _region_check
+
+
+@registry.register("action", "controller")
+def controller_action(run, controller: dict, agents: list | None = None, pending: str = "drop", wake: bool = False):
+    """Give agents another controller (as in agents[].controller); made when the run is built."""
+    if run.cognition is None:
+        raise ScenarioError("schedule: a controller action needs cognition (some agent with a controller)")
+    c, _ = run._controller(run.scenario, _make(Controller, controller, "controller"))
+    cog = run.cognition
+    if all(c is not x for x in cog.controllers):
+        cog.controllers.append(c)
+    ids = _ids(run, agents)
+    return lambda run: cog.assign(ids, c, pending=pending, wake=wake)
+
+
+def _controller_check(sc, o, p):
+    _validate_controller(sc, _make(Controller, o.get("controller"), f"{p}.controller"), f"{p}.controller")
+    if o.get("pending", "drop") not in ("drop", "land"):
+        raise ScenarioError(f"{p}.pending: {o['pending']!r}{_hint(o['pending'], ['drop', 'land'])}")
+    if sc.spec.cognition is None and not any(True for _ in _controllers(sc.spec)):
+        raise ScenarioError(f"{p}: needs cognition (some agent with a controller)")
+
+
+controller_action.validate = _controller_check
+
+
+@registry.register("action", "call")
+def call_action(run, fn: str, args: dict | None = None):
+    """Call fn(run, **args) ('module:fn' or 'file.py:fn')."""
+    target = _import(fn, "call.fn", run.scenario.base_dir)
+    return lambda run: target(run, **(args or {}))
+
+
+call_action.validate = lambda sc, o, p: _import(o.get("fn"), f"{p}.fn", sc.base_dir)
+
+
 # ---- schema reference --------------------------------------------------------------------------
 def reference() -> str:
     """The schema as Markdown tables, generated from the dataclasses above."""
-    hints_name = {Spec: "top level", Environment: "environment", FieldSpec: "fields.<name>", Group: "agents[]",
+    hints_name = {Spec: "top level", Environment: "environment", Obstacle: "environment.obstacles[]",
+                  FieldSpec: "fields.<name>", Group: "agents[]",
                   Body: "agents[].body", Placement: "agents[].placement", SkillRef: "skill (mapping form)",
                   Subset: "agents[].subsets[]", Controller: "controller", ObjectSet: "objects[]",
+                  ObjectSubset: "objects[].subsets[]",
                   RegionsSpec: "regions", RegionArea: "regions.areas[]", Skills: "skills", Cognition: "cognition",
                   Lifecycle: "lifecycle", Libraries: "libraries", Transfer: "libraries.transfer", Generations: "generations",
-                  Metrics: "metrics", Record: "record", Failure: "failures[]", ModelSwitch: "models[]", Checkpoint: "checkpoint",
+                  Metrics: "metrics", Record: "record", Failure: "failures[]", ModelSwitch: "models[]", Action: "schedule[]",
+                  Populations: "populations", Population: "populations.members[]", Checkpoint: "checkpoint",
                   Outputs: "outputs"}
     out = []
     for cls, title in hints_name.items():

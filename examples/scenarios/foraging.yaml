@@ -16,8 +16,13 @@ vars:
   sense_range: 1.0
   comm_range: 3.0
   speed: 0.5
+  heavy_fraction: 0.0                 # share of heavy seeds, which need `carriers` robots together
+  carriers: 3
+  k_drive: 10.0                       # the world's velocity tracking gain
+  heavy_mass: 4.0
+  heavy_friction: ${(carriers - 0.5) * (1.0 * k_drive * speed) / (heavy_mass * 9.81)}   # fewer carriers cannot move one
 plugins: [murmind.foraging]           # the foraging skills: search, pick_up, carry_home, ...
-world: {half_size: "${half}"}
+world: {half_size: "${half}", k_drive: "${k_drive}"}
 agents:
   - name: robots
     count: ${n}
@@ -32,6 +37,9 @@ objects:
     friction: 0.08
     placement: {shape: distribution, name: "${distribution}", clusters: 4, seed: "${seed * 7919 + 1}",
                 keep_out: [[0.0, 0.0], "${nest + 1.0}"], margin: 0.6, min_dist: 0.22}
+    subsets:                          # heavy seeds, picked with the benchmark's own generator
+      - {name: heavy_seeds, fraction: "${heavy_fraction}", seed: "${seed * 7919 + 2}", radius: 0.25,
+         mass: "${heavy_mass}", friction: "${heavy_friction}", type_id: 1}
 regions:
   - {name: nest, center: [0.0, 0.0], radius: "${nest}", deliver: remove, released: true}
 sensors:
@@ -40,7 +48,8 @@ sensors:
   - {type: range_bearing, dim: 4, k: 4, max_range: "${comm_range}", rate_hz: 5.0}
 hooks:
   - {call: "../foraging/foraging_hook.py:ForagingRules", controller: "${controller}", seeds: "${seeds}",
-     distribution: "${distribution}", comm_range: "${comm_range}", sense_range: "${sense_range}", speed: "${speed}"}
+     distribution: "${distribution}", comm_range: "${comm_range}", sense_range: "${sense_range}", speed: "${speed}",
+     heavy_fraction: "${heavy_fraction}", carriers: "${carriers}"}
 duration: 600
 metrics:
   every: 5.0

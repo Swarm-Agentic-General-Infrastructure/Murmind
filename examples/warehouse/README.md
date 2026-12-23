@@ -20,6 +20,12 @@ python examples/warehouse/warehouse_fleet.py --amr 400 --seconds 300 --out fleet
 
 Add `--record run.mrec` to either one to record it for replay.
 
+`warehouse.py` is also a scenario file, `examples/scenarios/warehouse.yaml`, with the same results for the same seed: the racks, the fallen rack (an obstacle the schedule switches on), each robot's two maps and the robots are declared there, and the task logic and the spread of the news run in `warehouse_hook.py`.
+
+```bash
+murmind run examples/scenarios/warehouse.yaml --set vars.n=700 duration=300 vars.block_at=60 --out runs/warehouse
+```
+
 ## What you get
 
 **AMRs only** (700 AMRs, 300 s, about 4x real time on one A100 40GB)
