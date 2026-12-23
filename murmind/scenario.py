@@ -322,6 +322,22 @@ class Failure:
 
 
 @dataclass
+class Transfer:
+    enabled: bool = _doc(True, "false: no skill transfer (the section is kept)")
+    triggers: list = _doc(doc="who sends (kind transfer_trigger): model (a share_skill tool for model controllers), "
+                              "periodic {every, pick}", factory=lambda: ["model"])
+    accept: Component | None = _doc(None, "acceptance rule (kind transfer_accept): lru {evict}, higher_score {margin}, "
+                                          "probability {p}; default lru")
+    max_tokens: int = _doc(512, "a skill whose message is longer is not sent")
+    per_decision: int = _doc(1, "skills one decision (or one trigger) sends per agent")
+    cooldown: float = _doc(0.0, "simulated seconds between two sends of an agent")
+    wake: bool = _doc(False, "an accepted skill wakes the receiver (a message event)")
+    score: Component | None = _doc(None, "each agent's own score, carried in its skill messages (kind score; for "
+                                         "higher_score); default libraries.score, else deliveries")
+    seed: int | None = _doc(None, "random draws of triggers and acceptance (default the episode seed)")
+
+
+@dataclass
 class Libraries:
     base: list = _doc(doc="tools and playbooks every agent is offered")
     initial: list = _doc(doc="learned skills every library starts with", factory=list)
@@ -340,6 +356,8 @@ class Libraries:
     prune: bool = _doc(True, "unregister skills no library holds")
     log: bool | str = _doc(True, "one line per generation: true (generations.jsonl in the output dir), a path or false")
     tree: bool | str = _doc(True, "every skill that enters the pool: true (skill_tree.jsonl), a path or false")
+    transfer: Transfer | None = _doc(None, "skills sent between neighbors over the channel "
+                                           "(murmind.skilllearn.SkillTransfer); needs cognition.channel")
 
 
 @dataclass
@@ -898,6 +916,34 @@ def make_libraries(sc: Scenario, n: int, out: Path | None):
                           max_name=L.max_name, prune=L.prune)
 
 
+def make_transfer(sc: Scenario, libs, run):
+    """The skill transfer of `libraries.transfer` for one run (murmind.skilllearn.SkillTransfer), or None."""
+    from murmind.skilllearn import SkillTransfer
+
+    T = sc.spec.libraries.transfer
+    if T is None or not T.enabled:
+        return None
+    trig = []
+    for j, t in enumerate(T.triggers):
+        c = _check(Component, t, f"libraries.transfer.triggers.{j}")
+        trig.append(registry.get("transfer_trigger", c.type)(**_resolve_options(sc, c.options, None, run)))
+    acc = None
+    if T.accept is not None:
+        acc = registry.get("transfer_accept", T.accept.type)(**_resolve_options(sc, T.accept.options, None, run))
+    score = None
+    if T.score is not None or getattr(acc, "needs_score", False):
+        c = T.score or sc.spec.libraries.score or Component("deliveries")
+        fn, opts = registry.get("score", c.type), _resolve_options(sc, c.options, None, run)
+        cache: dict = {}
+
+        def score(a: int) -> float:  # each agent's own score, computed once per tick
+            if cache.get("tick") != run.world.tick:
+                cache["tick"], cache["v"] = run.world.tick, np.asarray(fn(run, **opts), float)
+            return float(cache["v"][a])
+    return SkillTransfer(libs, triggers=trig, accept=acc, max_tokens=T.max_tokens, per_decision=T.per_decision,
+                         cooldown=T.cooldown, score=score, wake=T.wake, seed=run.seed if T.seed is None else T.seed)
+
+
 def _score(sc: Scenario, run) -> np.ndarray:
     c = sc.spec.libraries.score or Component("deliveries")
     fn = registry.get("score", c.type)
@@ -1274,6 +1320,24 @@ def _validate_learning(sc: Scenario) -> None:
                            ("run",))
         elif s.generations is not None and s.regions is None:
             raise ScenarioError("libraries.score: the default score (deliveries) needs a regions section")
+        T = L.transfer
+        if T is not None and T.enabled:
+            import murmind.skilllearn.transfer  # noqa: F401  (registers triggers and acceptance rules)
+
+            if s.cognition is None or s.cognition.channel is None:
+                raise ScenarioError("libraries.transfer: skills travel over the local channel; set cognition.channel")
+            for j, t in enumerate(T.triggers):
+                c = _check(Component, t, f"libraries.transfer.triggers.{j}")
+                _check_options(_lookup("transfer_trigger", c.type, f"libraries.transfer.triggers.{j}.type"), c.options,
+                               f"libraries.transfer.triggers.{j}", ("run",))
+            if T.accept is not None:
+                _check_options(_lookup("transfer_accept", T.accept.type, "libraries.transfer.accept.type"),
+                               T.accept.options, "libraries.transfer.accept", ("run",))
+            if T.score is not None:
+                _check_options(_lookup("score", T.score.type, "libraries.transfer.score.type"), T.score.options,
+                               "libraries.transfer.score", ("run",))
+            if T.max_tokens < 1 or T.per_decision < 1 or T.cooldown < 0:
+                raise ScenarioError("libraries.transfer: max_tokens and per_decision must be at least 1, cooldown >= 0")
     if s.generations is not None:
         if L is None:
             raise ScenarioError("generations: needs a libraries section (what evolves between episodes)")
@@ -1512,7 +1576,7 @@ class Run:
                 make_libraries(sc, world.n, self.out)
             if self.lifecycle is not None:
                 self.libraries.attach(self.lifecycle)
-        self.backends, self.cognition, self.decision_log = {}, None, None
+        self.backends, self.cognition, self.decision_log, self.transfer = {}, None, None, None
         if plan["controllers"] or s.cognition is not None:
             self._cognition(sc, plan)
         self.recorder = None
@@ -1897,9 +1961,10 @@ class Run:
             offer = self.libraries.offer
         elif cs.offer is not None:
             offer = _resolve_options(sc, {"offer": cs.offer}, self.rng, self)["offer"]
+        self.transfer = make_transfer(sc, self.libraries, self) if self.libraries is not None else None
         self.cognition = cog = CognitionLayer(self.world, controllers, cfg, gateway=first, channel=channel,
                                          max_speed=cs.max_speed, skill_defaults=cs.skill_defaults, sensors=obs or None,
-                                         log=dlog, offer=offer)
+                                         log=dlog, offer=offer, transfer=self.transfer)
         self.decision_log = cog.log
         from murmind.agents import EventKind
 
@@ -2281,7 +2346,7 @@ def reference() -> str:
                   Body: "agents[].body", Placement: "agents[].placement", SkillRef: "skill (mapping form)",
                   Subset: "agents[].subsets[]", Controller: "controller", ObjectSet: "objects[]",
                   RegionsSpec: "regions", RegionArea: "regions.areas[]", Skills: "skills", Cognition: "cognition",
-                  Lifecycle: "lifecycle", Libraries: "libraries", Generations: "generations", Metrics: "metrics",
+                  Lifecycle: "lifecycle", Libraries: "libraries", Transfer: "libraries.transfer", Generations: "generations", Metrics: "metrics",
                   Record: "record", Failure: "failures[]", Checkpoint: "checkpoint", Outputs: "outputs"}
     out = []
     for cls, title in hints_name.items():

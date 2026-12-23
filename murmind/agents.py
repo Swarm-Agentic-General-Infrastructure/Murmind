@@ -200,6 +200,10 @@ class Observation:
     # "instructions". Not part of to_dict(): formatters place them (stable, ahead of the observation).
     playbooks: list | None = None
     playbook_text: dict | None = None  # name -> instructions of playbooks the agent asked to read (read_skill)
+    # skill transfer (murmind.skilllearn.SkillTransfer): the agent's own learned skills it may send (share_skill), and
+    # the skills it received since its last wake, [{"skill", "from"}] ("from": a neighbor handle or "unknown")
+    shareable: list | None = None
+    skills_received: list | None = None
 
     def to_dict(self) -> dict:
         r = lambda v: [round(float(x), 2) for x in v]
@@ -214,6 +218,8 @@ class Observation:
             **({"error": self.last_error} if self.last_error else {}),
             **({"sensors": self.sensors} if self.sensors else {}),
             **({"skills": self.skills} if self.skills is not None else {}),
+            **({"shareable": self.shareable} if self.shareable else {}),
+            **({"skills_received": self.skills_received} if self.skills_received else {}),
         }
 
 
@@ -231,16 +237,24 @@ class OutgoingMessage:
 
 
 @dataclass
+class OutgoingSkill:
+    skill: str  # one of the agent's own learned skills (Observation.shareable)
+    to: str | None = None  # a neighbor handle, or None for every neighbor in range
+
+
+@dataclass
 class Decision:
     skill_calls: list[SkillCall] = field(default_factory=list)
     messages: list[OutgoingMessage] = field(default_factory=list)
     memory_update: dict | None = None
     read: list[str] = field(default_factory=list)  # playbooks to read (their text comes in the next observation)
+    share: list[OutgoingSkill] = field(default_factory=list)  # skills sent to neighbors (share_skill)
 
     @staticmethod
     def from_dict(d: dict) -> "Decision":
         calls = d.get("skill_calls")
         read = d.get("read_skill") or []
+        share = d.get("share_skill") or []
         if calls is None and "skill" in d:  # a single call is also accepted
             calls = [d]
         return Decision(
@@ -248,6 +262,8 @@ class Decision:
             messages=[OutgoingMessage(m["text"], m.get("to")) for m in d.get("messages", [])],
             memory_update=d.get("memory"),
             read=[read] if isinstance(read, str) else [str(x) for x in read],
+            share=[OutgoingSkill(str(x)) if isinstance(x, str) else OutgoingSkill(str(x.get("skill", x.get("name", ""))), x.get("to"))
+                   for x in ([share] if isinstance(share, (str, dict)) else share)],
         )
 
 

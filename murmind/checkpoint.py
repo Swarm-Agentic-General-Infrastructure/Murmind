@@ -38,7 +38,10 @@ What is saved
 - Attached components: murmind objects with state_dict / load_state_dict that an extension or
   observer reaches through its callbacks, lists and dicts, e.g. the SkillLibraries behind
   `Cognition(offer=libs.offer)` and `libs.attach(lifecycle)` (libraries, idle counts, lineage
-  evidence, the pool, the generation, its random generator and the operators' state).
+  evidence, the pool, the generation, its random generator, the operators' state and the transfer
+  events not yet recorded), and the SkillTransfer of `Cognition(transfer=...)` (skill uses, send
+  times, skills received since the last wake, its random generator); skill messages in transit or
+  arrived are part of the channel's state.
 - `extra`: user objects whose state matters, name -> numpy Generator or an object with
   state_dict / load_state_dict (e.g. a host-side controller, the random generator a mock model
   draws from, or a SkillLibraries / SkillLibrary that no extension reaches).

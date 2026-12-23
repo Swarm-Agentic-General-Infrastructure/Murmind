@@ -18,6 +18,23 @@ The task is `murmind.bench.foraging`: the nest at the center, no pheromones, eve
 
 A proposal is registered once (the skill registry is global) and offered only to the robots whose library holds it. A proposal with the definition of a skill in the pool joins under that name. Skills no library holds any more are unregistered.
 
+## Skills passed between robots
+
+With `--transfer`, skills also spread inside an episode, from robot to robot over the local channel (`murmind.skilllearn.SkillTransfer`), besides inheritance between generations. A skill message carries the skill's name, kind and definition, with the channel's range, delay and loss; a receiver whose pool no longer holds the skill registers it again from the definition.
+
+- Who sends: `--transfer model` offers the model a `share_skill` field over its own learned skills (listed as "shareable skills" in the observation; the mock model sends its longest learned skill to the robots around it after each delivery); `--transfer periodic` is a rule, every `--transfer-every` seconds each robot sends the skill it called most; `--transfer both` uses both. `--transfer-cooldown` spaces a robot's sends.
+- Who accepts: `--accept lru` (default) takes every skill, and a full library first drops the skill the robot used least recently; `--accept higher_score` takes a skill when the sender has delivered more seeds in the episode; `--accept probability` takes it with probability `--accept-p`.
+- An accepted skill is offered from the receiver's next wake on and listed in that observation ("skills received").
+
+Each line of `generations.jsonl` then has `transfers`: skills sent (`by` trigger), received and accepted, refused, already held, and the accepted transfers per skill. `skills.jsonl` has one line per accepted transfer (`"event": "transfer"`, time, generation, sender, receiver, skill), so spread by communication and spread by inheritance can be told apart.
+
+```
+python examples/skill_evolution/skill_evolution.py --generations 6 --n 50 --seconds 60 --half-size 12 --seeds 300 --device cpu \
+    --transfer both --out runs/evo_transfer
+```
+
+In this mock run the first generation has no learned skills yet; from the second on, robots sent 50 to 178 skills per generation, 290 were accepted over the six generations, and skills summarized in one lineage reached all 50 robots within two generations. Without `--transfer` the results are those of a run without transfer.
+
 ## Fast mode
 
 The run is not paced to wall time. A model answer lands after a declared latency (`--latency fixed:2`, `tokens:0.3,0.02` for 0.3 s plus 0.02 s per output token, or `recorded:<decision log>[,scale]` to draw from measured latencies), and the simulation waits for the answer before it passes that time. The results depend on the seed and the model's answers (temperature 0), not on the servers' speed; every record carries the latency model (`timing`). `--latency paced` with `--urls` runs paced to wall time instead.
@@ -51,5 +68,5 @@ A population's simulation advances by at most the declared latency per round tri
 ## Outputs
 
 - `generations.jsonl`, one line per generation: the task metric (`delivered`, `delivered_per_min`, ...), model decisions, wakes by event, invalid answers, the robots' scores, library sizes, how many libraries hold each learned skill (`library.frequency`), skills that spread, shrank, appeared or died out, operator counts, the parent of every slot, wall time and the latency model.
-- `skills.jsonl`, every learned skill each time it entered the pool (a skill that died out and was found again appears again): kind, definition, what it was built from (the steps of a composite, the base of a preset), generation, operator and the robot whose lineage proposed it. With `generations.jsonl` this is the skill tree.
+- `skills.jsonl`, every learned skill each time it entered the pool (a skill that died out and was found again appears again): kind, definition, what it was built from (the steps of a composite, the base of a preset), generation, operator and the robot whose lineage proposed it. With `generations.jsonl` this is the skill tree. With `--transfer`, it also has a line for each accepted transfer.
 - `summary.json`: the curve over generations, decisions, the final libraries and the server statistics; `run.json`: the settings. `--keep-logs` also writes each generation's decision log.

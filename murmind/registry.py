@@ -26,6 +26,8 @@ Kinds and what is registered under them:
     operator   a variation operator of per-agent skill libraries (murmind.skilllearn.libraries)
     selection  a selection rule of per-agent skill libraries, rule(scores, rng, alive) -> parents
     score      a per-agent score for selection, fn(run, **options) -> (N,) array (murmind.scenario)
+    transfer_trigger  when an agent sends a skill to its neighbors (murmind.skilllearn.transfer): model, periodic
+    transfer_accept   whether a received skill joins the receiver's library, rule(transfer, agent, message, rng) -> bool
     event_kind an EventKind (why an agent is woken), defined with murmind.agents.event_kind(name, priority)
     region_shape  a RegionShape: a shape of murmind.regions.Region (disc, box, polygon, or the user's own)
     object_shape  an ObjectShape: a named object geometry for world.add_objects(shape=name) (murmind.objects)
@@ -68,7 +70,7 @@ from typing import Any, Callable
 
 KINDS = ("attribute", "field", "extension", "skill", "sensor", "channel", "backend", "formatter", "parser", "scene",
          "metric", "placement", "controller", "event", "latency", "operator", "selection", "score",
-         "event_kind", "region_shape", "object_shape", "task", "foraging_controller")
+         "transfer_trigger", "transfer_accept", "event_kind", "region_shape", "object_shape", "task", "foraging_controller")
 GROUP = "murmind.plugins"
 
 

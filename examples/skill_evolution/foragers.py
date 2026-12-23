@@ -16,6 +16,12 @@ decision (the task, the answer format, the base skills); the user message starts
 own learned skills and playbooks (the same text for robots with the same library) and ends with
 the observation. A server with prefix caching (vLLM) reuses the shared part.
 
+Skill transfer (CONFIG["transfer"], a murmind.skilllearn.SkillTransfer): robots also pass learned
+skills to their neighbors over the local channel. With model shares, SHARE_SYSTEM is added to the
+system message, the observation lists the robot's shareable skills, and the mock model sends its
+longest learned skill to the robots around it after each delivery. Skills received since the last
+wake are listed in the observation.
+
 The prompt is the user's choice; SYSTEM and Formatter are one simple version. `mock_model` stands in
 for a language model when no server is used: it reads the same text and answers with the
 site-fidelity behaviour of examples/foraging/rules.py, and calls the longest learned skill it is
@@ -41,6 +47,7 @@ BASE = ["explore", "search", "pick_up", "bring_home", "go_to_site"]
 CONFIG = {
     "backend": None,  # a ModelBackend (FunctionBackend with mock_model, RemoteGateway), shared by the episodes
     "libraries": None,  # murmind.skilllearn.SkillLibraries; None offers BASE to everyone
+    "transfer": None,  # murmind.skilllearn.SkillTransfer over the libraries, or None (no skills sent between robots)
     "log": None,  # a murmind.records.DecisionLog (rows in memory) or None
     "heartbeat": 60.0,  # fallback wake [s]
     "encounter": 0,  # wake when the neighbor count changed by this much (0: never)
@@ -64,6 +71,9 @@ A seed counts once it lies inside the nest and nobody holds it: bring_home carri
 
 Skills every robot has:
 {tools}"""
+
+SHARE_SYSTEM = """
+You can send one of your learned skills to the robots within {comm:.0f} m of you: add "share_skill": [{{"skill": <name>}}] to your answer, with a name from "shareable skills" in the observation. A robot that accepts it can use it from its next decision on."""
 
 EVENTS = {"skill_done": "your skill '{skill}' is done", "skill_failed": "your skill '{skill}' failed",
           "timeout": "the timeout of your skill '{skill}' ran out", "message": "a message arrived",
@@ -132,6 +142,10 @@ class Formatter:
         lines.append(f"last pick-up: at ({site[0]:.1f}, {site[1]:.1f}), {site[2]} other free seeds in sight there, "
                      f"{obs.time - site[3]:.0f} s ago" if site is not None else "last pick-up: none yet")
         lines.append("inbox: " + (json.dumps([m.text for m in obs.inbox]) if obs.inbox else "empty"))
+        if obs.skills_received:
+            lines.append("skills received: " + ", ".join(f"{r['skill']} from {r['from']}" for r in obs.skills_received))
+        if obs.shareable:
+            lines.append("shareable skills: " + ", ".join(obs.shareable))
         lines.append("memory: " + json.dumps(obs.memory, separators=(",", ":")))
         if obs.last_error:
             lines.append(f"error in your last answer: {obs.last_error}")
@@ -174,13 +188,16 @@ def mock_model(nest_radius: float, half_size: float):
         inbox = json.loads(f.get("inbox", "[]")) if f.get("inbox", "empty") != "empty" else []
         mem = json.loads(f.get("memory", "{}"))
         retried = "error in your last answer" in f
+        shareable = [x for x in f.get("shareable skills", "").split(", ") if x]
 
-        call, msgs, memory = None, [], None
+        call, msgs, memory, share = None, [], None, None
         if carrying and skill not in ("bring_home", "carry_home"):
             call = ("bring_home", {"tolerance": tol}, None)
         elif carrying:
             return {"skill_calls": []}
         elif ev == "you delivered a seed to the nest" or (skill == "release" and status == "done"):
+            if shareable and not retried:  # tell the robots around: the longest learned skill
+                share = max(shareable, key=lambda s: (len(leaf_skills(s)), s))
             if site and int(site.group(3)) >= 1:
                 x, y, k = float(site.group(1)), float(site.group(2)), int(site.group(3))
                 call = ("go_to_site", {"x": x, "y": y}, 90)
@@ -223,6 +240,8 @@ def mock_model(nest_radius: float, half_size: float):
         if timeout:
             c["timeout"] = timeout
         out = {"skill_calls": [c]}
+        if share:
+            out["share_skill"] = [{"skill": share}]
         if msgs:
             out["messages"] = msgs
         if memory:
@@ -256,6 +275,9 @@ class EvolvingForagers:
         offer = libs.offer if libs is not None else (lambda a, o, e: list(BASE))
         system = SYSTEM.format(n=w.n, nest=nest, half=p["half_size"], sense=p["sense_range"], comm=p["comm_range"], tol=tol,
                                tools="\n".join(tool_lines(BASE)))
+        transfer = c.get("transfer")
+        if transfer is not None and transfer.model:
+            system += SHARE_SYSTEM.format(comm=p["comm_range"])
         self.memory = {"site": {}}
         holding = lambda a: bool(w.objects.held.numpy()[a] >= 0)  # noqa: E731
         self.gateway = c["backend"]
@@ -268,7 +290,7 @@ class EvolvingForagers:
                                              neighbor_change=int(c["encounter"]) if c["encounter"] else 1 << 30),
                              channel=self.channel, max_speed=float(p["speed"]) / 0.8,
                              sensors={"home": scene.home.describe, "objects": scene.objects.describe},
-                             skill_defaults={"search": sense, "pick_up": sense}, log=c["log"], offer=offer)
+                             skill_defaults={"search": sense, "pick_up": sense}, log=c["log"], offer=offer, transfer=transfer)
         self.cog.add_event_source(scene.regions.event_source(("delivered",)))
         self.saw = np.zeros(w.n, bool)
         self.cog.add_event_source(self.seed_seen)

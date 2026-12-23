@@ -12,7 +12,8 @@ Line types (rows without "type" are decisions; their first keys are the original
               adapter and base (a LoRA adapter served on a base model, if the backend says so),
               logprobs (per output token, if the backend returned them),
               playbooks (names offered, if any), playbook_text (names whose full text was in the input:
-              all offered in full mode, the ones read in progressive mode); decision.read_skill (asked to read)
+              all offered in full mode, the ones read in progressive mode); decision.read_skill (asked to read),
+              decision.share_skill (skills sent to neighbors, murmind.skilllearn.SkillTransfer)
     outcome   type "outcome", id (of the decision), agent, step (index in its plan, composite skills
               expanded through every level), skill and args (as called), composite (the composite skill
               the step belongs to, if any, as the model called it) and call (that call's index in the
@@ -125,6 +126,8 @@ class DecisionLog:
                                "memory": dec.memory_update}
             if getattr(dec, "read", None):
                 row["decision"]["read_skill"] = list(dec.read)
+            if getattr(dec, "share", None):
+                row["decision"]["share_skill"] = [m.__dict__ for m in dec.share]
         rid = self.next_id
         self.next_id += 1
         obs, ticket = self.woke.get(a, (None, None))

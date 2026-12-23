@@ -21,12 +21,16 @@ from murmind import registry  # noqa: E402
 mock_model = foragers.mock_model
 
 
-def forager_formatter(run, base: list, sense_range: float = 1.0, comm_range: float = 3.0, region: str = "nest"):
+def forager_formatter(run, base: list, sense_range: float = 1.0, comm_range: float = 3.0, region: str = "nest",
+                      share: bool = False):
+    """share: the system message tells the model how to send skills (libraries.transfer with the model trigger)."""
     w = run.world
     nest = run.regions.regions[run.regions.index(region)].radius
     tol = max(nest - 1.0, 0.5 * nest)
     system = foragers.SYSTEM.format(n=w.n, nest=nest, half=w.cfg.half_size, sense=sense_range, comm=comm_range, tol=tol,
                                     tools="\n".join(foragers.tool_lines(base)))
+    if share:
+        system += foragers.SHARE_SYSTEM.format(comm=comm_range)
     holding = lambda a: bool(w.objects.held.numpy()[a] >= 0)  # noqa: E731
     return foragers.Formatter(system, list(base), {"site": {}}, nest, holding)
 

@@ -23,6 +23,10 @@ name. The formatters put them ahead of the changing part of the input (ChatForma
 system message), so that a server's prefix cache keeps them: in full, or, in progressive mode,
 by name and description with a `read_skill` tool (JSON: a "read_skill" list) whose text comes
 back in the next observation (`obs.playbook_text`, placed after the observation).
+
+Skill transfer (murmind.skilllearn.SkillTransfer with model shares): the agent's own learned skills
+come in `obs.shareable`, and the parsers offer a `share_skill` tool over them (JSON: a "share_skill"
+list of {"skill", "to"}); skills received from neighbors come in `obs.skills_received`.
 """
 
 from __future__ import annotations
@@ -39,7 +43,7 @@ from murmind.inference import ModelController, Request, Ticket, decision_schema,
 
 __all__ = ["ModelBackend", "ObservationFormatter", "DecisionParser", "ModelInput", "JsonFormatter", "TextFormatter",
            "ChatFormatter", "JsonParser", "ToolCallParser", "skill_schemas", "decision_schema", "skill_tools",
-           "register_backend", "make_backend", "ModelController", "render_playbooks", "READ_TOOL"]
+           "register_backend", "make_backend", "ModelController", "render_playbooks", "READ_TOOL", "SHARE_TOOL"]
 
 
 # ---- the three protocols -------------------------------------------------------------------
@@ -144,6 +148,10 @@ class TextFormatter:
             lines.append(f"{name}: {json.dumps(readings)}")
         if "error" in o:
             lines.append(f"Your last answer was rejected: {o['error']}")
+        if obs.skills_received:
+            lines.append("Skills received: " + ", ".join(f"{r['skill']} from {r['from']}" for r in obs.skills_received) + ".")
+        if obs.shareable:
+            lines.append(f"Skills you can send to neighbors ({SHARE_TOOL}): {', '.join(obs.shareable)}.")
         if obs.playbook_text:
             lines.append(render_playbooks(None, obs.playbook_text))
         return "\n".join(lines)
@@ -182,12 +190,13 @@ def skill_schemas(names: list[str] | None = None, **bounds) -> list[dict]:
 MESSAGE_TOOL = "send_message"
 MEMORY_TOOL = "remember"
 READ_TOOL = "read_skill"
+SHARE_TOOL = "share_skill"
 
 
 def skill_tools(names: list[str] | None = None, messages: bool = True, memory: bool = True, readable: list | None = None,
-                **bounds) -> list[dict]:
-    """Tool definitions (OpenAI format): one tool per skill, plus sending a message and remembering facts, and
-    read_skill over the `readable` playbooks (progressive disclosure)."""
+                shareable: list | None = None, **bounds) -> list[dict]:
+    """Tool definitions (OpenAI format): one tool per skill, plus sending a message and remembering facts, read_skill
+    over the `readable` playbooks (progressive disclosure) and share_skill over the `shareable` skills (skill transfer)."""
     tools = []
     for s in skill_schemas(names, **bounds):
         p = json.loads(json.dumps(s["parameters"]))
@@ -208,6 +217,11 @@ def skill_tools(names: list[str] | None = None, messages: bool = True, memory: b
             "name": READ_TOOL, "description": "Read the full text of a playbook; it comes with your next observation.",
             "parameters": {"type": "object", "properties": {"name": {"type": "string", "enum": list(readable)}},
                            "required": ["name"]}}})
+    if shareable:
+        tools.append({"type": "function", "function": {
+            "name": SHARE_TOOL, "description": "Send one of your learned skills to nearby robots (or to one neighbor handle).",
+            "parameters": {"type": "object", "properties": {"skill": {"type": "string", "enum": list(shareable)},
+                                                            "to": {"type": "string"}}, "required": ["skill"]}}})
     return tools
 
 
@@ -235,23 +249,27 @@ class JsonParser:
     """
 
     def __init__(self, schema: bool | dict | None = None, skills: list[str] | None = None, strict_args: bool = False,
-                 readable: list[str] | None = None, **bounds):
+                 readable: list[str] | None = None, shareable: list[str] | None = None, **bounds):
         self._fixed = None if schema is True else (schema or None)
-        self._live = _Offered(skills, lambda: decision_schema(skills, strict_args, readable=readable, **bounds)) \
-            if schema is True else None
+        self._live = _Offered(skills, lambda: decision_schema(skills, strict_args, readable=readable, shareable=shareable,
+                                                              **bounds)) if schema is True else None
         self._args = (schema, strict_args, bounds)
         self._restricted: dict = {}
 
-    def restrict(self, names: list[str] | None, readable: list[str] | None = None) -> JsonParser:
-        """The same parser with the schema over only these skills (None: all), and a read_skill list over the
-        `readable` playbooks (a live schema only; a fixed one is kept)."""
+    def restrict(self, names: list[str] | None, readable: list[str] | None = None,
+                 shareable: list[str] | None = None) -> JsonParser:
+        """The same parser with the schema over only these skills (None: all), a read_skill list over the
+        `readable` playbooks and a share_skill list over the `shareable` skills (a live schema only; a fixed one is kept)."""
         if self._live is None:
             return self
         key = (tuple(names) if names is not None else None, tuple(readable)) if readable else tuple(names)
+        if shareable:
+            key = (key, tuple(shareable))
         if key not in self._restricted:
             schema, strict_args, bounds = self._args
             self._restricted[key] = JsonParser(schema, None if names is None else list(names), strict_args,
-                                               list(readable) if readable else None, **bounds)
+                                               list(readable) if readable else None,
+                                               list(shareable) if shareable else None, **bounds)
         return self._restricted[key]
 
     @property
@@ -266,7 +284,8 @@ _TOOL_TAG = re.compile(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", re.S)
 
 
 class ToolCallParser:
-    """Tool calls -> Decision: one call per skill tool, `send_message` and `remember` (see skill_tools).
+    """Tool calls -> Decision: one call per skill tool, `send_message`, `remember`, `read_skill` and `share_skill`
+    (see skill_tools).
 
     Accepts the backend's tool-call JSON ({"tool_calls": [{"name", "arguments"}]}), text with
     <tool_call>{...}</tool_call> tags (Hermes / Qwen style), or a bare {"name", "arguments"} object.
@@ -280,17 +299,20 @@ class ToolCallParser:
         self._bounds = bounds
         self._restricted: dict = {}
 
-    def restrict(self, names: list[str] | None, readable: list[str] | None = None) -> ToolCallParser:
-        """The same parser with tool definitions for only these skills (None: all), and read_skill over the
-        `readable` playbooks (live tools only)."""
+    def restrict(self, names: list[str] | None, readable: list[str] | None = None,
+                 shareable: list[str] | None = None) -> ToolCallParser:
+        """The same parser with tool definitions for only these skills (None: all), read_skill over the
+        `readable` playbooks and share_skill over the `shareable` skills (live tools only)."""
         if self._live is None:
             return self
         key = (tuple(names) if names is not None else None, tuple(readable)) if readable else tuple(names)
+        if shareable:
+            key = (key, tuple(shareable))
         if key not in self._restricted:
-            if readable:
-                n, r = None if names is None else list(names), list(readable)
+            if readable or shareable:
+                n, r, sh = None if names is None else list(names), list(readable or []), list(shareable or [])
                 p = ToolCallParser(n, tools=None, **self._bounds)
-                p._live = _Offered(n, lambda: skill_tools(n, readable=r, **self._bounds))
+                p._live = _Offered(n, lambda: skill_tools(n, readable=r or None, shareable=sh or None, **self._bounds))
                 self._restricted[key] = p
             else:
                 self._restricted[key] = ToolCallParser(list(names), **self._bounds)
@@ -322,7 +344,7 @@ class ToolCallParser:
             raise ValueError(f"tool call is not valid JSON: {e.msg}") from None
 
     def __call__(self, text: str) -> Decision:
-        calls, messages, memory, read = [], [], None, []
+        calls, messages, memory, read, share = [], [], None, [], []
         for c in self._calls(text):
             args = c.get("arguments") or {}
             if isinstance(args, str):
@@ -338,11 +360,14 @@ class ToolCallParser:
                 memory = {**(memory or {}), **args}
             elif c["name"] == READ_TOOL:
                 read.append(str(args.get("name", "")))
+            elif c["name"] == SHARE_TOOL:
+                share.append({"skill": str(args.get("skill", args.get("name", ""))), "to": args.get("to")})
             else:
                 args = dict(args)
                 timeout = args.pop("timeout", None)
                 calls.append({"skill": c["name"], "args": args, "timeout": timeout})
-        return Decision.from_dict({"skill_calls": calls, "messages": messages, "memory": memory, "read_skill": read})
+        return Decision.from_dict({"skill_calls": calls, "messages": messages, "memory": memory, "read_skill": read,
+                                   "share_skill": share})
 
 
 # ---- registry ------------------------------------------------------------------------------

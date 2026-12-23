@@ -15,11 +15,21 @@ it is offered the base skills plus the learned skills of its library. One genera
                called for 3 generations), Summarize (SequenceMiner and PresetMiner on the lineage's own
                evidence) and Chain (a composite of two skills the lineage used one after the other)
 
+Skill transfer (--transfer): robots also pass learned skills to their neighbors during an episode,
+over the local channel (murmind.skilllearn.SkillTransfer). `model`: the model decides (share_skill;
+the mock model sends its longest learned skill after each delivery); `periodic`: a rule, every
+--transfer-every seconds each robot sends the skill it called most; `both`. A receiver accepts by
+--accept (lru: always, a full library drops its least recently used skill; higher_score: when the
+sender delivered more; probability: with --accept-p). Skills then spread both ways, by inheritance
+between generations and by communication inside an episode; generations.jsonl counts the transfers
+and skills.jsonl has a line per accepted transfer.
+
 Fast mode: the simulation is not paced to wall time. A model answer lands after a declared latency
 (--latency fixed:2, tokens:0.3,0.02 or recorded:<decision log>) and the simulation waits for it, so
 a run depends on its seed and the model's answers, not on the server's speed.
 
     python examples/skill_evolution/skill_evolution.py --generations 20 --device cpu --out runs/evo
+    python examples/skill_evolution/skill_evolution.py --generations 20 --device cpu --transfer both --out runs/evo_tr
     python examples/skill_evolution/skill_evolution.py --urls http://h1:8000/v1 http://h2:8000/v1 \
         --model Qwen/Qwen3-8B --latency fixed:2 --generations 300 --out runs/evo_qwen
     python examples/skill_evolution/skill_evolution.py --urls ... --distribution random power_law clustered \
@@ -46,7 +56,8 @@ import foragers  # noqa: E402  (registers the controller "evolving")
 from murmind import bench  # noqa: E402
 from murmind.inference import FunctionBackend, RemoteGateway, latency_model  # noqa: E402
 from murmind.records import DecisionLog  # noqa: E402
-from murmind.skilllearn import (Chain, Forget, SkillLibraries, Summarize, Tournament)  # noqa: E402
+from murmind.skilllearn import (Chain, Forget, HigherScore, LeastRecentlyUsed, ModelShares, Periodic, Probability,  # noqa: E402
+                                SkillLibraries, SkillTransfer, Summarize, Tournament)
 
 
 def main() -> None:
@@ -74,6 +85,13 @@ def main() -> None:
     ap.add_argument("--p-chain", type=float, default=0.1)
     ap.add_argument("--forget-after", type=int, default=3)
     ap.add_argument("--memory", type=int, default=2, help="generations of a lineage's evidence the operators see")
+    ap.add_argument("--transfer", choices=["off", "model", "periodic", "both"], default="off",
+                    help="skills sent between neighbors: the model decides, a periodic rule, or both")
+    ap.add_argument("--transfer-every", type=float, default=20.0, help="periodic: seconds between a robot's sends")
+    ap.add_argument("--transfer-cooldown", type=float, default=0.0, help="seconds between two sends of a robot")
+    ap.add_argument("--accept", choices=["lru", "higher_score", "probability"], default="lru",
+                    help="acceptance rule of a received skill")
+    ap.add_argument("--accept-p", type=float, default=0.5, help="probability: chance to accept")
     ap.add_argument("--device", default="cuda:0")
     ap.add_argument("--out", default="runs/skill_evolution")
     ap.add_argument("--keep-logs", action="store_true", help="write each generation's decision log")
@@ -99,11 +117,14 @@ def main() -> None:
     libs = SkillLibraries(a.n, foragers.BASE, max_skills=a.max_skills, memory=a.memory, seed=a.seed,
                           operators=[Forget(after=a.forget_after), Summarize(p=a.p_summarize), Chain(p=a.p_chain)],
                           log_path=str(out / "generations.jsonl"), tree_path=str(out / "skills.jsonl"))
+    transfer = make_transfer(a, libs)
     select = Tournament(a.tournament)
     meta = {"scene": {"task": "foraging", "distribution": a.distribution, "n": a.n, "seeds": a.seeds},
             "timing": backend.timing, "selection": {**select.describe(), "score": "own deliveries in the episode"},
             "operators": {"forget_after": a.forget_after, "p_summarize": a.p_summarize, "p_chain": a.p_chain,
                           "max_skills": a.max_skills, "memory": a.memory}}
+    if transfer is not None:
+        meta["transfer"] = transfer.describe()
     (out / "run.json").write_text(json.dumps({"args": vars(a), **meta}, indent=1))
     curve = []
     t_run = time.perf_counter()
@@ -111,7 +132,7 @@ def main() -> None:
         t0 = time.perf_counter()
         log_path = str(out / f"decisions_g{g:04d}.jsonl") if a.keep_logs else None
         log = DecisionLog(None, observations=False, meta={**meta, "generation": g})
-        foragers.CONFIG.update(backend=backend, libraries=libs, log=log, heartbeat=a.heartbeat, encounter=a.encounter,
+        foragers.CONFIG.update(backend=backend, libraries=libs, transfer=transfer, log=log, heartbeat=a.heartbeat, encounter=a.encounter,
                                pace=lat is None)
         r = bench.run("foraging", p, seed=a.seed * 100000 + (g % a.layouts if a.layouts else g), device=a.device,
                       sample_every=10.0)
@@ -131,9 +152,14 @@ def main() -> None:
         curve.append({"generation": g, "delivered": res["delivered"], "decisions": stats["decisions"],
                       "distinct_skills": row["library"]["distinct"], "mean_library": row["library"]["mean_size"]})
         top = list(row["library"]["frequency"].items())[:3]
-        print(json.dumps({"generation": g, "delivered": res["delivered"], "decisions": stats["decisions"],
-                          "invalid": stats["invalid"], "library": row["library"]["mean_size"], "distinct": row["library"]["distinct"],
-                          "new": len(row["new"]), "top": top, "wall_s": row["wall_s"]}), flush=True)
+        line = {"generation": g, "delivered": res["delivered"], "decisions": stats["decisions"], "invalid": stats["invalid"],
+                "library": row["library"]["mean_size"], "distinct": row["library"]["distinct"], "new": len(row["new"]),
+                "top": top, "wall_s": row["wall_s"]}
+        if "transfers" in row:
+            t = row["transfers"]
+            curve[-1]["transfers"] = {"sent": t["sent"], "accepted": t["accepted"]}
+            line["transfers"] = {"sent": t["sent"], "accepted": t["accepted"], "refused": t["refused"], "had": t["had"]}
+        print(json.dumps(line), flush=True)
         if g < a.generations - 1:
             libs.next_generation(scores, select)
     libs.close()
@@ -146,6 +172,28 @@ def main() -> None:
     (out / "summary.json").write_text(json.dumps(summary, indent=1, default=float))
     backend.close()
     print(json.dumps({k: summary[k] for k in ("generations", "decisions", "decisions_per_generation", "wall_s", "pool")}))
+
+
+def make_transfer(a, libs):
+    """The skill transfer of --transfer (None: off)."""
+    if a.transfer == "off":
+        return None
+    triggers = []
+    if a.transfer in ("model", "both"):
+        triggers.append(ModelShares())
+    if a.transfer in ("periodic", "both"):
+        triggers.append(Periodic(every=a.transfer_every, pick="most_used"))
+    accept = {"lru": LeastRecentlyUsed, "higher_score": HigherScore, "probability": lambda: Probability(a.accept_p)}[a.accept]()
+    cache = {}
+
+    def own_deliveries(agent: int) -> float:  # the robot's own deliveries in the episode so far (once per tick)
+        ctrl = foragers.LAST[-1]
+        if cache.get("tick") != (id(ctrl), ctrl.s.world.tick):
+            cache["tick"], cache["v"] = (id(ctrl), ctrl.s.world.tick), ctrl.s.regions.deliveries()
+        return float(cache["v"][agent])
+
+    return SkillTransfer(libs, triggers=triggers, accept=accept, cooldown=a.transfer_cooldown, score=own_deliveries,
+                         seed=a.seed)
 
 
 def populations(a, pops: list) -> None:

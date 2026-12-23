@@ -39,6 +39,13 @@ instructions; in "progressive" mode only name and description, and an agent that
 one (Decision.read, the read_skill tool) is woken again (READ) with its text in
 `obs.playbook_text`, kept for `playbook_keep` seconds. The mode is `CognitionConfig.playbooks`,
 or a controller's `playbook_mode` attribute.
+
+Skill transfer (`transfer`, murmind.skilllearn.SkillTransfer): skills pass between neighbors over
+the channel. At every check the skills that arrived are put to the receivers' acceptance rule and
+the rule triggers send; with model shares, a woken agent's observation lists its own learned
+skills (`obs.shareable`) and the parsers offer `share_skill`, addressed like a message. Skills
+received since an agent's latest wake come in `obs.skills_received`. Without `transfer` none of
+this runs.
 """
 
 from __future__ import annotations
@@ -139,7 +146,8 @@ class Cognition:
     def __init__(self, world, controllers: list[tuple[np.ndarray, object]], cfg: CognitionConfig | None = None,
                  gateway: Gateway | None = None, channel: LocalChannel | None = None,
                  max_speed: np.ndarray | float = 1.0, skill_defaults: dict | None = None, log: DecisionLog | None = None,
-                 sensors: dict[str, Callable[[int], list]] | None = None, offer: Callable | None = None):
+                 sensors: dict[str, Callable[[int], list]] | None = None, offer: Callable | None = None,
+                 transfer=None):
         self.world = world
         self.cfg = cfg = cfg or CognitionConfig()
         self.gateway = gateway
@@ -193,6 +201,10 @@ class Cognition:
         if self.log is not None:
             self.log.bind(self)
         self._backends = self._find_backends()
+        # skills sent between neighbors over the channel (murmind.skilllearn.SkillTransfer); None: no transfer
+        self.transfer = transfer
+        if transfer is not None:
+            transfer.bind(self)
         world.attach(self)
 
     # ---- observer hook --------------------------------------------------------------------
@@ -214,6 +226,8 @@ class Cognition:
             got = self.channel.deliver(now)
             got = got[self.ctrl[got] >= 0] if len(got) else got
             self._raise(got, EventKind.MESSAGE)
+        if self.transfer is not None:
+            self.transfer.step(now, self.s_alive)
         for fn, kind in self._sources:
             for agents, info in fn(now):
                 agents = np.asarray(agents, int)
@@ -359,6 +373,10 @@ class Cognition:
             for a in s:
                 if self.channel.inbox[a]:
                     self.channel.inbox[a] = []
+                if getattr(self.channel, "skill_inbox", None) and a in self.channel.skill_inbox:
+                    del self.channel.skill_inbox[a]
+        if self.transfer is not None:
+            self.transfer.forget(ids, self.world.time)
         if self.log is not None and hasattr(self.log, "died"):
             self.log.died(ids)
 
@@ -471,6 +489,10 @@ class Cognition:
             self.ev_kind[a] = NO_EVENT
             obs, refs = self._observe(a, s, now)
             self.refs[a] = refs
+            if self.transfer is not None:
+                obs.skills_received = self.transfer.take_received(a, refs)
+                if self.transfer.model:
+                    obs.shareable = self.transfer.shareable(a, now) or None
             pbs = list(skillkit.PLAYBOOKS)
             if self.offer is not None:
                 names = list(self.offer(a, obs, ev))
@@ -571,6 +593,15 @@ class Cognition:
                 self._invalid(a, f"playbook '{bad[0]}' is not offered now; available: {', '.join(off) or 'none'}",
                               ev, prompt, answer)
                 return
+        share = getattr(dec, "share", None)
+        if share:
+            tr = self.transfer
+            ok = tr.shareable(a, w.time) if tr is not None and tr.model else []
+            bad = [x.skill for x in share if x.skill not in ok]
+            if bad:
+                self._invalid(a, f"skill '{bad[0]}' cannot be shared now; shareable: {', '.join(ok) or 'none'}",
+                              ev, prompt, answer)
+                return
         if dec.skill_calls:
             try:  # validate the whole plan against what the agent sees now
                 if a in self.offered:
@@ -587,6 +618,8 @@ class Cognition:
                 and len(calls) == 1
             self.units.pop(a, None)
             CALLS.update(c.skill for c in dec.skill_calls)
+            if self.transfer is not None:
+                self.transfer.used(a, [c.skill for c in dec.skill_calls], w.time)
             self._apply_call(a, calls[0], refs)
             self.plans[a] = [(c, refs) for c in calls[1:]]
         self.retries[a] = 0
@@ -600,19 +633,29 @@ class Cognition:
         if dec.memory_update:
             self.memory[a].update(dec.memory_update)
         if self.channel is not None:
-            s = self._full_state()
+            self._full_state()
             for m in dec.messages:
-                if m.to is None:
-                    nb = s["nbr"][a, : self.s_count[a]]
-                    d = np.hypot(*(s["pos"][nb] - s["pos"][a]).T) if len(nb) else np.zeros(0)
-                    rcpt = nb[d <= self.channel.cfg.range]
-                elif m.to in refs and refs[m.to] in set(s["nbr"][a, : self.s_count[a]].tolist()):
-                    rcpt = np.array([refs[m.to]])
-                else:
-                    continue
-                self.channel.send(w.time, a, m.text, rcpt)
+                rcpt = self._recipients(a, m.to, refs)
+                if rcpt is not None:
+                    self.channel.send(w.time, a, m.text, rcpt)
+            for x in (share or [])[: self.transfer.per_decision if share else 0]:
+                rcpt = self._recipients(a, x.to, refs)
+                if rcpt is not None:
+                    self.transfer.send(w.time, a, x.skill, rcpt, "model")
         self.stats["decisions"] += 1
         self._write_log(a, ev, prompt, answer, dec, None)
+
+    def _recipients(self, a: int, to: str | None, refs: dict) -> np.ndarray | None:
+        """Who a message of agent `a` reaches: its neighbors within the channel range (to None), or the one neighbor
+        `to` names if it is still a neighbor (else None)."""
+        s = self._full_state()
+        if to is None:
+            nb = s["nbr"][a, : self.s_count[a]]
+            d = np.hypot(*(s["pos"][nb] - s["pos"][a]).T) if len(nb) else np.zeros(0)
+            return nb[d <= self.channel.cfg.range]
+        if to in refs and refs[to] in set(s["nbr"][a, : self.s_count[a]].tolist()):
+            return np.array([refs[to]])
+        return None
 
     def _adapt_heartbeat(self, a: int, ev: Event, unchanged: bool) -> None:
         c = self.cfg
@@ -693,6 +736,8 @@ class Cognition:
     def reseed(self, seed: int) -> None:
         if self.channel is not None:
             self.channel.rng = np.random.default_rng(seed)
+        if self.transfer is not None:
+            self.transfer.rng = np.random.default_rng([seed, 1])
 
     # ---- recording ------------------------------------------------------------------------
     def _write_log(self, a, ev, prompt, answer, dec, err) -> None:

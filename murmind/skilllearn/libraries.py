@@ -41,6 +41,11 @@ Records: `record()` writes one JSON line per generation (library frequencies acr
 skills that spread, shrank, appeared or died out, operator counts, the parents of every slot and
 the task metric); every skill that enters the pool (again, after it died out) is written to `tree_path`
 with what it was built from (steps or base skill), the generation, the operator and the agent: the skill tree.
+
+Skills also pass between living agents through local messages (murmind.skilllearn.transfer.SkillTransfer):
+an accepted skill joins the receiver's library, and the transfer is recorded (`transferred`): a
+`transfers` entry in each record() line and an "event": "transfer" line in the skill tree, with
+time, sender, receiver and skill. Spread by communication and by inheritance can then be told apart.
 """
 
 from __future__ import annotations
@@ -295,6 +300,7 @@ class SkillLibraries:
         self._freq_before: Counter = Counter()
         self._born: list[str] = []
         self._pruned: list[str] = []
+        self.transfers: list | None = None  # transfer events since the last record() (a SkillTransfer sets it to [])
         self._log = open(log_path, "w") if log_path else None
         self._tree = open(tree_path, "w") if tree_path else None
         for name in initial or []:
@@ -507,6 +513,8 @@ class SkillLibraries:
                "shrank": {k: v - before[k] for k, v in before.items() if freq.get(k, 0) < v and freq.get(k, 0) > 0},
                "extinct": sorted(k for k in before if k not in freq),
                "new": list(self._born), "unregistered": list(self._pruned), "operators": ops, "pool": len(self.pool)}
+        if self.transfers is not None:
+            row["transfers"] = self._transfer_summary()
         if self.parents is not None:
             row["parents"] = self.parents.tolist()
         if self._log:
@@ -514,7 +522,30 @@ class SkillLibraries:
             self._log.flush()
         self._freq_before = freq
         self._born, self._pruned, self.events = [], [], []
+        if self.transfers is not None:
+            self.transfers = []
         return row
+
+    def transferred(self, rec: dict, tree: bool = False) -> None:
+        """A transfer event (murmind.skilllearn.transfer): kept for the next record(); with tree, also a line of the
+        skill tree ("event": "transfer")."""
+        rec = {**rec, "generation": self.generation}
+        if self.transfers is None:
+            self.transfers = []
+        self.transfers.append(rec)
+        if tree and self._tree:
+            self._tree.write(json.dumps({**rec, "event": "transfer", "name": rec.get("skill")}, default=str) + "\n")
+            self._tree.flush()
+
+    def _transfer_summary(self) -> dict:
+        """Counts of transfer events since the last record(): sent (`by`: per trigger), not sent, and received skills by
+        outcome (accepted, refused, had, invalid, dead); `skills`: accepted transfers per skill."""
+        c = Counter(e["event"] for e in self.transfers)
+        acc = Counter(e["skill"] for e in self.transfers if e["event"] == "accepted")
+        via = Counter(e.get("via") for e in self.transfers if e["event"] == "sent")
+        return {"sent": c.get("sent", 0), "by": dict(sorted(via.items())), "not_sent": c.get("not_sent", 0),
+                **{k: c.get(k, 0) for k in ("accepted", "refused", "had", "invalid", "dead")},
+                "skills": dict(sorted(acc.items(), key=lambda x: (-x[1], x[0])))}
 
     # ---- checkpoints (murmind.checkpoint) ------------------------------------------------------------
     def state_dict(self) -> dict:
@@ -535,7 +566,8 @@ class SkillLibraries:
                 "pool": self.pool, "keys": self._keys, "generation": self.generation, "events": self.events,
                 "parents": self.parents, "freq_before": dict(self._freq_before), "born": self._born,
                 "pruned": self._pruned, "rng": self.rng.bit_generator.state,
-                "operators": [op.state_dict() if hasattr(op, "state_dict") else None for op in self.operators]}
+                "operators": [op.state_dict() if hasattr(op, "state_dict") else None for op in self.operators],
+                **({"transfers": self.transfers} if self.transfers is not None else {})}
 
     def load_state_dict(self, d: dict) -> None:
         if int(d["n"]) != self.n:
@@ -552,6 +584,8 @@ class SkillLibraries:
         self._freq_before = Counter(d["freq_before"])
         self._born, self._pruned = list(d["born"]), list(d["pruned"])
         self.rng.bit_generator.state = d["rng"]
+        if "transfers" in d:
+            self.transfers = list(d["transfers"])
         for op, s in zip(self.operators, d["operators"]):
             if s is not None and hasattr(op, "load_state_dict"):
                 op.load_state_dict(s)

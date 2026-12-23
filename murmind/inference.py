@@ -311,7 +311,10 @@ class ModelController:
                               messages=messages, images=getattr(inp, "images", None))
         parse = self.parse
         readable = [p["name"] for p in getattr(obs, "playbooks", None) or [] if "instructions" not in p]
-        if readable and hasattr(parse, "restrict"):  # progressive playbooks: read_skill over those not shown in full
+        shareable = getattr(obs, "shareable", None)
+        if shareable and hasattr(parse, "restrict"):  # skill transfer: share_skill over the agent's own skills
+            parse = parse.restrict(getattr(obs, "skills", None), readable=readable or None, shareable=shareable)
+        elif readable and hasattr(parse, "restrict"):  # progressive playbooks: read_skill over those not shown in full
             parse = parse.restrict(getattr(obs, "skills", None), readable=readable)
         elif getattr(obs, "skills", None) is not None and hasattr(parse, "restrict"):
             parse = parse.restrict(obs.skills)  # only the skills offered for this decision
@@ -840,12 +843,15 @@ registry.register("latency", "recorded", RecordedLatency.from_log, description="
 
 
 def decision_schema(names: list[str] | None = None, strict_args: bool = False, max_calls: int = 3, max_messages: int = 2,
-                    max_text: int = 120, readable: list[str] | None = None, **bounds) -> dict:
+                    max_text: int = 120, readable: list[str] | None = None, shareable: list[str] | None = None,
+                    **bounds) -> dict:
     """JSON schema of a decision for constrained decoding, over the skills offered to models (murmind.skillkit).
 
     With strict_args, each skill call is checked against that skill's arguments (skillkit.call_schema;
     `bounds` are its half_size / max_speed); otherwise only the skill name is constrained (smaller
     grammar, compiles faster). Newly registered skills, presets and composites appear automatically.
+    `readable`: playbooks the model may ask to read (read_skill); `shareable`: the agent's own skills it may send to
+    neighbors (share_skill, murmind.skilllearn.SkillTransfer).
     """
     from murmind import skillkit
 
@@ -868,6 +874,10 @@ def decision_schema(names: list[str] | None = None, strict_args: bool = False, m
     }
     if readable:  # progressive playbooks: names whose text the model may ask for
         d["properties"]["read_skill"] = {"type": "array", "maxItems": len(readable), "items": {"type": "string", "enum": list(readable)}}
+    if shareable:  # skill transfer: own skills the model may send to neighbors
+        d["properties"]["share_skill"] = {"type": "array", "maxItems": len(shareable), "items": {
+            "type": "object", "properties": {"skill": {"type": "string", "enum": list(shareable)}, "to": {"type": "string"}},
+            "required": ["skill"]}}
     return d
 
 

@@ -15,6 +15,8 @@ user's choice, and the summarizers here are defaults and examples.
     retrieval    SceneRetriever: the skills and playbooks offered to a model agent for its scene (Cognition(offer=...))
     libraries    SkillLibraries: one library per agent, inherited at births and varied by operators (Summarize,
                  Chain, Forget), selected through the agents that carry them; records per generation and a skill tree
+    transfer     SkillTransfer: skills sent between neighbors over the local channel; triggers (ModelShares,
+                 Periodic) and acceptance rules (LeastRecentlyUsed, HigherScore, Probability)
     skillmd      Agent Skills folders (SKILL.md): SkillLibrary.export_skills / import_skills
 
     ev = collect("run1.jsonl", "run2.jsonl")                       # or from_genomes("evolved.npz", scene={...})
@@ -51,10 +53,17 @@ it, and selection on the agents (their own deliveries, energy) selects the libra
         libs.record(metric=result)
         libs.next_generation(own_deliveries)
 
-Skills that spread between agents (design, not implemented): let an agent that used a skill
-successfully send its definition in a local message (murmind.comm); a receiver validates it and
-adds it to its own library, possibly after its own trial. Skills then travel only through
-neighbors, and separated groups can develop different skill repertoires.
+Skills that spread between agents (SkillTransfer): an agent sends one of its own learned skills to
+its neighbors over the local channel (murmind.comm: range, delay, loss); the message carries the
+skill's name, kind and definition. Who sends is the user's choice: the model (a share_skill tool,
+ModelShares) and/or a rule (Periodic: every k seconds the most used skill). A receiver's acceptance
+rule (LeastRecentlyUsed, HigherScore, Probability, or any callable) decides; an accepted skill joins
+its library and is offered from its next wake on. Skills then travel only through neighbors, and
+separated groups can develop different skill repertoires. Every transfer is recorded in the
+libraries' log and skill tree, apart from inheritance.
+
+    tr = SkillTransfer(libs, triggers=[ModelShares(), Periodic(every=30)], accept=LeastRecentlyUsed())
+    cog = Cognition(world, controllers, channel=LocalChannel(n), offer=libs.offer, transfer=tr)
 """
 
 from murmind.skilllearn.evaluation import (ABResult, Arm, BetterThanBaseline, UsedAtLeast, ab_test, evaluate, from_task,
@@ -70,8 +79,11 @@ from murmind.skilllearn.retrieval import SceneRetriever, default_score, scene_si
 from murmind.skilllearn.skillmd import read_entry, read_skill_md
 from murmind.skilllearn.summarizers import (PLAYBOOK_TEMPLATE, PROPOSAL_SCHEMA, TEMPLATE, LLMSummarizer, PresetMiner,
                                             SequenceMiner, chain, parse_proposals, playbook_schema)
+from murmind.skilllearn.transfer import (HigherScore, LeastRecentlyUsed, ModelShares, Periodic, Probability,
+                                         SkillTransfer)
 
-__all__ = ["ABResult", "Arm", "BetterThanBaseline", "Chain", "Check", "Entry", "Evidence", "Forget", "GenomeSet", "KINDS",
+__all__ = ["ABResult", "Arm", "BetterThanBaseline", "Chain", "Check", "Entry", "Evidence", "Forget", "GenomeSet",
+           "HigherScore", "KINDS", "LeastRecentlyUsed", "ModelShares", "Periodic", "Probability", "SkillTransfer",
            "LLMSummarizer", "LOCALITY_PATTERNS", "PLAYBOOK_TEMPLATE", "PROPOSAL_SCHEMA", "PlaybookRules", "PresetMiner",
            "SceneRetriever", "SequenceMiner", "SkillLibraries", "SkillLibrary", "SkillProposal", "Step", "Summarize", "TEMPLATE",
            "Tournament", "Trace", "Truncation", "Usage", "UsedAtLeast", "ab_test", "chain", "collect", "default_retirement", "default_score",
