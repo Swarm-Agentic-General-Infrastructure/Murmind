@@ -90,7 +90,7 @@ What you know is in the observation: your position in the home frame (from odome
 
 Your robot runs one skill at a time. Each skill is short: it ends after at most {prim:g} s, or earlier when it is done, and then the robot stands still until your next answer arrives. You are woken when something happens: a skill finished or failed, a free seed came into sight, you delivered a seed, a message arrived, or some time passed. Decide what your robot does next.
 
-How to forage: when you carry a seed, carry_step again and again until the observation says you are inside the nest, then release it. When you carry nothing: grab if a free seed is in sight; else step_to your last pick-up place if other free seeds were there (until you are there); else search_step.
+How to forage: when you carry a seed, carry_step again and again until the observation says you are inside the nest, then release it. When you carry nothing: grab if a free seed is in sight; else step_to your last pick-up place if other free seeds were there (until you are there); else search_step. Only the skills that apply now are offered to you, in the list "skills you can use now".
 
 Answer with one JSON object on one line:
 {{"skill_calls": [{{"skill": <name>, "args": {{...}}}}], "messages": [{{"text": <short text>}}], "memory": {{<key>: <value>}}}}
@@ -99,7 +99,7 @@ Answer with one JSON object on one line:
 - memory: optional, facts to keep; they come back in your next observation.
 A seed counts once it lies inside the nest and nobody holds it: carry it home with carry_step (use tolerance {tol:.1f}), then release it.
 
-Skills every robot has:
+Base skills:
 {tools}"""
 
 EVENTS = {"skill_done": "your skill '{skill}' is done", "skill_failed": "your skill '{skill}' failed",
@@ -163,6 +163,7 @@ class Formatter(foragers.Formatter):
         if obs.shareable:
             lines.append("shareable skills: " + ", ".join(obs.shareable))
         lines.append("memory: " + json.dumps(obs.memory, separators=(",", ":")))
+        lines.append("skills you can use now: " + ", ".join(obs.skills or []))
         if obs.last_error:
             lines.append(f"error in your last answer: {obs.last_error}")
         return "\n".join(lines)
@@ -294,7 +295,7 @@ class PrimitiveForagers(foragers.EvolvingForagers):
         nest = scene.nest_radius
         tol = max(nest - 1.0, 0.5 * nest)
         libs = c["libraries"]
-        offer = libs.offer if libs is not None else (lambda a, o, e: list(BASE))
+        self.libs = libs
         system = SYSTEM.format(n=w.n, nest=nest, half=p["half_size"], sense=p["sense_range"], comm=p["comm_range"], tol=tol,
                                prim=PRIMITIVE_S, tools="\n".join(tool_lines(BASE)))
         transfer = c.get("transfer")
@@ -314,7 +315,7 @@ class PrimitiveForagers(foragers.EvolvingForagers):
                                            neighbor_change=int(c["encounter"]) if c["encounter"] else 1 << 30),
                            channel=self.channel, max_speed=float(p["speed"]) / 0.8,
                            sensors={"home": scene.home.describe, "objects": scene.objects.describe},
-                           skill_defaults={"search": sense, "pick_up": sense}, log=c["log"], offer=offer, transfer=transfer,
+                           skill_defaults={"search": sense, "pick_up": sense}, log=c["log"], offer=self.offer, transfer=transfer,
                            message_cooldown=c["message_cooldown"])
         self.formatter.called = self.cog.called
         self.cog.add_event_source(scene.regions.event_source(("delivered",)))
@@ -323,6 +324,31 @@ class PrimitiveForagers(foragers.EvolvingForagers):
         self.held_before = np.zeros(w.n, bool)
         self.t0 = None
         LAST.append(self)
+
+
+    def offer(self, a: int, obs=None, event=None) -> list[str]:
+        """The skills that apply in the robot's own situation: carrying, carry_step and release; not carrying,
+        search_step, grab when a free seed is in sight, step_to when it remembers a pick-up place. A learned skill
+        applies when its first primitive does."""
+        held = bool(self.s.world.objects.held.numpy()[a] >= 0)
+        if held:
+            ok = {"carry_step", "release"}
+        else:
+            ok = {"search_step"}
+            objs = ((obs.sensors or {}).get("objects") or []) if obs is not None else []
+            if any(o["holders"] == 0 and not o.get("held_by_me") for o in objs):
+                ok.add("grab")
+            if a in self.memory["site"]:
+                ok.add("step_to")
+        names = self.libs.offer(a, obs, event) if self.libs is not None else list(BASE)
+        out = []
+        for n in names:
+            try:
+                if first_primitive(n) in ok:
+                    out.append(n)
+            except skillkit.SkillError:
+                pass
+        return out
 
 
 register_controller("primitive", PrimitiveForagers)
