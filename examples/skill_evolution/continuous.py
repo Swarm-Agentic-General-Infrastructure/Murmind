@@ -97,7 +97,7 @@ class Demography:
         self.credit = np.zeros(n)
         self.last = np.zeros(n)
         self.born = np.zeros(n)
-        self.death = self.rng.uniform(0.25, 1.25, n) * a.lifespan  # the first robots: staggered
+        self.death = self.rng.uniform(*a.first_life, n) * a.lifespan  # the first robots: staggered
         self.seen = 0  # deliveries in the regions log handled
         self.births = self.deaths = self.refills = 0
         self.died = np.zeros(n)
@@ -218,6 +218,8 @@ def main() -> None:
     ap.add_argument("--clusters", type=int, default=40, help="piles of the clustered distribution")
     ap.add_argument("--half-size", type=float, default=45.0)
     ap.add_argument("--lifespan", type=float, default=300.0, help="simulated seconds a robot lives")
+    ap.add_argument("--first-life", type=float, nargs=2, default=(0.25, 1.25),
+                    help="the first robots live a uniform random share of --lifespan in this range")
     ap.add_argument("--credit", type=float, default=1.0, help="own deliveries one offspring costs")
     ap.add_argument("--refill", type=float, default=0.0,
                     help="seconds a slot may stay free before any living robot may fill it (0: never)")

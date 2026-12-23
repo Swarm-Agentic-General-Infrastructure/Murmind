@@ -88,6 +88,8 @@ What you know is in the observation: your position in the home frame (from odome
 
 Your robot runs one skill at a time. Each skill is short: it ends after at most {prim:g} s, or earlier when it is done, and then the robot stands still until your next answer arrives. You are woken when something happens: a skill finished or failed, a free seed came into sight, you delivered a seed, a message arrived, or some time passed. Decide what your robot does next.
 
+A foraging trip: wander until a free seed is in sight, grab it, step_home until you are inside the nest, then release it there. Seeds lie in piles, so the place of your last pick-up is worth returning to with step_to.
+
 Answer with one JSON object on one line:
 {{"skill_calls": [{{"skill": <name>, "args": {{...}}}}], "messages": [{{"text": <short text>}}], "memory": {{<key>: <value>}}}}
 - skill_calls: one skill from the lists below (only the first is run). An empty list keeps the current skill running, or the robot standing still if it has ended.
