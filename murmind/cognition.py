@@ -56,7 +56,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from murmind import skillkit
+from murmind import genes, skillkit
 from murmind.agents import Decision, Event, EventKind, Message, Neighbor, Observation, SkillCall, priorities
 from murmind.comm import LocalChannel
 from murmind.inference import Gateway, PendingDecision
@@ -147,7 +147,7 @@ class Cognition:
                  gateway: Gateway | None = None, channel: LocalChannel | None = None,
                  max_speed: np.ndarray | float = 1.0, skill_defaults: dict | None = None, log: DecisionLog | None = None,
                  sensors: dict[str, Callable[[int], list]] | None = None, offer: Callable | None = None,
-                 transfer=None):
+                 transfer=None, alleles: Callable | None = None):
         self.world = world
         self.cfg = cfg = cfg or CognitionConfig()
         self.gateway = gateway
@@ -205,6 +205,10 @@ class Cognition:
         self.transfer = transfer
         if transfer is not None:
             transfer.bind(self)
+        # genes with regulated blocks (murmind.genes): their interpreter, made on first use; per-agent parameter values
+        # of genes, alleles(agent, gene) -> dict or None (e.g. SkillLibraries.allele)
+        self.genes = None
+        self.alleles = alleles
         world.attach(self)
 
     # ---- observer hook --------------------------------------------------------------------
@@ -315,6 +319,8 @@ class Cognition:
             for a in ids.tolist():
                 self.plans.pop(a, None)
                 self.ev_info.pop(a, None)
+            if self.genes is not None:
+                self.genes.forget(ids)
         else:
             self._raise(ids[old < 0], EventKind.START)
             self._raise(ids if wake else np.array(dropped, int), EventKind.START, {"reason": "switch"})
@@ -371,6 +377,8 @@ class Cognition:
         for d in (self.plans, self.units, self.cut, self.skipped, self.ev_info):
             for a in s.intersection(d):
                 del d[a]
+        if self.genes is not None:
+            self.genes.forget(ids)
         if self.channel is not None:
             for a in s:
                 if self.channel.inbox[a]:
@@ -434,6 +442,8 @@ class Cognition:
         failed = ids[fresh & (st == Status.FAILED)]
         self.reported[done] = True
         self.reported[failed] = True
+        if self.genes is not None:  # agents running genes advance in the interpreter
+            done, failed = self.genes.on_check(done, failed, now)
         # a finished skill with more planned calls continues without asking the controller
         follow_on = np.array([a for a in done if self.plans.get(int(a))], int)
         for a in follow_on:
@@ -443,6 +453,8 @@ class Cognition:
         self._raise(failed, EventKind.SKILL_FAILED)
         self._raise(done, EventKind.SKILL_DONE)
         timed = ids[now >= self.deadline[ids]]
+        if self.genes is not None and self.genes.stack:  # the interpreter keeps the time of genes' blocks
+            timed = timed[~np.isin(timed, list(self.genes.stack))]
         step_on = timed[self.next_on_timeout[timed]]  # composite steps that move on when their time is up
         for a in step_on:
             self.deadline[a] = np.inf
@@ -610,11 +622,35 @@ class Cognition:
                     off = [c.skill for c in dec.skill_calls if c.skill not in self.offered[a][0]]
                     if off:
                         raise SkillError(f"'{off[0]}' is not offered now; available: {', '.join(self.offered[a][0])}")
-                calls = skillkit.expand_calls(dec.skill_calls, _Step)  # composite skills become their steps
-                skill, params = self._validate(a, calls[0], refs)
+                gene = self._genes_in(dec.skill_calls)
+                if gene:
+                    for c in dec.skill_calls:  # a gene call's arguments are checked against its parameters
+                        g = genes.composite_of(c.skill)
+                        if g is not None:
+                            skillkit._composite_values(g, c.args)
+                    calls = None
+                else:
+                    calls = skillkit.expand_calls(dec.skill_calls, _Step)  # composite skills become their steps
+                    skill, params = self._validate(a, calls[0], refs)
             except SkillError as e:
                 self._invalid(a, str(e), ev, prompt, answer)
                 return
+        if dec.skill_calls and calls is None:  # regulated genes run in the interpreter
+            self.units.pop(a, None)
+            self.cut.pop(a, None)
+            self.plans.pop(a, None)
+            CALLS.update(c.skill for c in dec.skill_calls)
+            if self.transfer is not None:
+                self.transfer.used(a, [c.skill for c in dec.skill_calls], w.time)
+            self.deadline[a] = np.inf
+            self.next_on_timeout[a] = False
+            if self.genes is None:
+                self.genes = genes.Runner(self)
+            self.genes.start(a, dec.skill_calls, refs)
+            unchanged = False
+        elif dec.skill_calls:
+            if self.genes is not None:
+                self.genes.forget([a])
             cur = self.current.get(a)
             unchanged = cur is not None and cur[0] == int(skill) and np.allclose(cur[1], params, atol=1e-3) \
                 and len(calls) == 1
@@ -668,6 +704,11 @@ class Cognition:
             self.hb[a] = min(self.hb[a] * c.heartbeat_growth, c.heartbeat_max)
         else:
             self.hb[a] = c.heartbeat
+
+    @staticmethod
+    def _genes_in(calls) -> bool:
+        """Whether a plan calls a gene with regulated blocks (murmind.genes), which runs in the interpreter."""
+        return genes.FORCE or any(genes.structured(c.skill) for c in calls)
 
     def _ctx(self, a: int, refs: dict) -> _Ctx:
         s = self._full_state()

@@ -202,3 +202,24 @@ def go_to_site(i: int, ctx: SkillContext, q: Params, home: wp.array2d(dtype=floa
 composite("bring_home", [Step("carry_home", {"tolerance": "$tolerance"}), Step("release")],
           params={"tolerance": Param(0.05, _INF, 1.0)},
           description="Carry the seed you hold home and drop it there.")
+
+
+# ---- conditions of skill blocks (murmind.conditions) -----------------------------------------------
+from murmind.conditions import predicate  # noqa: E402
+
+
+@predicate(name="carrying", inputs=["objects"], description="You hold an object (a seed).")
+def carrying(i: int, ctx: SkillContext, ob: ObjectsView):
+    return ob.n > 0 and ob.held[i] >= 0
+
+
+@predicate(name="seed_in_sight", params={"sense": Param(0.0, _INF, 1.0)}, inputs=["objects", HOME],
+           description="A free seed is within `sense` meters.")
+def seed_in_sight(i: int, ctx: SkillContext, q: Params, ob: ObjectsView, home: wp.array2d(dtype=float)):
+    return best_object(i, ctx.pos[i], ob, home, q.sense, 1, 0.0, 0.0, -1) >= 0
+
+
+@predicate(name="at_home", params={"tolerance": Param(0.0, _INF, 1.0)}, inputs=[HOME],
+           description="You are within `tolerance` meters of home (by your home vector).")
+def at_home(i: int, ctx: SkillContext, q: Params, home: wp.array2d(dtype=float)):
+    return wp.length(home_vec(home, i)) < q.tolerance

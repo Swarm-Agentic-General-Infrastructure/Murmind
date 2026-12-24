@@ -37,7 +37,7 @@ import time
 
 import numpy as np
 
-from murmind import foraging, skillkit  # noqa: F401  (foraging registers the skills)
+from murmind import foraging, genes, skillkit  # noqa: F401  (foraging registers the skills)
 from murmind.bench.foraging import register_controller
 from murmind.models import ModelInput, render_playbooks
 from murmind.skilllearn import leaf_skills
@@ -95,6 +95,9 @@ def tool_lines(names: list[str]) -> list[str]:
                 rng = f" {p.low:g}..{p.high:g}"
             dflt = f" default {p.default:g}" if isinstance(p.default, (int, float)) else (" required" if p.default is None else "")
             args.append(f"{k}{rng}{dflt}")
+        if genes.structured(s.name):  # a gene with regulated blocks: its one-line form
+            out.append(f"- {genes.line(s.name)}")
+            continue
         out.append(f"- {s.tool}({', '.join(args)}): {s.description}")
     return out
 

@@ -28,6 +28,7 @@ default), and against the text of existing playbooks.
 from __future__ import annotations
 
 import difflib
+import json
 import math
 import re
 import time
@@ -302,7 +303,7 @@ def _check_composite(p, d, ctx, local_inputs, errors, warnings):
         if not isinstance(s, dict) or "skill" not in s:
             errors.append(f"step {n} needs a skill")
             continue
-        unknown = set(s) - {"skill", "args", "timeout", "on_timeout"}
+        unknown = set(s) - {"skill", "args", "timeout", "on_timeout"} - set(skillkit.STEP_EXTRAS)
         if unknown:
             errors.append(f"step {n}: unknown keys {', '.join(sorted(unknown))}")
         try:
@@ -354,7 +355,29 @@ def _check_composite(p, d, ctx, local_inputs, errors, warnings):
         missing = [k for k, q in sub.params.items() if q.model and q.default is None and k not in args]
         if missing:
             errors.append(f"step {n}: '{sub.tool or sub.name}' needs {', '.join(missing)}")
-        seq.append((_runs_name(sub), tuple(sorted(lit))))
+        extra = {k: s[k] for k in skillkit.STEP_EXTRAS if k in s and k != "inno" and s[k] != skillkit.STEP_EXTRAS[k]}
+        if extra:
+            for a in extra.get("alts") or []:
+                if isinstance(a, dict) and a.get("skill") is not None:
+                    try:
+                        if not skillkit.get(a["skill"]).tool:
+                            errors.append(f"step {n}: '{a['skill']}' is not offered to models, so a plan cannot call it")
+                    except SkillError:
+                        errors.append(f"step {n}: '{a['skill']}' is not a registered skill")
+            for v in [v for a in extra.get("alts") or [] if isinstance(a, dict) for v in (a.get("args") or {}).values()] \
+                    + [extra.get("repeat")]:
+                if isinstance(v, str) and v.startswith("$"):
+                    used.add(v[1:])
+            for t in [t for k in ("when", "unless", "until") for t in extra.get(k) or []] + \
+                    [t for a in extra.get("alts") or [] if isinstance(a, dict) for k in ("when", "unless") for t in a.get(k) or []]:
+                used.update(m[1:] for m in re.findall(r"\$[A-Za-z_][A-Za-z0-9_]*", str(t)))
+            try:
+                from murmind.genes import check_blocks
+
+                check_blocks([skillkit.Step(**{k: v for k, v in s.items()})], {k: None for k in params})
+            except (SkillError, TypeError) as e:
+                errors.append(f"step {n}: {e}")
+        seq.append((_runs_name(sub), tuple(sorted(lit))) + ((json.dumps(extra, sort_keys=True, default=str),) if extra else ()))
     for k in set(params) - used:
         warnings.append(f"parameter '{k}' is not used by any step")
     if errors:
@@ -364,6 +387,9 @@ def _check_composite(p, d, ctx, local_inputs, errors, warnings):
         if isinstance(s, Composite) and s.name != p.name:
             other = [(_runs_name(skillkit.get(st.skill)), tuple(sorted((k, round(float(v), 3)) for k, v in st.args.items()
                                                                      if not (isinstance(v, str)))))
+                     + ((json.dumps(x, sort_keys=True, default=str),) if (x := {k: v for k, v in st.to_dict().items()
+                                                                               if k in skillkit.STEP_EXTRAS and k != "inno"})
+                        else ())
                      for st in s.steps]
             same = [a[0] for a in seq] == [b[0] for b in other]
             if same:

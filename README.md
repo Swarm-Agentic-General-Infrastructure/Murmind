@@ -25,7 +25,7 @@ Build, train and test your swarm in one place, from a handful of robots to hundr
 ## What is inside
 
 - **A skill library on every robot.** The swarm summarizes new skills from its own decisions, tests them and adds them to its libraries. Libraries pass from parent to offspring and between neighbors over the local radio, and evolve over generations inside one run; every generation records how diverse they are.
-- **Skills of every kind.** Motion primitives written as Warp functions, presets, composites that nest inside each other, playbooks in the [Agent Skills](https://agentskills.io) format (`SKILL.md`), and policies trained with reinforcement learning, registered as learned skills.
+- **Skills of every kind.** Motion primitives written as Warp functions, presets, composites that nest inside each other and whose blocks carry conditions, alternatives and repeats (run without the model until they end or a condition asks to wake it), playbooks in the [Agent Skills](https://agentskills.io) format (`SKILL.md`), and policies trained with reinforcement learning, registered as learned skills.
 - **Any model.** vLLM, SGLang or any OpenAI-compatible server, a different model or LoRA adapter per robot, switched while the world runs. In fast mode each answer lands after a declared latency, so the simulation runs as fast as the servers answer.
 - **Sensors on the GPU.** Lidar, neighbors with field of view and occlusion, range-and-bearing radio, semantic camera, field sensor, and an image camera that renders each robot's view for vision-language models.
 - **Experiments in one file.** Scenario files, parameter sweeps over seeds, checkpoints of all state to resume or fork a run, replay in Rerun and export to OpenUSD.

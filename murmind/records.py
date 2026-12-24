@@ -306,6 +306,10 @@ class DecisionLog:
 
     def _open(self, a: int, rid: int, step: int, calls: list) -> None:
         cog = self.cog
+        g = getattr(cog, "genes", None)
+        if g is not None and a in g.leaf:  # a skill run by a gene's block (murmind.genes)
+            call, comp, _ = g.leaf[a]
+            calls, step = [(call, comp)], step if rid == self.plan.get(a, (None,))[0] else 0
         self.seen_tick[a] = cog.assign_tick[a]
         self.open_id[a] = rid
         self.open_step[a] = step
@@ -329,6 +333,8 @@ class DecisionLog:
         start = self.open_start.pop(a)
         end = self._local(a)
         rid, step, calls = self.plan.get(a, (-1, 0, []))
+        if len(calls) == 1 and getattr(calls[0][0], "block", None) is not None:  # a gene's block: the one call it ran
+            step = 0
         call, comp = calls[step] if step < len(calls) else (None, None)
         runs, params = self.open_runs.pop(a, (None, None))
         row = {"type": "outcome", "id": int(self.open_id[a]), "agent": a, "step": int(self.open_step[a]),
@@ -336,6 +342,8 @@ class DecisionLog:
                "composite": comp}
         if comp is not None and getattr(call, "call", None) is not None:
             row["call"] = call.call
+        if getattr(call, "block", None) is not None:
+            row["block"] = call.block
         row.update({"runs": runs, "params": params, "t0": round(float(self.open_t0[a]), 3), "t": round(w.time, 3),
                     "duration": round(float(w.time - self.open_t0[a]), 3), "status": status,
                     "delta": {k: round(v - start[k], 4) for k, v in end.items()

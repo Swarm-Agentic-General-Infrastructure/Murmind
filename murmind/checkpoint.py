@@ -508,7 +508,7 @@ def _call_dict(c) -> dict:
 
     d = {"skill": c.skill, "args": c.args, "timeout": c.timeout, "on_timeout": getattr(c, "on_timeout", None),
          "step": isinstance(c, _Step)}
-    for k in ("units", "call"):  # steps of nested composites, and the composite call a logged step belongs to
+    for k in ("units", "call", "block"):  # steps of nested composites, the composite call a logged step belongs to, a gene's block
         if getattr(c, k, None) is not None:
             d[k] = c.__dict__[k]
     return d
@@ -523,6 +523,8 @@ def _call_obj(d: dict):
         c.units = tuple(tuple(u) for u in d["units"])
     if d.get("call") is not None:
         c.call = d["call"]
+    if d.get("block") is not None:
+        c.block = d["block"]
     return c
 
 
@@ -634,6 +636,8 @@ def cognition_state(cog, in_flight: str = "error") -> dict:
     if cog.units or cog.cut or cog.skipped:  # nested composite steps of running plans
         d["units"] = {"held": {a: [[u, *v] for u, v in h.items()] for a, h in cog.units.items()}, "cut": cog.cut,
                       "skipped": cog.skipped}
+    if getattr(cog, "genes", None) is not None and (cog.genes.stack or cog.genes.cond.keys):  # genes running (murmind.genes)
+        d["genes"] = cog.genes.save_state()
     ch = cog.channel
     if ch is not None:
         if not hasattr(ch, "state_dict"):
@@ -687,6 +691,11 @@ def load_cognition_state(cog, d: dict) -> None:
     pb = d.get("playbooks") or {}
     cog.offered_playbooks = {int(a): list(v) for a, v in pb.get("offered", {}).items()}
     cog.read = {int(a): dict(v) for a, v in pb.get("read", {}).items()}
+    if d.get("genes") is not None:
+        from murmind.genes import Runner
+
+        cog.genes = Runner(cog)
+        cog.genes.load_state(d["genes"])
     un = d.get("units") or {}
     cog.units = {int(a): {int(u): [float(t), on] for u, t, on in h} for a, h in un.get("held", {}).items()}
     cog.cut = {int(a): int(u) for a, u in un.get("cut", {}).items()}

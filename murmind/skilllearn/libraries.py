@@ -104,7 +104,7 @@ def leaf_skills(name: str, depth: int = 0) -> list[str]:
         return [name]
     if depth >= skillkit.MAX_DEPTH:
         return []
-    return [x for st in sk.steps for x in leaf_skills(st.skill, depth + 1)]
+    return [x for st in sk.steps for k in st.skills() for x in leaf_skills(k, depth + 1)]
 
 
 def short_namer(max_len: int = 48):
@@ -238,7 +238,7 @@ def _depth(names) -> int:
         s = skillkit.REGISTRY.get(n) or next((x for x in skillkit.REGISTRY.values() if x.tool == n), None)
         if not isinstance(s, skillkit.Composite) or n in seen:
             return 0
-        return 1 + max((d(st.skill, seen + (n,)) for st in s.steps), default=0)
+        return 1 + max((d(k, seen + (n,)) for st in s.steps for k in st.skills()), default=0)
 
     return 1 + max(d(n) for n in names)
 
@@ -271,6 +271,8 @@ def _key(p: SkillProposal) -> str:
     d = dict(p.definition)
     if p.kind == "playbook":
         d = {"instructions": d.get("instructions", "")}
+    elif p.kind == "composite" and any(isinstance(s, dict) and "inno" in s for s in d.get("steps") or []):
+        d["steps"] = [{k: v for k, v in s.items() if k != "inno"} for s in d["steps"]]  # lineage is not content
     return json.dumps([p.kind, d], sort_keys=True, default=str)
 
 
@@ -296,6 +298,8 @@ class SkillLibraries:
         self.max_name, self.success, self.auto_prune = max_name, success, prune
         self.rng = np.random.default_rng(seed)
         self.libs: list[list[str]] = [list(initial or []) for _ in range(n)]
+        # alleles: per agent, the values of a held gene's parameters that differ from the gene's defaults
+        self.alleles: list[dict[str, dict]] = [{} for _ in range(n)]
         self.idle: list[dict] = [dict.fromkeys(lib, 0) for lib in self.libs]
         self.lineage: list[list[Evidence]] = [[] for _ in range(n)]  # recent generations of the lineage's own evidence
         self.pool: dict[str, dict] = {}  # learned skills registered by these libraries: name -> record
@@ -343,7 +347,40 @@ class SkillLibraries:
             self.value.entered(agent, name)
         return True
 
+    def allele(self, agent: int, name: str) -> dict:
+        """The agent's values of a gene's parameters (those it sets; the others are the gene's defaults)."""
+        return dict(self.alleles[agent].get(name) or {})
+
+    def set_allele(self, agent: int, name: str, values: dict) -> dict:
+        """Set an agent's values of parameters of a gene it holds, clipped to their ranges (integers rounded); values
+        equal to the defaults are dropped. Returns the allele."""
+        c = skillkit.get(name)
+        if not isinstance(c, skillkit.Composite):
+            raise skillkit.SkillError(f"'{name}' is not a composite: only a gene's parameters have alleles")
+        if name not in self.libs[agent]:
+            raise skillkit.SkillError(f"agent {agent} does not hold '{name}'")
+        out = dict(self.alleles[agent].get(name) or {})
+        for k, v in values.items():
+            p = c.params.get(k)
+            if p is None or p.kind in ("neighbor", "object"):
+                raise skillkit.SkillError(f"gene '{name}' has no numeric parameter '{k}'")
+            lo = p.low if isinstance(p.low, (int, float)) else -np.inf
+            hi = p.high if isinstance(p.high, (int, float)) else np.inf
+            v = float(np.clip(float(v), lo, hi))
+            if p.integer:
+                v = int(round(v))
+            if isinstance(p.default, (int, float)) and abs(v - p.default) < 1e-9:
+                out.pop(k, None)
+            else:
+                out[k] = v
+        if out:
+            self.alleles[agent][name] = out
+        else:
+            self.alleles[agent].pop(name, None)
+        return dict(out)
+
     def remove(self, agent: int, name: str) -> None:
+        self.alleles[agent].pop(name, None)
         if name in self.libs[agent]:
             self.libs[agent].remove(name)
         self.idle[agent].pop(name, None)
@@ -440,7 +477,7 @@ class SkillLibraries:
             out.add(s)
             c = skillkit.REGISTRY.get(s)
             if isinstance(c, skillkit.Composite):
-                stack += [st.skill for st in c.steps if st.skill in self.pool]
+                stack += [k for st in c.steps for k in st.skills() if k in self.pool]
         return out
 
     def prune(self) -> list[str]:
@@ -467,8 +504,9 @@ class SkillLibraries:
         libs = [list(self.libs[p]) for p in parents]
         idle = [dict(self.idle[p]) for p in parents]
         lin = [list(self.lineage[p]) for p in parents]
-        for c, lib, i, e in zip(children.tolist(), libs, idle, lin):
-            self.libs[c], self.idle[c], self.lineage[c] = lib, i, e
+        al = [{g: dict(v) for g, v in self.alleles[p].items()} for p in parents]
+        for c, lib, i, e, x in zip(children.tolist(), libs, idle, lin, al):
+            self.libs[c], self.idle[c], self.lineage[c], self.alleles[c] = lib, i, e, x
         if self.value is not None:
             self.value.inherit(children, parents)
 
@@ -585,6 +623,7 @@ class SkillLibraries:
                 "pruned": self._pruned, "rng": self.rng.bit_generator.state,
                 "operators": [op.state_dict() if hasattr(op, "state_dict") else None for op in self.operators],
                 **({"transfers": self.transfers} if self.transfers is not None else {}),
+                **({"alleles": self.alleles} if any(self.alleles) else {}),
                 **({"value": self.value.state_dict()} if self.value is not None else {})}
 
     def load_state_dict(self, d: dict) -> None:
@@ -592,6 +631,8 @@ class SkillLibraries:
             raise ValueError(f"the saved libraries have {d['n']} slots, these {self.n}")
         table = [Evidence.from_dict(e) for e in d["evidence"]]
         self.libs = [list(lib) for lib in d["libs"]]
+        self.alleles = [{g: dict(v) for g, v in a.items()} for a in d["alleles"]] if "alleles" in d else \
+            [{} for _ in range(self.n)]
         self.idle = [dict(i) for i in d["idle"]]
         self.lineage = [[table[k] for k in row] for row in d["lineage"]]
         self.pool = {k: dict(v) for k, v in d["pool"].items()}

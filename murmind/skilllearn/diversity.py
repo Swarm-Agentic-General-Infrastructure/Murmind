@@ -85,19 +85,34 @@ class Fingerprints:
 
     def _step(self, s: dict, depth: int) -> tuple[str, list[str]]:
         sub = self.skill(s["skill"], depth + 1)
-        canon = {k: v for k, v in s.items() if k != "skill" and v not in (None, {}, [])}
+        canon = {k: v for k, v in s.items() if k not in ("skill", "inno") and v not in (None, {}, [])}
         if canon.get("on_timeout") == "wake":
             canon.pop("on_timeout")
-        return _h(["step", sub, canon]), list(self._blocks.get(_resolve(s["skill"]), []))
+        if canon.get("repeat") == 1:
+            canon.pop("repeat")
+        if canon.get("on_fail") == "fail":
+            canon.pop("on_fail")
+        inner = list(self._blocks.get(_resolve(s["skill"]), []))
+        if canon.get("alts"):
+            alts = []
+            for a in canon["alts"]:
+                alts.append({**{k: v for k, v in a.items() if v not in (None, {}, [])}, "skill": self.skill(a["skill"], depth + 1)})
+                inner += list(self._blocks.get(_resolve(a["skill"]), []))
+            canon["alts"] = alts
+        for k in ("when", "unless", "until"):
+            if k in canon:
+                canon[k] = sorted(canon[k])
+        return _h(["step", sub, canon]), inner
 
     def blocks(self, name: str) -> list[str]:
         """The block fingerprints of a skill: its steps and, for composites it runs, theirs (with repeats)."""
         self.skill(name)
         return self._blocks[_resolve(name)]
 
-    def library(self, lib) -> str:
-        """A library's genotype: the hash of its skills' content fingerprints (the order does not count)."""
-        return _h(sorted(self.skill(s) for s in set(lib)))
+    def library(self, lib, alleles: dict | None = None) -> str:
+        """A library's genotype: the hash of its skills' content fingerprints and alleles (the order does not count)."""
+        al = alleles or {}
+        return _h(sorted([self.skill(s), sorted((al.get(s) or {}).items())] for s in set(lib)))
 
 
 def content_fingerprint(name: str, libs=None) -> str:
@@ -152,6 +167,28 @@ def _leaf_counts(usage: dict, fps: Fingerprints) -> Counter:
     return out
 
 
+def _allele_spread(lists, alleles, ids) -> float:
+    """Mean coefficient of variation of a gene's parameter values across the agents that hold it (genes held by two
+    or more, numeric parameters with a nonzero mean)."""
+    cvs = []
+    holders: dict[str, list[int]] = {}
+    for a in ids:
+        for g in lists[a]:
+            holders.setdefault(g, []).append(a)
+    for g, hs in holders.items():
+        c = skillkit.REGISTRY.get(g)
+        if len(hs) < 2 or not isinstance(c, skillkit.Composite):
+            continue
+        for k, p in c.params.items():
+            if not isinstance(p.default, (int, float)):
+                continue
+            v = np.array([(alleles[a].get(g) or {}).get(k, p.default) for a in hs], float)
+            m = abs(v.mean())
+            if m > 1e-12:
+                cvs.append(v.std() / m)
+    return round(float(np.mean(cvs)), 6) if cvs else 0.0
+
+
 def diversity(libs, alive=None, usage=None, pairs: int = 2000, seed: int | None = None) -> dict:
     """Diversity of a population's skill libraries and skill use.
 
@@ -163,7 +200,8 @@ def diversity(libs, alive=None, usage=None, pairs: int = 2000, seed: int | None 
     Returns {"agents", "genotypes" (distinct libraries by content), "genotype_entropy", "effective_genotypes" (exp of
     the entropy), "largest_genotype" (share of agents holding the most common library), "genes" (distinct learned
     skills by content), "blocks" (distinct blocks), "block_distance" (mean Jaccard distance between two agents'
-    block multisets), "pairs"}, and with usage {"use_entropy" (mean entropy of an agent's calls per primitive),
+    block multisets), "pairs", "allele_spread" (mean coefficient of variation of a gene's parameter values among its
+    holders, from SkillLibraries.alleles)}, and with usage {"use_entropy" (mean entropy of an agent's calls per primitive),
     "dol" (division of labour over agents x primitives, see `division_of_labour`), "primitives" (calls per primitive)}.
     """
     pool = libs if not isinstance(libs, list) else None
@@ -171,7 +209,8 @@ def diversity(libs, alive=None, usage=None, pairs: int = 2000, seed: int | None 
     n = len(lists)
     ids = np.arange(n) if alive is None else np.flatnonzero(np.asarray(alive, bool))
     fps = Fingerprints(pool)
-    geno = [fps.library(lists[a]) for a in ids]
+    alleles = getattr(pool, "alleles", None)
+    geno = [fps.library(lists[a], alleles[a] if alleles else None) for a in ids]
     bags = [Counter(b for s in lists[a] for b in [fps.skill(s)] + fps.blocks(s)) for a in ids]
     gc = Counter(geno)
     h = _entropy(list(gc.values()))
@@ -195,6 +234,7 @@ def diversity(libs, alive=None, usage=None, pairs: int = 2000, seed: int | None 
         out["pairs"] = len(pr)
     else:
         out["block_distance"], out["pairs"] = 0.0, 0
+    out["allele_spread"] = _allele_spread(lists, alleles, ids) if alleles and any(alleles[a] for a in ids) else 0.0
     if usage is None and pool is not None:
         usage = []
         for a in range(n):

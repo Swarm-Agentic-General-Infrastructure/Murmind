@@ -185,14 +185,64 @@ class SkillSpec:
 
 @dataclass
 class Step:
-    """One call of a composite skill. Args may refer to the composite's parameters as "$name".
+    """One block of a composite skill. Args may refer to the composite's parameters as "$name".
     The step ends when its skill is done; on timeout it moves on ("next") or wakes the controller ("wake"). When the
-    skill is a composite, the step ends when its last step does, and the timeout bounds all of its steps."""
+    skill is a composite, the step ends when its last step does, and the timeout bounds all of its steps.
+
+    Optional fields make the block a gene with regulation (a composite that uses any of them is structured and runs
+    in the block interpreter, murmind.genes; see the module text there):
+        when / unless  conditions (murmind.conditions) that must all hold / none hold for the skill to run
+        alts           further alternatives tried in order when one is held back or fails: [{"skill", "args",
+                       "when", "unless"}] (a fallback inside the block)
+        repeat         runs of the block, at most (an int or "$param")
+        until          conditions that end the block whenever they hold: "cond" (done), "cond -> fail", "cond -> wake"
+        on_fail        what a failed block does: "fail" (the composite fails), "next" (go on), "wake" (stop, wake)
+        inno           innovation number: the block's lineage, kept through edits of its conditions and parameters
+    """
 
     skill: str
     args: dict = field(default_factory=dict)
     timeout: float | None = None
     on_timeout: str = "wake"
+    when: list = field(default_factory=list)
+    unless: list = field(default_factory=list)
+    alts: list = field(default_factory=list)
+    repeat: int | str = 1
+    until: list = field(default_factory=list)
+    on_fail: str = "fail"
+    inno: int | None = None
+
+    @property
+    def structured(self) -> bool:
+        """Whether the block uses any field beyond (skill, args, timeout, on_timeout)."""
+        return bool(self.when or self.unless or self.alts or self.until) or self.repeat != 1 or self.on_fail != "fail"
+
+    def options(self) -> list[dict]:
+        """The block's alternatives in order: [{"skill", "args", "when", "unless"}], the step's own first."""
+        return [{"skill": self.skill, "args": self.args, "when": list(self.when), "unless": list(self.unless)}] + \
+            [{"skill": a["skill"], "args": dict(a.get("args") or {}), "when": list(a.get("when") or []),
+              "unless": list(a.get("unless") or [])} for a in self.alts]
+
+    def skills(self) -> list[str]:
+        """The skills the block may run (its own and its alternatives')."""
+        return [self.skill] + [a["skill"] for a in self.alts]
+
+    def to_dict(self) -> dict:
+        """(skill, args, timeout, on_timeout) as before, plus the optional fields that differ from their defaults."""
+        d = {"skill": self.skill, "args": self.args, "timeout": self.timeout, "on_timeout": self.on_timeout}
+        for k, dflt in STEP_EXTRAS.items():
+            v = getattr(self, k)
+            if v != dflt:
+                d[k] = v
+        return d
+
+
+STEP_EXTRAS = {"when": [], "unless": [], "alts": [], "repeat": 1, "until": [], "on_fail": "fail", "inno": None}
+ON_FAIL = ("fail", "next", "wake")
+MAX_BLOCKS = 16  # blocks of a structured composite
+MAX_ALTS = 4  # alternatives of a block (its own skill included)
+MAX_CONDS = 3  # conditions per when / unless / until list
+MAX_REPEAT = 16
 
 
 @dataclass
@@ -315,14 +365,20 @@ def preset(name: str, base: str | SkillSpec, values: dict, description: str = ""
 
 def composite(name: str, steps: list[Step | dict], params: dict | None = None, description: str = "",
               tool: str | None | bool = True, meta: dict | None = None) -> Composite:
-    """Register a skill made of a sequence of skill calls (declarative; no compilation)."""
+    """Register a skill made of a sequence of skill calls (declarative; no compilation). Blocks may carry conditions,
+    alternatives and repeats (see Step); such a composite is checked by murmind.genes.check_blocks."""
     st = [s if isinstance(s, Step) else Step(**s) for s in steps]
     for s in st:
         assert s.on_timeout in ("wake", "next"), f"on_timeout must be 'wake' or 'next', got {s.on_timeout!r}"
-        get(s.skill)
+        for k in s.skills():
+            get(k)
+    ps = {k: _param(v) for k, v in (params or {}).items()}
+    if any(s.structured for s in st):
+        from murmind.genes import check_blocks
+
+        check_blocks(st, ps)
     _check_nesting(name, st)
-    c = Composite(name, st, {k: _param(v) for k, v in (params or {}).items()}, description,
-                  name if tool is True else (tool or None), dict(meta or {}))
+    c = Composite(name, st, ps, description, name if tool is True else (tool or None), dict(meta or {}))
     _add(c)
     return c
 
@@ -335,11 +391,11 @@ def _sub(s: Step):
 def _check_nesting(name: str, steps: list[Step]) -> None:
     """A composite named `name` with these steps may not reach itself, nor nest deeper than MAX_DEPTH."""
     def walk(st, path):
-        for s in st:
-            if s.skill == name:
+        for s, k in [(s, k) for s in st for k in s.skills()]:
+            if k == name:
                 raise SkillError(f"composite '{name}' would reach itself: {' -> '.join(path + [name])}")
             try:
-                sub = _sub(s)
+                sub = get(k)
             except SkillError:  # a step of a sub-composite whose skill was removed (unregister with force)
                 continue
             if not isinstance(sub, Composite):
@@ -362,7 +418,7 @@ def dependents(name: str) -> list[str]:
         grew = False
         for c in REGISTRY.values():
             if isinstance(c, Composite) and c.name not in out and c.name != name \
-                    and any(st.skill in keys for st in c.steps):
+                    and any(k in keys for st in c.steps for k in st.skills()):
                 out.append(c.name)
                 keys |= {c.name} | ({c.tool} if c.tool else set())
                 grew = True
@@ -650,8 +706,7 @@ def with_steps(names: list[str]) -> list[str]:
     out = list(names)
 
     def leaves(c: Composite, depth: int) -> None:
-        for st in c.steps:
-            sub = get(st.skill)
+        for sub in [get(k) for st in c.steps for k in st.skills()]:
             if isinstance(sub, Composite):
                 if depth >= MAX_DEPTH:
                     raise SkillError(f"composite '{c.name}' nests more than {MAX_DEPTH} levels")
@@ -772,7 +827,7 @@ def to_dict(name: str) -> dict:
     s = REGISTRY[name]
     if isinstance(s, Composite):
         return {"kind": "composite", "name": s.name, "description": s.description, "tool": s.tool, "meta": s.meta,
-                "params": {k: _p_dict(p) for k, p in s.params.items()}, "steps": [st.__dict__ for st in s.steps]}
+                "params": {k: _p_dict(p) for k, p in s.params.items()}, "steps": [st.to_dict() for st in s.steps]}
     if s.learned is not None:
         return {"kind": "learned", "name": s.name, "description": s.description, "tool": s.tool, "meta": s.meta,
                 "params": {k: _p_dict(p) for k, p in s.params.items()}, **s.learned.to_dict()}
