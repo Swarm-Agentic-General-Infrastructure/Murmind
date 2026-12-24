@@ -29,12 +29,27 @@ tool-call answer becomes an assistant message with `tool_calls`. `images` (when 
 records.DecisionLog(images="inline" | "files")) lists the images in order, as data URLs or file paths,
 and the last user message gets one {"type": "image"} part per image after its text, the multimodal
 format of TRL (cast the column with datasets.Image, or `load_images(row["images"])`).
+
+Labels from later events: `label(recs, events, window)` marks each decision with whether the same
+agent produced a matching event (e.g. a delivery, from a JSON lines stream) within `window` seconds
+after it, and the delay. The label is kept under `later` and in each row's meta; the selection rule
+stays the user's:
+
+    recs = label(load("decisions.jsonl"), "deliveries.jsonl", window=60.0)
+    write_jsonl(sft(recs, keep=lambda r: valid(r) and r["later"]["hit"]), "sft.jsonl")
+    write_jsonl(preferences(recs, score=hit_score, key=situation), "pairs.jsonl")
+
+    python -m murmind.dataset sft decisions.jsonl --events deliveries.jsonl --event-window 60 --keep hit --out sft.jsonl
+
+`Later` is the same rule as an outcome signal while a run goes on: events are added as they
+happen, and a decision's label is None until `window` seconds after it have passed.
 """
 
 from __future__ import annotations
 
 import argparse
 import base64
+import bisect
 import json
 import os
 from typing import Callable, Iterable
@@ -177,7 +192,86 @@ def _inputs(r: dict) -> dict:
 
 
 def _meta(r: dict) -> dict:
-    return {k: r.get(k) for k in ("id", "agent", "t", "model", "version", "controller")}
+    m = {k: r.get(k) for k in ("id", "agent", "t", "model", "version", "controller")}
+    if "later" in r:
+        m["later"] = r["later"]
+    return m
+
+
+# ---- labels from later events ----------------------------------------------------------------------
+def read_events(src) -> list[dict]:
+    """Events from a JSON lines file (or several), or an iterable of dicts."""
+    if isinstance(src, (str, os.PathLike)):
+        src = [src]
+    out = []
+    for x in src:
+        if isinstance(x, dict):
+            out.append(x)
+            continue
+        with open(x) as f:
+            out += [json.loads(line) for line in f if line.strip()]
+    return out
+
+
+class Later:
+    """Whether an agent produced a matching event within `window` seconds after a decision (strictly after it, at most
+    `window` later). Events are dicts with the agent under `agent` and the time under `time`; `match(event)` picks the
+    ones that count (default: all). `horizon`: the time up to which events are known (default: the latest event);
+    a decision whose window reaches past it has no label yet (None)."""
+
+    def __init__(self, events=(), window: float = 60.0, match: Callable[[dict], bool] | None = None,
+                 agent: str = "agent", time: str = "t", horizon: float | None = None):
+        self.window, self.match, self.agent_key, self.time_key = float(window), match, agent, time
+        self.times: dict = {}
+        self.horizon = -float("inf")
+        self.add(read_events(events), horizon)
+
+    def add(self, events, horizon: float | None = None) -> None:
+        """More events; `horizon`: events are known up to this time."""
+        for e in events:
+            if self.match is not None and not self.match(e):
+                continue
+            t = float(e[self.time_key])
+            bisect.insort(self.times.setdefault(e[self.agent_key], []), t)
+            self.horizon = max(self.horizon, t)
+        if horizon is not None:
+            self.horizon = max(self.horizon, float(horizon))
+
+    def delay(self, r: dict) -> float | None:
+        """Seconds from the decision to the agent's first matching event in the window, None if there is none."""
+        ts = self.times.get(r["agent"], ())
+        t = float(r["t"])
+        k = bisect.bisect_right(ts, t)
+        return ts[k] - t if k < len(ts) and ts[k] <= t + self.window else None
+
+    def __call__(self, r: dict) -> bool | None:
+        if self.delay(r) is not None:
+            return True
+        return None if float(r["t"]) + self.window > self.horizon else False
+
+    def label(self, r: dict) -> dict:
+        d = self.delay(r)
+        hit = True if d is not None else (None if float(r["t"]) + self.window > self.horizon else False)
+        return {"hit": hit, "delay": None if d is None else round(d, 4), "window": self.window}
+
+
+def label(recs: Iterable[dict], events, window: float = 60.0, match: Callable[[dict], bool] | None = None,
+          agent: str = "agent", time: str = "t", horizon: float | None = None, key: str = "later") -> list[dict]:
+    """Label decisions (from `load` / `join`) by later events of the same agent (see Later): r[key] = {"hit", "delay",
+    "window"}, in place; hit is None where the window reaches past the known events. Returns the records."""
+    lab = Later(events, window, match, agent, time, horizon)
+    recs = list(recs)
+    for r in recs:
+        if r.get("agent") is not None and r.get("t") is not None:
+            r[key] = lab.label(r)
+    return recs
+
+
+def hit_score(r: dict) -> float:
+    """1 for a decision labeled hit, 0 for one labeled not, -1 for an invalid answer (preferences(score=...))."""
+    if r.get("error") is not None:
+        return -1.0
+    return float(bool((r.get("later") or {}).get("hit")))
 
 
 def sft(recs: Iterable[dict], keep: Callable[[dict], bool] = valid, target: str = "answer") -> list[dict]:
@@ -320,7 +414,12 @@ def trl(rows: Iterable[dict]) -> list[dict]:
     return out
 
 
-KEEP = {"all": is_model, "valid": valid, "succeeded": succeeded}
+def hit(r: dict) -> bool:
+    """Valid, and labeled hit by `label`."""
+    return valid(r) and bool((r.get("later") or {}).get("hit"))
+
+
+KEEP = {"all": is_model, "valid": valid, "succeeded": succeeded, "hit": hit}
 
 
 def main() -> None:
@@ -333,14 +432,22 @@ def main() -> None:
     ap.add_argument("--same-prompt", action="store_true", help="preferences: also pair answers to identical prompts")
     ap.add_argument("--top", type=float, default=None, help="trajectories: keep the best (count, or fraction if < 1)")
     ap.add_argument("--window", type=float, default=None, help="trajectories: split into windows of this many seconds")
+    ap.add_argument("--events", nargs="+", default=None,
+                    help="JSON lines of later events (agent, t): label each decision by them (--keep hit)")
+    ap.add_argument("--event-window", type=float, default=60.0, help="--events: seconds after a decision")
     ap.add_argument("--format", choices=["murmind", "trl"], default="murmind",
                     help="trl: prompt / completion (SFT) or prompt / chosen / rejected (preferences) chat columns")
     a = ap.parse_args()
     recs = load(a.log)
+    if a.events:
+        recs = label(recs, a.events, a.event_window)
+    elif a.keep == "hit":
+        ap.error("--keep hit needs --events")
     if a.kind == "sft":
         rows = sft(recs, KEEP[a.keep], a.target)
     elif a.kind == "preferences":
-        rows = preferences(recs, key=(lambda r: json.dumps(model_input(r))) if a.same_prompt else None)
+        rows = preferences(recs, score=hit_score if a.events else default_score,
+                           key=(lambda r: json.dumps(model_input(r))) if a.same_prompt else None)
     else:
         rows = trajectories(recs, top=a.top, window=a.window)
     if a.format == "trl":
