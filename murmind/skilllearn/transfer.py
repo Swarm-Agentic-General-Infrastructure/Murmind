@@ -329,6 +329,7 @@ class SkillTransfer:
     def receive(self, now: float, alive: np.ndarray) -> list:
         """Arrived skill messages: the acceptance rule decides, an accepted skill joins the receiver's library."""
         out = []
+        self.alive = alive  # for acceptance rules that look at the living population (maintain.Rare)
         for m in self.channel.take_skills():
             r, msg = int(m.to), m.skill
             name, status, rebuilt = msg.get("skill"), None, False

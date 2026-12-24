@@ -256,7 +256,7 @@ class Forget:
 
     def __call__(self, libs: "SkillLibraries", agent: int, rng: np.random.Generator) -> list[dict]:
         out = []
-        for s in [s for s in libs.libs[agent] if libs.idle[agent].get(s, 0) >= self.after]:
+        for s in [s for s in libs.libs[agent] if libs.idle[agent].get(s, 0) >= self.after and not libs.protected(s)]:
             libs.remove(agent, s)
             out.append({"op": self.name, "agent": agent, "removed": s})
         return out
@@ -317,6 +317,13 @@ class SkillLibraries:
         self._pruned: list[str] = []
         self.transfers: list | None = None  # transfer events since the last record() (a SkillTransfer sets it to [])
         self.value = None  # a murmind.skilllearn.value.SkillValue sets itself here
+        # diversity maintenance (murmind.skilllearn.maintain), all off by default
+        self.mutation_scale: np.ndarray | None = None  # per-agent factor of mutation rates (SelfAdapt)
+        self.protect = 0  # records (generations or windows) a new skill is kept from forgetting and eviction
+        self.windows = 0  # record() calls so far
+        self._born_at: dict[str, int] = {}  # skill -> windows at its birth (while protect > 0)
+        self.species: np.ndarray | None = None  # species per agent at the last SharedFitness selection
+        self.archive = None  # a maintain.Archive keeps its elites' skills registered
         self._log = open(log_path, "w") if log_path else None
         self._tree = open(tree_path, "w") if tree_path else None
         for name in initial or []:
@@ -341,9 +348,9 @@ class SkillLibraries:
         lib = self.libs[agent]
         if name in lib or name in self.base:
             return False
-        if len(lib) >= self.max_skills:  # the one unused longest goes (the oldest among ties)
+        if len(lib) >= self.max_skills:  # the one unused longest goes (the oldest among ties), protected ones last
             idle = self.idle[agent]
-            worst = lib[max(range(len(lib)), key=lambda k: (idle.get(lib[k], 0), -k))]
+            worst = lib[max(range(len(lib)), key=lambda k: (not self.protected(lib[k]), idle.get(lib[k], 0), -k))]
             self.remove(agent, worst)
             self.events.append({"op": "evict", "agent": agent, "removed": worst})
         lib.append(name)
@@ -383,6 +390,10 @@ class SkillLibraries:
         else:
             self.alleles[agent].pop(name, None)
         return dict(out)
+
+    def protected(self, name: str) -> bool:
+        """A skill younger than `protect` records (a new structure gets time before it can be judged)."""
+        return self.protect > 0 and self.windows - self._born_at.get(name, -self.protect) < self.protect
 
     def remove(self, agent: int, name: str) -> None:
         self.alleles[agent].pop(name, None)
@@ -467,6 +478,8 @@ class SkillLibraries:
             rec["registered_before"] = True
         self.pool[name] = rec
         self._born.append(name)
+        if self.protect > 0:
+            self._born_at[name] = self.windows
         if self._tree:
             self._tree.write(json.dumps(rec, default=str) + "\n")
             self._tree.flush()
@@ -474,7 +487,7 @@ class SkillLibraries:
     def held(self) -> set:
         """Learned skills some library holds, and every learned skill those run (through every level)."""
         out = set()
-        stack = [s for lib in self.libs for s in lib]
+        stack = [s for lib in self.libs for s in lib] + (sorted(self.archive.held()) if self.archive is not None else [])
         while stack:
             s = stack.pop()
             if s in out:
@@ -512,6 +525,8 @@ class SkillLibraries:
         al = [{g: dict(v) for g, v in self.alleles[p].items()} for p in parents]
         for c, lib, i, e, x in zip(children.tolist(), libs, idle, lin, al):
             self.libs[c], self.idle[c], self.lineage[c], self.alleles[c] = lib, i, e, x
+        if self.mutation_scale is not None:
+            self.mutation_scale[children] = self.mutation_scale[parents]
         if self.value is not None:
             self.value.inherit(children, parents)
 
@@ -577,6 +592,11 @@ class SkillLibraries:
             from murmind.skilllearn.diversity import diversity
 
             row["diversity"] = diversity(self, alive)
+        if self.species is not None or self.mutation_scale is not None or self.archive is not None:
+            from murmind.skilllearn.maintain import maintenance_record
+
+            row["maintenance"] = maintenance_record(self, alive)
+        self.windows += 1
         if self._log:
             self._log.write(json.dumps(row, default=float) + "\n")
             self._log.flush()
@@ -630,7 +650,17 @@ class SkillLibraries:
                 **({"transfers": self.transfers} if self.transfers is not None else {}),
                 **({"alleles": self.alleles} if any(self.alleles) else {}),
                 **({"genes": {"inno": self.inno, "edits": self.edits}} if self.inno or self.edits else {}),
-                **({"value": self.value.state_dict()} if self.value is not None else {})}
+                **({"value": self.value.state_dict()} if self.value is not None else {}),
+                **({"maintain": self._maintain_state()} if self._maintained() else {})}
+
+    def _maintained(self) -> bool:
+        return self.mutation_scale is not None or self.protect > 0 or self.species is not None or self.archive is not None
+
+    def _maintain_state(self) -> dict:
+        return {"mutation_scale": None if self.mutation_scale is None else self.mutation_scale.tolist(),
+                "protect": self.protect, "windows": self.windows, "born_at": dict(self._born_at),
+                "species": None if self.species is None else self.species.tolist(),
+                "archive": None if self.archive is None else self.archive.state_dict()}
 
     def load_state_dict(self, d: dict) -> None:
         if int(d["n"]) != self.n:
@@ -658,6 +688,13 @@ class SkillLibraries:
                 op.load_state_dict(s)
         if "value" in d and self.value is not None:
             self.value.load_state_dict(d["value"])
+        m = d.get("maintain")
+        if m is not None:
+            self.mutation_scale = None if m["mutation_scale"] is None else np.asarray(m["mutation_scale"], float)
+            self.protect, self.windows, self._born_at = int(m["protect"]), int(m["windows"]), dict(m["born_at"])
+            self.species = None if m["species"] is None else np.asarray(m["species"], int)
+            if m["archive"] is not None and self.archive is not None:
+                self.archive.load_state_dict(m["archive"])
 
     def close(self) -> None:
         for f in (self._log, self._tree):

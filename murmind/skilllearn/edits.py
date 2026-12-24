@@ -293,7 +293,8 @@ class Edit:
         return None
 
     def __call__(self, libs, agent: int, rng) -> list[dict]:
-        if rng.random() >= self.p:
+        scale = getattr(libs, "mutation_scale", None)  # per-agent factors, if the libraries keep them
+        if rng.random() >= self.p * (float(scale[agent]) if scale is not None else 1.0):
             return []
         own = genes_of(libs, agent)
         if not own:

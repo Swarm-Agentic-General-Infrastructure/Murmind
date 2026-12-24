@@ -227,7 +227,7 @@ class SkillValue:
         for a in ids:
             if alive is not None and not alive[a]:
                 continue
-            for s in [s for s in self.libs.libs[a] if self.worse(a, s)]:
+            for s in [s for s in self.libs.libs[a] if self.worse(a, s) and not self.libs.protected(s)]:
                 v = self.of(a, s)
                 self.libs.remove(a, s)
                 out.append({"op": "value_forget", "agent": int(a), "removed": s, "rate": round(v["rate"], 4),

@@ -22,6 +22,9 @@ user's choice, and the summarizers here are defaults and examples.
     edits        genetic operators on the blocks of genes (murmind.genes): Edit (insert, delete, conditions,
                  repeats, alternatives), Mutate (alleles), Crossover (at a homologous block), Extract (a shared
                  part becomes its own gene), Revise (a model edits a gene that does worse than its reference)
+    maintain     keeping libraries diverse (all off by default): SelfAdapt (inherited mutation scales),
+                 SharedFitness (species, fitness sharing), libs.protect (new skills kept a while), Rare (accept
+                 rare skills), Archive and FromArchive (MAP-Elites)
     value        SkillValue: calls and hits of learned skills per origin, shared by inherited and transferred
                  copies; forgetting below a reference (ValueForget), transfer by value (ValueAtLeast)
     adapters     LibraryAdapters: model adapters (e.g. LoRA) bound to library versions (fingerprints or labels);
@@ -86,6 +89,7 @@ from murmind.skilllearn.evidence import (Evidence, GenomeSet, Step, Trace, Usage
 from murmind.skilllearn.libraries import (Chain, Forget, SkillLibraries, Summarize, Tournament, Truncation, leaf_skills,
                                           preset_namer, short_namer)
 from murmind.skilllearn.library import Entry, SkillLibrary, default_retirement
+from murmind.skilllearn.maintain import Archive, FromArchive, Rare, SelfAdapt, SharedFitness, species
 from murmind.skilllearn.proposals import (KINDS, LOCALITY_PATTERNS, Check, PlaybookRules, SkillProposal, locality_flags,
                                           provenance, text_similarity, validate)
 from murmind.skilllearn.retrieval import SceneRetriever, default_score, scene_similarity
@@ -96,7 +100,7 @@ from murmind.skilllearn.transfer import (HigherScore, LeastRecentlyUsed, ModelSh
                                          SkillTransfer)
 from murmind.skilllearn.value import SkillValue, ValueAtLeast, ValueForget, first_skill
 
-__all__ = ["Crossover", "Edit", "EditError", "Extract", "Mutate", "Revise", "apply_edit", "crossover", "definition",
+__all__ = ["Archive", "FromArchive", "Rare", "SelfAdapt", "SharedFitness", "species", "Crossover", "Edit", "EditError", "Extract", "Mutate", "Revise", "apply_edit", "crossover", "definition",
            "homology", "ABResult", "Arm", "BetterThanBaseline", "Chain", "Check", "Fingerprints", "content_fingerprint", "diversity",
            "division_of_labour", "Entry", "Evidence", "Forget", "GenomeSet",
            "HigherScore", "KINDS", "LeastRecentlyUsed", "LibraryAdapters", "ModelShares", "Periodic", "Probability", "SkillTransfer", "SkillValue", "ValueAtLeast", "ValueForget",
