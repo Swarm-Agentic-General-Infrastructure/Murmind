@@ -30,6 +30,8 @@ and any callable `op(libs, agent, rng) -> [event dicts]` can be added:
     Chain      a composite of two skills the lineage already has, in an order it used them (nested
                composites: SequenceMiner treats a composite call as one unit)
     Forget     drops learned skills the lineage has not called for `after` generations
+    ValueForget  drops learned skills whose observed hit rate is below that of their reference
+               (murmind.skilllearn.value.SkillValue)
 
 Proposals are registered once, globally (skillkit's registry is global), and are offered only to
 the agents whose library holds them. A proposal with the same definition as a registered skill
@@ -301,6 +303,7 @@ class SkillLibraries:
         self._born: list[str] = []
         self._pruned: list[str] = []
         self.transfers: list | None = None  # transfer events since the last record() (a SkillTransfer sets it to [])
+        self.value = None  # a murmind.skilllearn.value.SkillValue sets itself here
         self._log = open(log_path, "w") if log_path else None
         self._tree = open(tree_path, "w") if tree_path else None
         for name in initial or []:
@@ -332,12 +335,16 @@ class SkillLibraries:
             self.events.append({"op": "evict", "agent": agent, "removed": worst})
         lib.append(name)
         self.idle[agent][name] = 0
+        if self.value is not None:
+            self.value.entered(agent, name)
         return True
 
     def remove(self, agent: int, name: str) -> None:
         if name in self.libs[agent]:
             self.libs[agent].remove(name)
         self.idle[agent].pop(name, None)
+        if self.value is not None:
+            self.value.left(agent, name)
 
     # ---- evidence -------------------------------------------------------------------------------------
     def observe(self, rows, scene: dict | None = None, alive=None) -> None:
@@ -458,6 +465,8 @@ class SkillLibraries:
         lin = [list(self.lineage[p]) for p in parents]
         for c, lib, i, e in zip(children.tolist(), libs, idle, lin):
             self.libs[c], self.idle[c], self.lineage[c] = lib, i, e
+        if self.value is not None:
+            self.value.inherit(children, parents)
 
     def vary(self, agents) -> None:
         """Apply the operators, in order, to each agent's library."""
@@ -567,7 +576,8 @@ class SkillLibraries:
                 "parents": self.parents, "freq_before": dict(self._freq_before), "born": self._born,
                 "pruned": self._pruned, "rng": self.rng.bit_generator.state,
                 "operators": [op.state_dict() if hasattr(op, "state_dict") else None for op in self.operators],
-                **({"transfers": self.transfers} if self.transfers is not None else {})}
+                **({"transfers": self.transfers} if self.transfers is not None else {}),
+                **({"value": self.value.state_dict()} if self.value is not None else {})}
 
     def load_state_dict(self, d: dict) -> None:
         if int(d["n"]) != self.n:
@@ -589,6 +599,8 @@ class SkillLibraries:
         for op, s in zip(self.operators, d["operators"]):
             if s is not None and hasattr(op, "load_state_dict"):
                 op.load_state_dict(s)
+        if "value" in d and self.value is not None:
+            self.value.load_state_dict(d["value"])
 
     def close(self) -> None:
         for f in (self._log, self._tree):

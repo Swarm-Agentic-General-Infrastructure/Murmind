@@ -17,6 +17,8 @@ user's choice, and the summarizers here are defaults and examples.
                  Chain, Forget), selected through the agents that carry them; records per generation and a skill tree
     transfer     SkillTransfer: skills sent between neighbors over the local channel; triggers (ModelShares,
                  Periodic) and acceptance rules (LeastRecentlyUsed, HigherScore, Probability)
+    value        SkillValue: calls and hits of learned skills per origin, shared by inherited and transferred
+                 copies; forgetting below a reference (ValueForget), transfer by value (ValueAtLeast)
     skillmd      Agent Skills folders (SKILL.md): SkillLibrary.export_skills / import_skills
 
     ev = collect("run1.jsonl", "run2.jsonl")                       # or from_genomes("evolved.npz", scene={...})
@@ -81,13 +83,14 @@ from murmind.skilllearn.summarizers import (PLAYBOOK_TEMPLATE, PROPOSAL_SCHEMA, 
                                             SequenceMiner, chain, parse_proposals, playbook_schema)
 from murmind.skilllearn.transfer import (HigherScore, LeastRecentlyUsed, ModelShares, Periodic, Probability,
                                          SkillTransfer)
+from murmind.skilllearn.value import SkillValue, ValueAtLeast, ValueForget, first_skill
 
 __all__ = ["ABResult", "Arm", "BetterThanBaseline", "Chain", "Check", "Entry", "Evidence", "Forget", "GenomeSet",
-           "HigherScore", "KINDS", "LeastRecentlyUsed", "ModelShares", "Periodic", "Probability", "SkillTransfer",
+           "HigherScore", "KINDS", "LeastRecentlyUsed", "ModelShares", "Periodic", "Probability", "SkillTransfer", "SkillValue", "ValueAtLeast", "ValueForget",
            "LLMSummarizer", "LOCALITY_PATTERNS", "PLAYBOOK_TEMPLATE", "PROPOSAL_SCHEMA", "PlaybookRules", "PresetMiner",
            "SceneRetriever", "SequenceMiner", "SkillLibraries", "SkillLibrary", "SkillProposal", "Step", "Summarize", "TEMPLATE",
            "Tournament", "Trace", "Truncation", "Usage", "UsedAtLeast", "ab_test", "chain", "collect", "default_retirement", "default_score",
-           "default_situation", "default_success", "evaluate", "from_genomes", "from_log", "from_population", "from_rows",
+           "default_situation", "default_success", "evaluate", "first_skill", "from_genomes", "from_log", "from_population", "from_rows",
            "from_task", "hidden", "leaf_skills", "locality_flags", "parse_proposals", "playbook_schema", "preset_namer", "provenance",
            "read_entry", "read_skill_md", "registered", "run_arm", "scene_similarity", "short_namer", "text_similarity",
            "validate"]

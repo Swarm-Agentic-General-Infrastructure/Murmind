@@ -18,7 +18,7 @@ Triggers (when an agent sends), any number of them:
                  (Observation.shareable; murmind.models), addressed like send_message: every neighbor in
                  range, or one neighbor handle
     Periodic     a rule: every `every` seconds of an agent's life each agent sends one skill of its library
-                 to the neighbors in range (`pick`: most_used, newest, random)
+                 to the neighbors in range (`pick`: most_used, newest, random, value)
     any callable trigger(transfer, agents, now, rng) -> [(agent, skill)] (the agents are the living ones)
 
 Acceptance rules, rule(transfer, receiver, message, rng) -> bool (message: skill, kind, definition,
@@ -28,6 +28,8 @@ description and, with a `score`, the sender's own score):
                        evict=False accepts only with room
     HigherScore        accept when the sender's score exceeds the receiver's own by more than `margin`
     Probability        accept with probability p
+    ValueAtLeast       accept when the skill's carried hit rate reaches its reference or a fixed rate
+                       (murmind.skilllearn.value)
 
 Limits: `max_tokens` (a skill whose message is longer is not sent), `per_decision` (skills one
 decision or one trigger may send per agent) and `cooldown` (seconds between two sends of an agent).
@@ -69,13 +71,14 @@ class ModelShares:
 class Periodic:
     """Every `every` seconds of an agent's life (from its birth or the start of the episode), each living agent sends one
     skill of its library to every neighbor in range. pick: "most_used" (the one it called most, if it called any),
-    "newest" (the last to join its library) or "random"."""
+    "newest" (the last to join its library), "random", or "value" (the best hit rate by the libraries' SkillValue,
+    among skills with a rate that are not judged worse than their reference)."""
 
     name = "periodic"
 
     def __init__(self, every: float = 30.0, pick: str = "most_used"):
-        if pick not in ("most_used", "newest", "random"):
-            raise ValueError("Periodic.pick must be most_used, newest or random")
+        if pick not in ("most_used", "newest", "random", "value"):
+            raise ValueError("Periodic.pick must be most_used, newest, random or value")
         self.every, self.pick = float(every), pick
 
     def __call__(self, tr: "SkillTransfer", agents: np.ndarray, now: float, rng: np.random.Generator) -> list:
@@ -92,6 +95,14 @@ class Periodic:
                 out.append((a, lib[-1]))
             elif self.pick == "random":
                 out.append((a, lib[int(rng.integers(len(lib)))]))
+            elif self.pick == "value":
+                v = tr.libs.value
+                if v is None:
+                    raise ValueError('Periodic(pick="value") needs a SkillValue on the libraries')
+                rated = [(r["rate"], -k, s) for k, s in enumerate(lib)
+                         if (r := v.of(a, s)) is not None and r["rate"] is not None and not v.worse(a, s)]
+                if rated:
+                    out.append((a, max(rated)[2]))
             else:
                 used = tr.uses[a]
                 best = max(lib, key=lambda s: (used.get(s, 0), -lib.index(s)))
@@ -264,6 +275,8 @@ class SkillTransfer:
         m = {"skill": name, "kind": sp[0], "description": sp[2], "definition": json.loads(json.dumps(sp[1], default=str))}
         if self.score is not None:
             m["score"] = self.own_score(agent)
+        if self.libs.value is not None and (v := self.libs.value.of(agent, name)) is not None:
+            m["value"] = v
         return m
 
     def send(self, now: float, agent: int, name: str, recipients, via: str) -> str:
@@ -342,6 +355,8 @@ class SkillTransfer:
                         libs.remove(r, gone)
                         libs.events.append({"op": "transfer", "agent": r, "removed": gone})
                     libs.add(r, name)
+                    if libs.value is not None:
+                        libs.value.received(r, name, int(m.sender), msg)
                     libs.events.append({"op": "transfer", "agent": r, "added": name, "from": int(m.sender)})
                     self.received.setdefault(r, []).append([name, int(m.sender)])
                     status = "accepted"
