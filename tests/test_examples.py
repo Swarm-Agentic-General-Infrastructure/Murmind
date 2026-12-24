@@ -94,3 +94,28 @@ def test_example_reproducible(name, tmp_path):
 @pytest.mark.parametrize("name", [k for k, v in CASES.items() if v[3]])
 def test_example_reproducible_slow(name, tmp_path):
     run_twice(name, tmp_path)
+
+
+
+@pytest.mark.slow
+def test_continuous_checkpoint_resume(tmp_path):
+    """skill_evolution/continuous.py (primitive controller, --replace --value-forget): a run that saves a checkpoint after
+    every window, and a run resumed from its checkpoint halfway, write what a run that never saves writes."""
+    script, args, files, _ = CASES["skill_evolution_primitive"]
+    args = [x for x in args if x not in ("--keep-logs", "1")]
+    h = args.index("--hours")
+    del args[h:h + 2]
+    files = [f for f in files if not f.endswith("births.jsonl")]  # a resumed run writes births_1.jsonl
+    runs = {"plain": [["--hours", "0.05", "--checkpoint-every", "0"]],  # six windows of 30 s
+            "saved": [["--hours", "0.05", "--checkpoint-every", "1e-9"]],  # a checkpoint after every window
+            "resumed": [["--hours", "0.025", "--checkpoint-every", "1e-9"], ["--hours", "0.05", "--checkpoint-every", "0", "--resume"]]}
+    got = {}
+    for tag, steps in runs.items():
+        d = tmp_path / tag
+        d.mkdir()
+        for extra in steps:
+            run_python([EXAMPLES / script, *args, *extra, "--device", "cpu"], d)
+        got[tag] = outputs(d, files)
+    for f in files:
+        assert got["saved"][f] == got["plain"][f], f"{f}: saving checkpoints changed the run"
+        assert got["resumed"][f] == got["plain"][f], f"{f}: the resumed run differs"

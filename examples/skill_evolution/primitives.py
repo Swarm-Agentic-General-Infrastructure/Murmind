@@ -207,7 +207,8 @@ class OneCall(Cognition):
                 "held": self.stats["message_wakes_held"]}
 
     def load_extra_state(self, d: dict) -> None:
-        self.called = {int(k): v for k, v in d["called"].items()}
+        self.called.clear()  # in place: the Formatter holds the same dict
+        self.called.update({int(k): v for k, v in d["called"].items()})
         self.msg_t = np.asarray(d["msg_t"], float)
         self.stats["message_wakes_held"] = int(d["held"])
 
