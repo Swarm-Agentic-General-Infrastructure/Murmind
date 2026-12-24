@@ -150,7 +150,7 @@ def test_revise_applies_a_models_edits_and_drops_bad_ones():
     assert Revise(lambda p: "no idea", always=True)(libs, 0, np.random.default_rng(0))[0]["error"] == "no edits"
     # without always, only genes worse than their reference are revised (no SkillValue: none)
     assert Revise(lambda p: json.dumps(answer))(libs, 0, np.random.default_rng(0)) == []
-    assert rev.state_dict() == {"calls": 1}
+    assert rev.state_dict()["calls"] == 1
     libs.close()
 
 

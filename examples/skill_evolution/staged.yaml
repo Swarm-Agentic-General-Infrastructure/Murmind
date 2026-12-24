@@ -24,22 +24,28 @@ stages:
       cognition.channel: null
       libraries.transfer: null
       sensors.2.max_range: 0.01           # no neighbors in range
+    max_blocks: 10                        # room for social blocks later (the group stages allow 16)
     operators: [{type: forget, after: 3}, {type: summarize, p: 0.1}, {type: chain, p: 0.1}, {type: edit, p: 0.1},
                 {type: mutate, p: 0.1}]
-    evolve: vary
+    evolve: select                        # parents by deliveries; within 10% of the best, fewer model calls win
+    selection: {type: tournament, k: 2, lexicographic: 0.1}
     until: {plateau: {key: delivered, rounds: 2, tol: 0.05}}
     max_rounds: 4
   - name: group_3
     agents: 3
     allowed: [environment, social]
+    max_blocks: 16
     join: {from: individual, sample: diverse, start: 2, every_s: 20, place: {shape: disc, radius: 1.5}}
-    operators: [{type: edit, p: 0.1, allowed: [environment, social]}, {type: mutate, p: 0.1}]
-    until: {plateau: {key: delivered, rounds: 2, tol: 0.05}, at_most: {bad_share: 0.1}}
+    operators: [{type: edit, p: 0.1, allowed: [environment, social], compress_on_full: true}, {type: mutate, p: 0.1}]
+    until: {plateau: {key: delivered, rounds: 2, tol: 0.05}, at_most: {bad_share: 0.1},
+            at_least: {call_interval_s: individual}}   # no more model calls per robot than the individuals made
     max_rounds: 3
   - name: group_6
     agents: 6
     allowed: [environment, social]
+    max_blocks: 16
     join: {every_s: 10, place: {shape: disc, radius: 1.5}}
-    operators: [{type: edit, p: 0.1, allowed: [environment, social]}, {type: mutate, p: 0.1}]
-    until: {plateau: {key: delivered, rounds: 2, tol: 0.05}, at_most: {bad_share: 0.1}}
+    operators: [{type: edit, p: 0.1, allowed: [environment, social], compress_on_full: true}, {type: mutate, p: 0.1}]
+    until: {plateau: {key: delivered, rounds: 2, tol: 0.05}, at_most: {bad_share: 0.1},
+            at_least: {call_interval_s: individual}}
     max_rounds: 3

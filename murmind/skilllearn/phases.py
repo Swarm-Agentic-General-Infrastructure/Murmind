@@ -96,6 +96,30 @@ def skill_category(name: str) -> str:
     return next(iter(cats)) if len(cats) == 1 else "core"
 
 
+def length_of(d: dict, unit: str = "blocks", depth: int = 0) -> int:
+    """The length of a composite definition: its top-level blocks, or the primitives one run goes through (every
+    level expanded, repeats included: a parameter repeat counts its default; of a block's alternatives the longest)."""
+    if unit == "blocks":
+        return len(d.get("steps", []))
+    params = d.get("params") or {}
+    total = 0
+    for s in d.get("steps", []):
+        best = 1
+        for k in [s["skill"]] + [a["skill"] for a in s.get("alts") or []]:
+            c = skillkit.REGISTRY.get(k) or next((x for x in skillkit.REGISTRY.values()
+                                                   if getattr(x, "tool", None) == k), None)
+            if isinstance(c, skillkit.Composite) and depth < skillkit.MAX_DEPTH:
+                sub = {"steps": [st.to_dict() for st in c.steps], "params": {n: {"default": p.default}
+                                                                             for n, p in c.params.items()}}
+                best = max(best, length_of(sub, unit, depth + 1))
+        r = s.get("repeat", 1)
+        if isinstance(r, str):
+            p = params.get(r[1:])
+            r = (p.get("default") if isinstance(p, dict) else getattr(p, "default", 1)) or 1
+        total += best * int(r)
+    return total
+
+
 def definition_of(kind: str, d: dict) -> dict:
     """A proposal's definition as a composite-like dict (presets: their base skill; playbooks: what they use)."""
     if kind == "composite":
@@ -121,13 +145,65 @@ class PhaseRules:
     forbidden: set = field(default_factory=set)
     keep: bool = True
     frozen: dict = field(default_factory=dict)  # block homology -> conditions it had when the phase started
+    max_blocks: int | None = None  # bounds of the composites made in this phase (None: the global ones, skillkit)
+    max_alts: int | None = None
+    max_conds: int | None = None
+    max_repeat: int | None = None
+    max_depth: int | None = None
+    min_length: int | None = None  # length of a new composite, counted as `length`
+    max_length: int | None = None
+    length: str = "blocks"  # blocks (top-level blocks) | primitives (every level expanded, repeats included)
+
+    CAPS = ("max_blocks", "max_alts", "max_conds", "max_repeat", "max_depth", "min_length", "max_length")
 
     def __post_init__(self):
         self.allowed = None if self.allowed is None else set(self.allowed)
         self.forbidden = set(self.forbidden)
+        for k in self.CAPS:
+            v = getattr(self, k)
+            if v is not None and (not isinstance(v, int) or isinstance(v, bool) or v < 1):
+                raise ValueError(f"{k} must be a positive integer, got {v!r}")
+        if self.length not in ("blocks", "primitives"):
+            raise ValueError(f"length is counted as blocks or primitives, not {self.length!r}")
 
     def may(self, category: str) -> bool:
         return category not in self.forbidden and (self.allowed is None or category in self.allowed)
+
+    def blocks_cap(self) -> int:
+        """The most blocks a gene may have in this phase."""
+        caps = [skillkit.MAX_BLOCKS, self.max_blocks or skillkit.MAX_BLOCKS]
+        if self.length == "blocks" and self.max_length is not None:
+            caps.append(self.max_length)
+        return min(caps)
+
+    def over_caps(self, kind: str, d: dict) -> list[str]:
+        """The phase's bounds a composite definition exceeds (empty: within them)."""
+        if kind != "composite":
+            return []
+        st, out = d.get("steps", []), []
+        if self.max_blocks is not None and len(st) > self.max_blocks:
+            out.append(f"{len(st)} blocks, this phase allows {self.max_blocks}")
+        if self.max_alts is not None and any(len(s.get("alts") or []) + 1 > self.max_alts for s in st):
+            out.append(f"a block with more than {self.max_alts - 1} alternatives")
+        if self.max_conds is not None and any(len(s.get(k) or []) > self.max_conds for s in st
+                                              for k in ("when", "unless", "until")):
+            out.append(f"a condition list longer than {self.max_conds}")
+        if self.max_repeat is not None and any(isinstance(s.get("repeat", 1), int) and s.get("repeat", 1) > self.max_repeat
+                                               for s in st):
+            out.append(f"a repeat above {self.max_repeat}")
+        if self.max_depth is not None:
+            from murmind.skilllearn.libraries import _depth
+
+            names = [k for s in st for k in [s["skill"]] + [a["skill"] for a in s.get("alts") or []]]
+            if names and _depth(names) > self.max_depth:
+                out.append(f"nesting deeper than {self.max_depth}")
+        if self.min_length is not None or self.max_length is not None:
+            n = length_of(d, self.length)
+            if self.max_length is not None and n > self.max_length:
+                out.append(f"length {n} ({self.length}) above {self.max_length}")
+            if self.min_length is not None and n < self.min_length:
+                out.append(f"length {n} ({self.length}) below {self.min_length}")
+        return out
 
     def refuses(self, kind: str, d: dict) -> list[str]:
         """The forbidden categories a proposal uses (empty: it may enter)."""
@@ -194,5 +270,23 @@ def start_phase(libs, rules: PhaseRules | None) -> PhaseRules | None:
             for b in definition(name, libs)["steps"]:
                 frozen.setdefault(_key(b), set()).update(_conds(b))
         rules.frozen = {k: sorted(v) for k, v in frozen.items() if v}
+    old = getattr(libs, "rules", None)
+    if rules is not None and old is not None:  # bounds the phase leaves open stay those of the libraries
+        for k in PhaseRules.CAPS:
+            if getattr(rules, k) is None and getattr(old, k) is not None:
+                setattr(rules, k, getattr(old, k))
     libs.rules = rules
     return rules
+
+
+def limits(**caps) -> PhaseRules | None:
+    """Bounds of new composites as PhaseRules without categories (SkillLibraries(limits=...)); bounds above the
+    global ones (skillkit.MAX_BLOCKS, ...) raise those too. None for no bounds."""
+    caps = {k: v for k, v in caps.items() if v is not None}
+    if not caps:
+        return None
+    up = {k: v for k, v in caps.items() if k in ("max_blocks", "max_alts", "max_conds", "max_repeat", "max_depth")
+          and v > getattr(skillkit, k.upper())}
+    if up:
+        skillkit.set_limits(**up)
+    return PhaseRules(**caps)

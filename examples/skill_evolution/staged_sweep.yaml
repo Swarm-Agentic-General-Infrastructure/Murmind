@@ -1,0 +1,11 @@
+# A sweep of the staged foragers (staged.yaml): the individual phase's length cap against the tolerance of the
+# lexicographic selection (within this share of the best deliveries, fewer model calls win).
+#   murmind stages examples/skill_evolution/staged.yaml --grid-file examples/skill_evolution/staged_sweep.yaml \
+#       --out runs/staged_sweep --device cpu
+# One row per run and stage in runs/staged_sweep/sweep.jsonl.
+seeds: 1
+set:
+  set.duration: 30
+grid:
+  stages.0.max_blocks: [6, 10]
+  stages.0.selection.lexicographic: [0.0, 0.1]

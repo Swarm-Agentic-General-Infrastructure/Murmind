@@ -20,7 +20,10 @@ A stage file names a scenario (with `libraries` and model-controlled agents) and
         agents: 5
         allowed: [environment, social] # what edits may add or remove; core blocks stay
         join: {from: individual, sample: diverse, start: 2, every_s: 30, place: {shape: disc, radius: 2}, mutate: 0.0}
-        until: [{plateau: {...}, at_least: {kept_social: 1}, at_most: {bad_share: 0.1}}]
+        until: [{plateau: {...}, at_least: {kept_social: 1, call_interval_s: individual}, at_most: {bad_share: 0.1}}]
+        max_blocks: 16                 # bounds of new composites (also max_alts, max_conds, max_repeat, max_depth,
+                                       # min_length, max_length, length); never below an earlier stage's
+        selection: {type: tournament, k: 2, lexicographic: 0.1}   # with evolve: select
       - name: group_20
         agents: 20
         join: {every_s: 10}            # from the individual pool by default; sample: copy takes the previous stage's
@@ -39,7 +42,11 @@ members hold) and stage.json (rounds, end, members with libraries and alleles, f
 hook fn(stage=..., libs=..., out=..., rounds=..., members=..., **options) may return {"set": {...}}: overrides
 for the later stages (e.g. the adapter the agents' model uses).
 
+A bound given as a stage name (call_interval_s: individual) is that stage's last value. Each stage also reports its
+trade-off: calls_per_min, call_interval_s, realtime_factor, bad_share, score, effective_genotypes.
+
     murmind stages <file> --out runs/staged [--set key=value ...] [--device cpu]
+    murmind stages <file> --grid-file sweep.yaml --out runs/sweep            # one row per run and stage
 """
 
 from __future__ import annotations
@@ -84,16 +91,21 @@ def plateau(values: list, rounds: int, tol: float = 0.0) -> bool:
     return last <= before + tol * abs(before)
 
 
-def group_holds(group: dict, rows: list[dict]) -> bool:
-    """Whether one group of end conditions holds after these rounds (at_least, at_most, plateau; all given ones)."""
+def group_holds(group: dict, rows: list[dict], ref=None) -> bool:
+    """Whether one group of end conditions holds after these rounds (at_least, at_most, plateau; all given ones).
+    A bound given as a stage name is that stage's last value of the same key (`ref(stage, key)`)."""
     row = rows[-1]
+
+    def bound(k, v):
+        return ref(v, k) if isinstance(v, str) and ref is not None else v
+
     for k, v in (group.get("at_least") or {}).items():
-        x = _value(row, k)
-        if x is None or x < v:
+        x, b = _value(row, k), bound(k, v)
+        if x is None or b is None or x < b:
             return False
     for k, v in (group.get("at_most") or {}).items():
-        x = _value(row, k)
-        if x is None or x > v:
+        x, b = _value(row, k), bound(k, v)
+        if x is None or b is None or x > b:
             return False
     p = group.get("plateau")
     if p is not None and not plateau([_value(r, p["key"]) for r in rows], int(p.get("rounds", 3)), float(p.get("tol", 0.0))):
@@ -171,6 +183,17 @@ class Stages:
             if not s.get("isolated") and j.get("sample", "diverse") != "copy" and j.get("from") is None \
                     and not any(x.get("isolated") for x in self.spec["stages"][:i]) and s.get("inherit") is None and i > 0:
                 raise StageError(f"stage {s['name']}: no isolated stage before it to take newcomers from (join.from)")
+        # a group phase leaves its members' skills room to grow: its bounds are not below an earlier stage's
+        for key in ("max_blocks", "max_length", "max_alts", "max_conds", "max_repeat", "max_depth"):
+            top = None
+            for s in self.spec["stages"]:
+                v = s.get(key)
+                if v is None:
+                    continue
+                if top is not None and v < top:
+                    raise StageError(f"stage {s['name']}: {key} {v} is below an earlier stage's ({top}); later "
+                                     "stages keep at least the room the earlier ones had")
+                top = v if top is None else max(top, v)
 
     # ---- scenario of a stage ----------------------------------------------------------------------
     def _scenario(self, st: dict, alive: int, joins: list[float]):
@@ -211,9 +234,10 @@ class Stages:
         iso = st.get("isolated", False)
         allowed = st.get("allowed", DEFAULT_ISOLATED["allowed"] if iso else None)
         forbidden = st.get("forbidden", DEFAULT_ISOLATED["forbidden"] if iso else [])
-        if allowed is None and not forbidden:
+        caps = {k: st[k] for k in PhaseRules.CAPS + ("length",) if st.get(k) is not None}
+        if allowed is None and not forbidden and not caps:
             return None
-        return PhaseRules(allowed=allowed, forbidden=set(forbidden), keep=st.get("keep", True))
+        return PhaseRules(allowed=allowed, forbidden=set(forbidden), keep=st.get("keep", True), **caps)
 
     def _members(self, k: int, st: dict) -> tuple[list[dict], int]:
         """The members of stage k at its start (carried ones first, then newcomers), and how many are there at t=0."""
@@ -291,7 +315,12 @@ class Stages:
         sel = None
         if evolve == "select":
             S = sc.spec.libraries.selection
-            sel = registry.get("selection", S.type)(**S.options) if S is not None else registry.get("selection", "tournament")()
+            if st.get("selection") is not None:
+                so = dict(st["selection"])
+                sel = registry.get("selection", so.pop("type", "tournament"))(**so)
+            else:
+                sel = registry.get("selection", S.type)(**S.options) if S is not None else \
+                    registry.get("selection", "tournament")()
         shared = {"libraries": libs, "backends": self.backends, "seed": self.seed}
         rows, t0, sim, end = [], time.perf_counter(), 0.0, None
         groups = _as_list(st.get("until"))
@@ -317,14 +346,16 @@ class Stages:
             live = np.asarray(slots)[alive[slots]]
             row = libs.record(alive=alive, metric=r["result"], stage=name, round=rnd, decisions=stats.get("decisions"),
                               score={"mean": round(float(scores[live].mean()), 4) if len(live) else 0.0},
-                              wall_s=round(time.perf_counter() - tr, 2), **self._measures(libs, alive, stats, sc, slots))
+                              wall_s=round(time.perf_counter() - tr, 2),
+                              **self._measures(libs, alive, run, sc, slots, time.perf_counter() - tr))
             rows.append({**r["result"], **{kk: v for kk, v in row.items() if kk != "metric"}})
             if self.verbose:
                 print(json.dumps({"stage": name, "round": rnd, **r["result"], "call_interval_s": row["call_interval_s"],
                                   "kept_social": row["kept_social"], "bad_share": row["bad_share"]}), flush=True)
             for i, m in enumerate(members):
                 m["score"] = 0.5 * m.get("score", 0.0) + float(scores[slots[i]])
-            if rnd + 1 >= int(st.get("min_rounds", 1)) and not queue and any(group_holds(g, rows) for g in groups):
+            if rnd + 1 >= int(st.get("min_rounds", 1)) and not queue and \
+                    any(group_holds(g, rows, self._ref) for g in groups):
                 end = "until"
             elif st.get("max_wall_s") is not None and time.perf_counter() - t0 >= st["max_wall_s"]:
                 end = "max_wall_s"
@@ -335,7 +366,7 @@ class Stages:
             if evolve == "vary":
                 libs.vary(live)
             elif evolve == "select":
-                libs.next_generation(scores, sel, alive)
+                libs.next_generation(scores, sel, alive, calls=None if run.cognition is None else run.cognition.calls[:n])
         end = end or "max_rounds"
         for i, m in enumerate(members):
             m["library"] = list(libs.libs[slots[i]])
@@ -344,7 +375,7 @@ class Stages:
         self.pool.update(libs.pool)
         rec = {"stage": name, "index": k, "agents": st["agents"], "rounds": len(rows), "end": end,
                "wall_s": round(time.perf_counter() - t0, 2), "sim_s": sim, "members": members, "rules": rules,
-               "last": rows[-1] if rows else None}
+               "last": rows[-1] if rows else None, **self._totals(rows, sim, time.perf_counter() - t0)}
         ft = st.get("finetune")
         if ft is not None:
             fn = _call(ft, self.base)
@@ -364,20 +395,44 @@ class Stages:
         libs.close()
         return rec
 
+    def _ref(self, stage: str, key: str):
+        last = (self.done.get(stage) or {}).get("last")
+        if last is None:
+            raise StageError(f"an end condition refers to stage {stage!r}, which has not run")
+        return _value(last, key)
+
     @staticmethod
-    def _measures(libs, alive, stats, sc, slots) -> dict:
-        """call_interval_s (simulated seconds per decision of one agent), kept_social (genes with social content held by
-        the living members), bad_share (living members holding a gene judged worse than its reference)."""
+    def _measures(libs, alive, run, sc, slots, wall) -> dict:
+        """The trade-off numbers of a round (murmind.scenario.tradeoff over the members: calls_per_min,
+        call_interval_s, realtime_factor), kept_social (genes with social content held by the living members) and
+        bad_share (living members holding a gene judged worse than its reference; 0 without a SkillValue)."""
+        from murmind.scenario import tradeoff
         from murmind.skilllearn.phases import skill_categories
 
         ids = [a for a in slots if alive[a]]
-        dec = stats.get("decisions") or 0
+        mask = np.zeros(len(alive), bool)
+        mask[ids] = True
+        calls = run.cognition.calls[: len(alive)] if run.cognition is not None else None
+        out = tradeoff(sc.spec.duration, wall, calls, mask)
         held = {s for a in ids for s in libs.libs[a]}
         val = libs.value
         bad = sum(1 for a in ids if val is not None and any(val.worse(a, s) for s in libs.libs[a]))
-        return {"call_interval_s": round(sc.spec.duration * len(ids) / dec, 3) if dec else None,
-                "kept_social": sum(1 for s in held if "social" in skill_categories(s)),
+        return {**out, "kept_social": sum(1 for s in held if "social" in skill_categories(s)),
                 "bad_share": round(bad / len(ids), 4) if ids else 0.0}
+
+    @staticmethod
+    def _totals(rows: list, sim: float, wall: float) -> dict:
+        """A stage's trade-off: mean calls per robot per simulated minute and simulated seconds per call over its
+        rounds, simulated seconds per wall second, and the last round's score and diversity."""
+        def mean(k):
+            v = [r[k] for r in rows if r.get(k) is not None]
+            return round(float(np.mean(v)), 4) if v else None
+
+        last = rows[-1] if rows else {}
+        return {"calls_per_min": mean("calls_per_min"), "call_interval_s": mean("call_interval_s"),
+                "realtime_factor": round(sim / wall, 3) if wall > 0 else None, "bad_share": last.get("bad_share"),
+                "score": (last.get("score") or {}).get("mean"),
+                "effective_genotypes": (last.get("diversity") or {}).get("effective_genotypes")}
 
     def run(self) -> dict:
         t0 = time.perf_counter()
@@ -427,14 +482,49 @@ def main(argv=None) -> int:
     ap.add_argument("--out", default=None)
     ap.add_argument("--device", default="cuda:0")
     ap.add_argument("--quiet", action="store_true")
+    ap.add_argument("--grid", nargs="*", default=[], metavar="K=V1,V2", help="sweep: stage-file keys to vary")
+    ap.add_argument("--grid-file", default=None, help="sweep file: {grid: {...}, set: {...}, seeds: S}")
+    ap.add_argument("--seeds", type=int, default=None, help="sweep: seeds 0..S-1 (default 1)")
     a = ap.parse_args(argv)
     try:
-        s = Stages(a.file, _pairs(a.set, False), a.out, a.device, verbose=not a.quiet).run()
+        from murmind.cli import grid_file
+
+        fgrid, fset, fseeds = grid_file(a.grid_file)
+        grid, base = {**fgrid, **_pairs(a.grid, True)}, {**fset, **_pairs(a.set, False)}
+        if not grid and a.seeds is None and fseeds is None:
+            s = Stages(a.file, base, a.out, a.device, verbose=not a.quiet).run()
+            print(json.dumps(s["stages"], default=_jsonable))
+            return 0
+        sweep(a.file, grid, base, a.seeds or fseeds or 1, a.out, a.device, not a.quiet)
     except (StageError, ValueError, FileNotFoundError) as e:
         print(f"error: {e}", file=sys.stderr)
         return 1
-    print(json.dumps(s["stages"], default=_jsonable))
     return 0
+
+
+def sweep(path, grid: dict, base: dict, seeds: int, out, device: str, verbose: bool = False) -> list[dict]:
+    """Every grid point and seed of a stage file: one row per stage (its trade-off numbers), written to
+    <out>/sweep.jsonl; each run's outputs in <out>/<k>/."""
+    from murmind.bench import grid_points
+
+    rows = []
+    for k, gp in enumerate(grid_points(grid)):
+        for seed in range(seeds):
+            o = Path(out) / f"{k:03d}_s{seed}" if out is not None else None
+            r = Stages(path, {**base, **gp, "seed": seed}, o, device, verbose=False).run()
+            for st in r["stages"]:
+                row = {"grid": gp, "seed": seed, **{x: st.get(x) for x in
+                       ("stage", "rounds", "end", "score", "calls_per_min", "call_interval_s", "realtime_factor",
+                        "bad_share", "effective_genotypes")}}
+                rows.append(row)
+                if verbose:
+                    print(json.dumps(row), flush=True)
+            if out is not None:
+                Path(out).mkdir(parents=True, exist_ok=True)
+                with open(Path(out) / "sweep.jsonl", "a") as f:
+                    for row in rows[-len(r["stages"]):]:
+                        f.write(json.dumps(row, default=_jsonable) + "\n")
+    return rows
 
 
 if __name__ == "__main__":

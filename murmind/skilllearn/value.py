@@ -71,10 +71,19 @@ class SkillValue:
     A slot that a newborn takes over holds another individual with other skills: decision rows of an earlier
     occupant (an older `born`, or none, after a birth of the slot; the decision records' `born` field, or the time
     `clock` gave at the birth) are not counted for the newborn's skills.
+    Time per call: the simulated seconds from a decision that called a skill to the agent's next decision are its
+    span; `of` reports seconds_per_call. measure: how a skill is judged against its reference, "rate" (hits per
+    call, the default) or "per_time" (hits per simulated second the calls covered). call_cost: a deliberation cost
+    lambda per model call (score = hits - lambda * calls, per call or per second; 0, the default, changes nothing).
     """
 
     def __init__(self, libs, reference: Callable[[str], str | float] | float | None = None, min_calls: float = 5.0,
-                 decay: float = 1.0, margin: float = 0.0, shared: bool = True, clock: Callable[[], float] | None = None):
+                 decay: float = 1.0, margin: float = 0.0, shared: bool = True, clock: Callable[[], float] | None = None,
+                 measure: str = "rate", call_cost: float = 0.0):
+        if measure not in ("rate", "per_time"):
+            raise ValueError(f"measure: rate or per_time, not {measure!r}")
+        self.measure, self.call_cost = measure, float(call_cost)
+        self.last: dict[int, list] = {}  # agent -> [time of its last decision, its origins (own), (ref)]
         self.libs = libs
         self.reference = reference
         self.min_calls, self.decay, self.margin, self.shared = float(min_calls), float(decay), float(margin), shared
@@ -112,7 +121,8 @@ class SkillValue:
             self.tally[o] = {**copy, "agent": int(agent), "how": how, "parent": copy.get("id")}
         else:
             self.tally[o] = {"skill": skill, "ref": self._ref(skill), "calls": 0.0, "hits": 0.0, "ref_calls": 0.0,
-                             "ref_hits": 0.0, "agent": int(agent), "generation": self.libs.generation, "how": how}
+                             "ref_hits": 0.0, "agent": int(agent), "generation": self.libs.generation, "how": how,
+                             "time": 0.0, "spans": 0.0, "ref_time": 0.0, "ref_spans": 0.0}
         self.tally[o]["id"] = o
         return o
 
@@ -155,6 +165,8 @@ class SkillValue:
                 a = int(r["agent"])
                 self.born[a] = max(self.born.get(a, -np.inf), float(r["born"]))
         for r in rows:
+            if r.get("type") is None and r.get("agent") is not None and r.get("t") is not None:
+                self._span(int(r["agent"]), float(r["t"]), r)
             names = _calls(r)
             if not names:
                 continue
@@ -166,10 +178,13 @@ class SkillValue:
             hits += [[o, "ref"] for s in names for o in org.values() if self.tally[o]["ref"] == s]
             if hits:
                 self.pending.append([r, hits])
+                if r.get("t") is not None:
+                    self.last[a] = [float(r["t"]), r.get("born"), hits]
         if self.decay != 1.0:
             for t in self.tally.values():
-                for k in ("calls", "hits", "ref_calls", "ref_hits"):
-                    t[k] *= self.decay
+                for k in ("calls", "hits", "ref_calls", "ref_hits", "time", "spans", "ref_time", "ref_spans"):
+                    if k in t:
+                        t[k] *= self.decay
         keep, n = [], 0
         for r, hits in self.pending:
             y = outcome(r)
@@ -188,6 +203,18 @@ class SkillValue:
         self._collect()
         return n
 
+    def _span(self, a: int, t: float, row: dict) -> None:
+        """A decision of agent a at time t ends the span of its previous decision's skills."""
+        prev = self.last.pop(a, None)
+        if prev is None or prev[1] != row.get("born") or t < prev[0]:
+            return
+        for o, how in prev[2]:
+            tl = self.tally.get(o)
+            if tl is not None:
+                k = "" if how == "own" else "ref_"
+                tl[k + "time"] = tl.get(k + "time", 0.0) + (t - prev[0])
+                tl[k + "spans"] = tl.get(k + "spans", 0.0) + 1.0
+
     def _collect(self) -> None:
         """Drop the tallies of origins no library holds and no pending decision counts for."""
         live = {o for org in self.origin for o in org.values()} | {o for _, h in self.pending for o, _ in h}
@@ -202,12 +229,24 @@ class SkillValue:
         t = self.tally.get(o) if o is not None else None
         if t is None:
             return None
-        rate = t["hits"] / t["calls"] if t["calls"] >= self.min_calls and t["calls"] > 0 else None
+        spc = t["time"] / t["spans"] if t.get("spans") else None
+        ref_spc = t["ref_time"] / t["ref_spans"] if t.get("ref_spans") else None
+        rate = self._score(t["hits"], t["calls"], spc)
         if isinstance(t["ref"], (int, float)):
             ref = float(t["ref"])
         else:
-            ref = t["ref_hits"] / t["ref_calls"] if t["ref_calls"] >= self.min_calls and t["ref_calls"] > 0 else None
-        return {"calls": round(t["calls"], 4), "hits": round(t["hits"], 4), "rate": rate, "reference": ref, "origin": o}
+            ref = self._score(t["ref_hits"], t["ref_calls"], ref_spc)
+        return {"calls": round(t["calls"], 4), "hits": round(t["hits"], 4), "rate": rate, "reference": ref, "origin": o,
+                "seconds_per_call": None if spc is None else round(spc, 4)}
+
+    def _score(self, hits: float, calls: float, spc: float | None):
+        """The value of a tally: hits per call (minus call_cost), or per simulated second (measure per_time)."""
+        if not (calls >= self.min_calls and calls > 0):
+            return None
+        v = hits / calls - self.call_cost if self.call_cost else hits / calls
+        if self.measure == "per_time":
+            return None if not spc else v / spc
+        return v
 
     def worse(self, agent: int, skill: str) -> bool:
         v = self.of(agent, skill)
@@ -249,7 +288,8 @@ class SkillValue:
     def state_dict(self) -> dict:
         return {"tally": {str(o): dict(t) for o, t in self.tally.items()}, "origin": [dict(o) for o in self.origin],
                 "pending": [[r, [list(h) for h in hs]] for r, hs in self.pending], "next_id": self.next_id,
-                "forgotten": self.forgotten, "born": {str(a): t for a, t in self.born.items()}}
+                "forgotten": self.forgotten, "born": {str(a): t for a, t in self.born.items()},
+                "last": {str(a): v for a, v in self.last.items()}}
 
     def load_state_dict(self, d: dict) -> None:
         self.tally = {int(o): dict(t) for o, t in d["tally"].items()}
@@ -257,6 +297,7 @@ class SkillValue:
         self.pending = [[r, [[int(o), h] for o, h in hs]] for r, hs in d["pending"]]
         self.next_id, self.forgotten = int(d["next_id"]), int(d["forgotten"])
         self.born = {int(a): float(t) for a, t in d.get("born", {}).items()}
+        self.last = {int(a): [v[0], v[1], [[int(o), h] for o, h in v[2]]] for a, v in d.get("last", {}).items()}
 
 
 class ValueForget:

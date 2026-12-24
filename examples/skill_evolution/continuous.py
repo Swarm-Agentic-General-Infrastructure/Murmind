@@ -100,6 +100,7 @@ class Demography:
         self.val = [dict() for _ in range(n)]  # lineage value per skill: [calls, calls followed by an own delivery in 60 s]
         self.dtimes: dict = {}  # robot -> its delivery times (this life)
         self.pending: list = []  # decisions waiting 60 s for their outcome
+        self.trade: list = []  # per window: the score-versus-calls numbers (summary.json "tradeoff")
         self.replaced = 0
         self.value_forgotten = 0
         self.deliveries_log = None  # an open file: one line per robot delivery (t, agent, n)
@@ -272,6 +273,23 @@ def main() -> None:
     ap.add_argument("--max-skills", type=int, default=8)
     ap.add_argument("--p-summarize", type=float, default=0.5)
     ap.add_argument("--p-chain", type=float, default=0.5)
+    ap.add_argument("--min-steps", type=int, default=2, help="Summarize: shortest call sequence it mines")
+    ap.add_argument("--max-steps", type=int, default=3, help="Summarize: longest call sequence it mines")
+    ap.add_argument("--chain-max-length", type=int, default=None, help="Chain: most the two chained skills add up to "
+                    "(counted as --length)")
+    ap.add_argument("--max-blocks", type=int, default=None, help="blocks of a new composite (raises the global 16 if above)")
+    ap.add_argument("--max-repeat", type=int, default=None)
+    ap.add_argument("--max-alts", type=int, default=None)
+    ap.add_argument("--max-conds", type=int, default=None)
+    ap.add_argument("--max-depth", type=int, default=None, help="levels of composites within composites")
+    ap.add_argument("--min-length", type=int, default=None, help="length of a new composite (counted as --length)")
+    ap.add_argument("--max-length", type=int, default=None)
+    ap.add_argument("--length", choices=["blocks", "primitives"], default="blocks",
+                    help="lengths counted as top-level blocks or as primitives (every level expanded, repeats included)")
+    ap.add_argument("--call-cost", type=float, default=0.0,
+                    help="deliberation cost per model call subtracted from a refill parent's score (fitness, tournament)")
+    ap.add_argument("--lexicographic", type=float, default=None,
+                    help="tournament parents: within this share of the best score, fewer model calls win")
     ap.add_argument("--forget-after", type=int, default=4, help="windows a learned skill may go uncalled")
     ap.add_argument("--memory", type=int, default=4, help="windows of a lineage's evidence the operators see")
     ap.add_argument("--control", action="store_true", help="no variation (Forget only): libraries stay empty")
@@ -327,9 +345,17 @@ def main() -> None:
         mock = (primitives if a.controller == "primitive" else foragers).mock_model(nest_radius(a.n), a.half_size)
         backend = FunctionBackend(mock, max_concurrency=8, model="mock", latency=lat)
     ops = [] if a.frozen else \
-        [Forget(after=a.forget_after)] + ([] if a.control else [Summarize(p=a.p_summarize), Chain(p=a.p_chain)])
+        [Forget(after=a.forget_after)] + ([] if a.control else [
+            Summarize(p=a.p_summarize, min_steps=a.min_steps, max_steps=a.max_steps),
+            Chain(p=a.p_chain, max_length=a.chain_max_length, length=a.length)])
+    limits = {"max_blocks": a.max_blocks, "max_repeat": a.max_repeat, "max_alts": a.max_alts, "max_conds": a.max_conds,
+              "max_depth": a.max_depth, "min_length": a.min_length, "max_length": a.max_length}
+    limits = {k: v for k, v in limits.items() if v is not None}
+    if limits:
+        limits["length"] = a.length
     base = primitives.BASE if a.controller == "primitive" else foragers.BASE
-    libs = SkillLibraries(a.n, base, max_skills=a.max_skills, memory=a.memory, seed=a.seed, operators=ops)
+    libs = SkillLibraries(a.n, base, max_skills=a.max_skills, memory=a.memory, seed=a.seed, operators=ops,
+                          limits=limits or None)
     if a.library:
         from murmind import skillkit
 
@@ -434,9 +460,20 @@ def main() -> None:
                "births": demo.births, "deaths": demo.deaths, "pool": len(libs.pool),
                "final_library": dict(libs.frequencies(w.alive.numpy().astype(bool)).most_common()),
                "gateway": backend.stats.summary(), "timing": backend.timing,
-               "http_error_reasons": dict(getattr(backend, "reasons", {}))}
+               "http_error_reasons": dict(getattr(backend, "reasons", {})),
+               "tradeoff": _tradeoff(demo.trade)}
     (out / "summary.json").write_text(json.dumps(summary, indent=1, default=float))
     backend.close()
+
+
+def _tradeoff(rows: list) -> dict:
+    """Mean over the windows of the score-versus-calls numbers (task score: deliveries per robot per minute)."""
+    out = {}
+    for k in ("per_robot_per_min", "calls_per_min", "call_interval_s", "realtime_factor", "bad_share",
+              "effective_genotypes"):
+        v = [r[k] for r in rows if r.get(k) is not None]
+        out[k] = round(float(np.mean(v)), 4) if v else None
+    return out
 
 
 def population(a, scene, demo) -> PopulationPolicy | None:
@@ -449,9 +486,13 @@ def population(a, scene, demo) -> PopulationPolicy | None:
     mode, *v = a.population.split(":")
     name, *o = a.parent.split(":")
     score = lambda world: scene.regions.deliveries()  # noqa: E731  (each robot's own deliveries)
+    cost = {}
+    if a.call_cost or a.lexicographic is not None:  # deliberation cost: each robot's model calls since its birth
+        cost = {"calls": lambda world: demo.ctrl.cog.calls, "call_cost": a.call_cost}
+    lex = {"lexicographic": a.lexicographic} if a.lexicographic is not None else {}
     parent = {"uniform": lambda: {"type": "uniform"},
-              "fitness": lambda: {"type": "fitness", "score": score},
-              "tournament": lambda: {"type": "tournament", "score": score, "k": int(o[0]) if o else 3},
+              "fitness": lambda: {"type": "fitness", "score": score, **cost},
+              "tournament": lambda: {"type": "tournament", "score": score, "k": int(o[0]) if o else 3, **cost, **lex},
               "local": lambda: {"type": "local", "radius": float(o[0]) if o else 3.0}}[name]()
     return PopulationPolicy(mode, int(v[0]) if v else None, float(v[1]) if len(v) > 1 else 0.05, parent)
 
@@ -553,7 +594,13 @@ def window_end(a, w, scene, ctrl, libs, life, log, demo, backend, out, wall) -> 
                       message_wakes_held=int(st.get("message_wakes_held", 0)),
                       latency_p50=round(lat[len(lat) // 2], 3) if lat else None,
                       latency_p95=round(lat[int(0.95 * (len(lat) - 1))], 3) if lat else None,
-                      wall_s=round(wall, 2))
+                      wall_s=round(wall, 2),
+                      calls_per_min=round(60.0 * dlt["decisions"] / max(n_alive, 1) / span, 4) if span > 0 else None,
+                      call_interval_s=round(span * n_alive / dlt["decisions"], 3) if dlt["decisions"] else None,
+                      realtime_factor=round(span / wall, 3) if wall > 0 else None)
+    demo.trade.append({k: row[k] for k in ("per_robot_per_min", "calls_per_min", "call_interval_s", "realtime_factor")}
+                      | {"bad_share": row.get("bad_share"),
+                         "effective_genotypes": (row.get("diversity") or {}).get("effective_genotypes")})
     print(json.dumps({"window": demo.window, "t": round(w.time), "alive": n_alive, "delivered": demo.delivered_window,
                       "gen": row["lineage"]["mean"], "decisions": dlt["decisions"], "idle": row["idle_share"],
                       "learned": row["learned_call_share"], "seeds_left": len(demo.pile), "invalid": dlt["invalid"],

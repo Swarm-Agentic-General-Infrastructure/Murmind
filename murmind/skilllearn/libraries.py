@@ -70,18 +70,26 @@ from murmind.skilllearn.summarizers import PresetMiner, SequenceMiner, _units, c
 
 # ---- selection --------------------------------------------------------------------------------------
 class Tournament:
-    """Each slot's parent is the best of `k` agents drawn at random (scores tied: the first drawn)."""
+    """Each slot's parent is the best of `k` agents drawn at random (scores tied: the first drawn). call_cost: a
+    deliberation cost per model call subtracted from the scores; lexicographic: among the drawn agents within this
+    share of the best score, the one with the fewest model calls wins (both need `calls`, per agent)."""
 
-    def __init__(self, k: int = 3):
-        self.k = k
+    def __init__(self, k: int = 3, call_cost: float = 0.0, lexicographic: float | None = None):
+        self.k, self.call_cost, self.lexicographic = k, float(call_cost), lexicographic
 
-    def __call__(self, scores: np.ndarray, rng: np.random.Generator, alive: np.ndarray | None = None) -> np.ndarray:
+    def __call__(self, scores: np.ndarray, rng: np.random.Generator, alive: np.ndarray | None = None,
+                 calls=None) -> np.ndarray:
+        from murmind.evolution import best_of, deliberation
+
         pool = np.flatnonzero(alive) if alive is not None else np.arange(len(scores))
         draw = pool[rng.integers(len(pool), size=(len(scores), self.k))]
-        return draw[np.arange(len(scores)), np.argmax(scores[draw], 1)]
+        if calls is None or (not self.call_cost and self.lexicographic is None):
+            return draw[np.arange(len(scores)), np.argmax(scores[draw], 1)]
+        return best_of(draw, deliberation(scores, calls, self.call_cost), calls, self.lexicographic)
 
     def describe(self) -> dict:
-        return {"rule": "tournament", "k": self.k}
+        return {"rule": "tournament", "k": self.k, **({"call_cost": self.call_cost} if self.call_cost else {}),
+                **({"lexicographic": self.lexicographic} if self.lexicographic is not None else {})}
 
 
 class Truncation:
@@ -149,14 +157,17 @@ def preset_namer(max_len: int = 48):
 
 
 class Summarize:
-    """With probability `p`, summarize the lineage's own recent evidence and add the first new proposal(s)."""
+    """With probability `p`, summarize the lineage's own recent evidence and add the first new proposal(s).
+    min_steps / max_steps: lengths of the call sequences the default summarizer mines (2 and 3)."""
 
     name = "summarize"
 
     def __init__(self, summarizer: Callable[[Evidence], list] | None = None, p: float = 0.1, per_call: int = 1,
-                 name: str | None = None):
+                 name: str | None = None, min_steps: int = 2, max_steps: int = 3):
+        if not 2 <= min_steps <= max_steps:
+            raise ValueError("Summarize: 2 <= min_steps <= max_steps")
         self.summarizer = summarizer or chain(
-            SequenceMiner(lengths=(2, 3), min_support=3, min_success=0.5, top=3, namer=short_namer()),
+            SequenceMiner(lengths=tuple(range(min_steps, max_steps + 1)), min_support=3, min_success=0.5, top=3, namer=short_namer()),
             PresetMiner(min_calls=3, namer=preset_namer()))
         self.p, self.per_call = p, per_call
         self.name = name or self.name
@@ -196,8 +207,12 @@ class Chain:
 
     name = "chain"
 
-    def __init__(self, p: float = 0.1, learned_only: bool = False, max_len: int = 48):
+    def __init__(self, p: float = 0.1, learned_only: bool = False, max_len: int = 48, max_length: int | None = None,
+                 length: str = "primitives"):
+        """max_length: the most the two chained skills may add up to, counted as `length` (blocks: one per skill;
+        primitives: every level expanded, repeats included); max_len: of the new name."""
         self.p, self.learned_only = p, learned_only
+        self.max_length, self.length = max_length, length
         # arguments stay parameters of the composite (rtol < 0): the chain fixes the order, the caller the values
         self.miner = SequenceMiner(lengths=(2,), min_support=1, min_success=0.0, rtol=-1.0, namer=short_namer(max_len))
 
@@ -222,6 +237,10 @@ class Chain:
                 if pair[0] in have and pair[1] in have and (not self.learned_only or own & set(pair)):
                     occ.setdefault(pair, []).append(runs[i: i + 2])
         pairs = [k for k in occ if _depth(k) < skillkit.MAX_DEPTH]
+        if self.max_length is not None:
+            from murmind.skilllearn.phases import length_of
+
+            pairs = [k for k in pairs if length_of({"steps": [{"skill": s} for s in k]}, self.length) <= self.max_length]
         if not pairs:
             return []
         w = np.array([len(occ[k]) for k in pairs], float)
@@ -286,14 +305,15 @@ class SkillLibraries:
     max_skills: most learned skills per library. memory: generations of a lineage's own evidence kept for the
     operators. near / bounds: passed to validate. log_path / tree_path: JSON lines of record() and of the pool.
     diversity: record() adds "diversity" (murmind.skilllearn.diversity.diversity: genotypes, block distance, use
-    entropy, division of labour).
+    entropy, division of labour). limits: bounds of new composites, {max_blocks, max_alts, max_conds, max_repeat,
+    max_depth, min_length, max_length, length: blocks | primitives} (murmind.skilllearn.phases.limits).
     """
 
     def __init__(self, n: int, base: list[str], operators: list | None = None, max_skills: int = 8, memory: int = 2,
                  seed: int = 0, initial: list[str] | None = None, near: float = 0.05, bounds: dict | None = None,
                  log_path: str | None = None, tree_path: str | None = None, max_name: int = 64,
                  success: Callable[[dict], bool | None] = default_success, prune: bool = True,
-                 diversity: bool = True):
+                 diversity: bool = True, limits: dict | None = None):
         self.n, self.base = n, list(base)
         self.diversity = diversity  # record() measures the libraries' diversity (murmind.skilllearn.diversity)
         self.operators = default_operators() if operators is None else list(operators)
@@ -325,6 +345,10 @@ class SkillLibraries:
         self.species: np.ndarray | None = None  # species per agent at the last SharedFitness selection
         self.archive = None  # a maintain.Archive keeps its elites' skills registered
         self.rules = None  # a phase's rules (murmind.skilllearn.phases.PhaseRules): forbidden and allowed categories
+        if limits:  # bounds of new composites (max_blocks, max_alts, max_conds, max_repeat, max_depth, min_length,
+            from murmind.skilllearn.phases import limits as _limits  # max_length, length)
+
+            self.rules = _limits(**limits)
         self._log = open(log_path, "w") if log_path else None
         self._tree = open(tree_path, "w") if tree_path else None
         for name in initial or []:
@@ -439,11 +463,12 @@ class SkillLibraries:
     def adopt(self, p: SkillProposal, agent: int = -1, operator: str = "") -> str | None:
         """Register a proposal once, globally, and return its name; a proposal whose definition is that of a skill
         in the pool returns that skill's name; an invalid one returns None."""
-        if self.rules is not None and self.rules.forbidden:
-            bad = self.rules.refuses(p.kind, p.definition)
-            if bad:
-                self.events.append({"op": operator, "agent": agent, "rejected": p.name,
-                                    "errors": [f"this phase forbids {', '.join(bad)} content"]})
+        if self.rules is not None:
+            bad = self.rules.refuses(p.kind, p.definition) if self.rules.forbidden else []
+            errs = ([f"this phase forbids {', '.join(bad)} content"] if bad else []) + \
+                [f"over this phase's bounds: {e}" for e in self.rules.over_caps(p.kind, p.definition)]
+            if errs:
+                self.events.append({"op": operator, "agent": agent, "rejected": p.name, "errors": errs[:2]})
                 return None
         k = _key(p)
         if k in self._keys and self._keys[k] in self.pool:
@@ -548,11 +573,20 @@ class SkillLibraries:
             for op in self.operators:
                 self.events += op(self, a, self.rng)
 
-    def next_generation(self, scores, select: Callable | None = None, alive=None) -> np.ndarray:
-        """Generation by generation: a parent for every slot by `select(scores, rng, alive)` (default Tournament(3)),
-        then inherit and vary. Returns the parents."""
+    def next_generation(self, scores, select: Callable | None = None, alive=None, calls=None) -> np.ndarray:
+        """Generation by generation: a parent for every slot by `select(scores, rng, alive)` (default Tournament(3);
+        with `calls`, each agent's model calls, passed on as calls=), then inherit and vary. Returns the parents."""
         scores = np.asarray(scores, float)
-        parents = (select or Tournament())(scores, self.rng, None if alive is None else np.asarray(alive, bool))
+        sel = select or Tournament()
+        live = None if alive is None else np.asarray(alive, bool)
+        import inspect
+
+        try:
+            takes = "calls" in inspect.signature(sel).parameters
+        except (TypeError, ValueError):
+            takes = False
+        parents = sel(scores, self.rng, live, calls=np.asarray(calls)) if calls is not None and takes else \
+            sel(scores, self.rng, live)
         self.generation += 1
         self.inherit(np.arange(self.n), parents)
         self.vary(np.arange(self.n))
@@ -585,7 +619,7 @@ class SkillLibraries:
         ops: dict = {}
         for e in self.events:
             c = ops.setdefault(e.get("op") or "?", {})
-            for k in ("added", "removed", "rejected", "error"):
+            for k in ("added", "removed", "rejected", "error", "model_calls"):
                 if k in e:
                     c[k] = c.get(k, 0) + 1
         row = {"generation": self.generation, **extra,
@@ -666,7 +700,10 @@ class SkillLibraries:
                 **({"maintain": self._maintain_state()} if self._maintained() else {}),
                 **({"rules": {"allowed": None if self.rules.allowed is None else sorted(self.rules.allowed),
                               "forbidden": sorted(self.rules.forbidden), "keep": self.rules.keep,
-                              "frozen": self.rules.frozen}} if self.rules is not None else {})}
+                              "frozen": self.rules.frozen,
+                              "length": self.rules.length,
+                              **{k: getattr(self.rules, k) for k in self.rules.CAPS if getattr(self.rules, k) is not None}}}
+                if self.rules is not None else {})}
 
     def _maintained(self) -> bool:
         return self.mutation_scale is not None or self.protect > 0 or self.species is not None or self.archive is not None

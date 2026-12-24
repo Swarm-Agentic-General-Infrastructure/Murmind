@@ -1,0 +1,17 @@
+# A sweep of skill length against the deliberation cost (score versus model calls), over skill_evolution.yaml:
+#   murmind sweep examples/scenarios/skill_evolution.yaml --grid-file examples/skill_evolution/tradeoff_sweep.yaml \
+#       --out runs/tradeoff.jsonl --device cpu
+# Each row's result has the task score (delivered, per_robot_per_min) next to calls_per_min, call_interval_s,
+# realtime_factor, bad_share and effective_genotypes of the last generation.
+seeds: 2
+set:
+  world.device: cpu
+  vars.n: 20
+  vars.seeds: 80
+  vars.half: 10.0
+  duration: 60
+  generations.count: 6
+  libraries.limits.length: primitives     # lengths counted as primitives, every level expanded, repeats included
+grid:
+  libraries.limits.max_length: [4, 8, 16]
+  libraries.selection.call_cost: [0.0, 0.05]

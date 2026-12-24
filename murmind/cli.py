@@ -36,6 +36,19 @@ def _pairs(items: list[str], many: bool) -> dict:
     return out
 
 
+def grid_file(path: str | None) -> tuple[dict, dict, int | None]:
+    """A sweep file: {grid: {key: [values]}, set: {key: value}, seeds: S} -> (grid, set, seeds)."""
+    if not path:
+        return {}, {}, None
+    from murmind.scenario import ScenarioError, read
+
+    d = read(path)
+    grid = d.get("grid") or {}
+    if not isinstance(grid, dict) or not all(isinstance(v, list) for v in grid.values()):
+        raise ScenarioError(f"{path}: grid is key -> [values]")
+    return grid, dict(d.get("set") or {}), d.get("seeds")
+
+
 def _list(kind: str | None) -> None:
     from importlib.metadata import entry_points
 
@@ -126,7 +139,9 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("scenario")
     s.add_argument("--grid", nargs="*", default=[], metavar="K=V1,V2", help="keys to vary")
     s.add_argument("--set", nargs="*", default=[], metavar="K=V", help="fixed overrides")
-    s.add_argument("--seeds", type=int, default=3, help="seeds 0..S-1")
+    s.add_argument("--seeds", type=int, default=None, help="seeds 0..S-1 (default 3, or the grid file's)")
+    s.add_argument("--grid-file", default=None, help="a sweep file: {grid: {key: [values]}, set: {...}, seeds: S}; "
+                                                      "--grid and --set add to it")
     s.add_argument("--out", default=None, help="results as JSON lines; finished runs are skipped on restart")
     s.add_argument("--device", default=None)
     s.add_argument("--record-dir", default=None, help="also record every run (.mrec)")
@@ -163,7 +178,9 @@ def main(argv: list[str] | None = None) -> int:
         elif a.cmd == "sweep":
             from murmind import bench
 
-            base, grid = _pairs(a.set, False), _pairs(a.grid, True)
+            fgrid, fset, fseeds = grid_file(a.grid_file)
+            base, grid = {**fset, **_pairs(a.set, False)}, {**fgrid, **_pairs(a.grid, True)}
+            a.seeds = a.seeds if a.seeds is not None else (fseeds or 3)
             sc = scenario.load(a.scenario, base)
             for point in bench.grid_points(grid):  # every grid point must be a valid scenario before anything runs
                 sc.with_overrides(point)

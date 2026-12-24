@@ -243,6 +243,22 @@ MAX_BLOCKS = 16  # blocks of a structured composite
 MAX_ALTS = 4  # alternatives of a block (its own skill included)
 MAX_CONDS = 3  # conditions per when / unless / until list
 MAX_REPEAT = 16
+LIMITS = ("MAX_BLOCKS", "MAX_ALTS", "MAX_CONDS", "MAX_REPEAT", "MAX_DEPTH")
+
+
+def set_limits(max_blocks: int | None = None, max_alts: int | None = None, max_conds: int | None = None,
+               max_repeat: int | None = None, max_depth: int | None = None) -> dict:
+    """Change the global bounds of composites (None: keep); returns the previous ones, to restore with
+    set_limits(**previous). Per-phase bounds that are lower: murmind.skilllearn.phases.PhaseRules."""
+    g = globals()
+    prev = {k.lower(): g[k] for k in LIMITS}
+    for k, v in (("MAX_BLOCKS", max_blocks), ("MAX_ALTS", max_alts), ("MAX_CONDS", max_conds),
+                 ("MAX_REPEAT", max_repeat), ("MAX_DEPTH", max_depth)):
+        if v is not None:
+            if not isinstance(v, int) or isinstance(v, bool) or v < 1:
+                raise SkillError(f"{k.lower()} must be a positive integer, got {v!r}")
+            g[k] = v
+    return prev
 
 
 @dataclass

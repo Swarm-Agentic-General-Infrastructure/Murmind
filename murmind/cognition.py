@@ -208,6 +208,7 @@ class Cognition:
         # genes with regulated blocks (murmind.genes): their interpreter, made on first use; per-agent parameter values
         # of genes, alleles(agent, gene) -> dict or None (e.g. SkillLibraries.allele)
         self.genes = None
+        self.calls = np.zeros(world.n, np.int64)  # model decisions of each slot's current occupant
         self.alleles = alleles
         world.attach(self)
 
@@ -379,6 +380,7 @@ class Cognition:
                 del d[a]
         if self.genes is not None:
             self.genes.forget(ids)
+        self.calls[np.asarray(ids, int)] = 0
         if self.channel is not None:
             for a in s:
                 if self.channel.inbox[a]:
@@ -682,6 +684,7 @@ class Cognition:
                 if rcpt is not None:
                     self.transfer.send(w.time, a, x.skill, rcpt, "model")
         self.stats["decisions"] += 1
+        self.calls[a] += 1
         self._write_log(a, ev, prompt, answer, dec, None)
 
     def _recipients(self, a: int, to: str | None, refs: dict) -> np.ndarray | None:

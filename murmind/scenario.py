@@ -459,6 +459,9 @@ class Libraries:
     prune: bool = _doc(True, "unregister skills no library holds")
     log: bool | str = _doc(True, "one line per generation: true (generations.jsonl in the output dir), a path or false")
     tree: bool | str = _doc(True, "every skill that enters the pool: true (skill_tree.jsonl), a path or false")
+    limits: dict | None = _doc(None, "bounds of new composites: max_blocks, max_alts, max_conds, max_repeat, max_depth, "
+                                     "min_length, max_length, length (blocks | primitives); bounds above the global ones "
+                                     "raise those (murmind.skilllearn.phases.limits)")
     transfer: Transfer | None = _doc(None, "skills sent between neighbors over the channel "
                                            "(murmind.skilllearn.SkillTransfer); needs cognition.channel")
 
@@ -1179,7 +1182,10 @@ class _Evolution:
         if run.decision_log is not None and run.decision_log.rows is not None:
             libs.observe(run.decision_log.rows)
         timing = next((b.timing for b in self.shared["backends"].values() if hasattr(b, "timing")), None)
-        row = libs.record(metric=r["result"], decisions=stats.get("decisions"), wakes=stats.get("wakes"),
+        alive = run.world.alive.numpy() > 0
+        calls = np.asarray(cog.calls, float) if cog is not None else None
+        self.trade = tradeoff(s.duration, wall, calls, alive, libs)
+        row = libs.record(metric=r["result"], **self.trade, decisions=stats.get("decisions"), wakes=stats.get("wakes"),
                           invalid=stats.get("invalid"), by_event=stats.get("by_event"),
                           score={"mean": round(float(scores.mean()), 3), "max": float(scores.max()) if
                                  not float(scores.max()).is_integer() else int(scores.max()),
@@ -1192,7 +1198,7 @@ class _Evolution:
             print(json.dumps({**pre, "generation": g, **r["result"], "library": row["library"]["mean_size"],
                               "distinct": row["library"]["distinct"], "new": len(row["new"])}), flush=True)
         if g < s.generations.count - 1:
-            libs.next_generation(scores, self.select)
+            libs.next_generation(scores, self.select, calls=calls)
 
     def close(self) -> None:
         self.libs.close()
@@ -1205,12 +1211,39 @@ class _Evolution:
         summary = {"generations": G.count, "curve": self.curve, "final_library": dict(libs.frequencies().most_common()),
                    "pool": len(libs.pool)}
         r = self.r
+        res = {**r["result"], **(getattr(self, "trade", None) or {})}
+        summary["tradeoff"] = getattr(self, "trade", None)
         if o is not None:
             (o / "summary.json").write_text(json.dumps(summary, indent=1, default=float))
-            (o / s.outputs.result).write_text(json.dumps({"result": r["result"], **summary}, indent=1, default=float))
-        return {"task": self.sc.name, "seed": s.seed, "result": r["result"], "series": self.curve,
+            (o / s.outputs.result).write_text(json.dumps({"result": res, **summary}, indent=1, default=float))
+        return {"task": self.sc.name, "seed": s.seed, "result": res, "series": self.curve,
                 "generations": G.count, "wall_s": round(wall, 2),
                 "realtime_factor": round(G.count * s.duration / max(wall, 1e-9), 2)}
+
+
+def tradeoff(sim_s: float, wall_s: float, calls, alive, libs=None) -> dict:
+    """The numbers of the score-versus-calls trade-off of one episode or window: model calls per robot per simulated
+    minute, simulated seconds per call of one robot (call_interval_s), wall-clock speed (realtime_factor), the share
+    of living robots holding a skill judged worse than its reference (bad_share, with a SkillValue) and the
+    effective number of library genotypes (with libraries)."""
+    out = {}
+    if calls is not None:
+        alive = np.asarray(alive, bool)[: len(calls)]
+        c = np.asarray(calls, float)[alive]
+        total = float(c.sum())
+        out["calls_per_min"] = round(60.0 * total / max(len(c), 1) / sim_s, 4) if sim_s > 0 else None
+        out["call_interval_s"] = round(sim_s * len(c) / total, 3) if total else None
+    out["realtime_factor"] = round(sim_s / wall_s, 3) if wall_s > 0 else None
+    if libs is not None:
+        ids = [a for a in range(libs.n) if a < len(alive) and alive[a]]
+        val = getattr(libs, "value", None)
+        if val is not None and ids:
+            out["bad_share"] = round(sum(1 for a in ids if any(val.worse(a, k) for k in libs.libs[a])) / len(ids), 4)
+        if libs.diversity:
+            from murmind.skilllearn.diversity import diversity
+
+            out["effective_genotypes"] = diversity(libs, alive[: libs.n])["effective_genotypes"]
+    return out
 
 
 def make_libraries(sc: Scenario, n: int, out: Path | None):
@@ -1235,7 +1268,7 @@ def make_libraries(sc: Scenario, n: int, out: Path | None):
     return SkillLibraries(n, L.base, operators=ops, max_skills=L.max_skills, memory=L.memory,
                           seed=sc.spec.seed if L.seed is None else L.seed, initial=L.initial, near=L.near, bounds=L.bounds,
                           log_path=path(L.log, "generations.jsonl"), tree_path=path(L.tree, "skill_tree.jsonl"),
-                          max_name=L.max_name, prune=L.prune)
+                          max_name=L.max_name, prune=L.prune, limits=L.limits)
 
 
 def make_transfer(sc: Scenario, libs, run):
@@ -2455,11 +2488,14 @@ class Run:
         parent = "uniform"
         if P.parent is not None:
             opts = _resolve_options(sc, P.parent.options, self.rng, self)
-            score = opts.get("score")
-            if isinstance(score, dict) and "type" in score:
-                o = dict(score)
-                fn = registry.get("score", o.pop("type"))
-                opts["score"] = lambda world, fn=fn, o=o: fn(self, **o)
+            for key in ("score", "calls"):
+                v = opts.get(key)
+                if isinstance(v, dict) and "type" in v:
+                    o = dict(v)
+                    fn = registry.get("score", o.pop("type"))
+                    opts[key] = lambda world, fn=fn, o=o: fn(self, **o)
+            if (opts.get("call_cost") or opts.get("lexicographic") is not None) and opts.get("calls") is None:
+                opts["calls"] = lambda world: model_calls_score(self)
             parent = {"type": P.parent.type, **opts}
         return PopulationPolicy(P.mode, P.size, P.growth, parent)
 
@@ -3060,6 +3096,13 @@ class ObjectSeen:
 def deliveries_score(run) -> np.ndarray:
     """Objects each agent delivered (credited to the holders, murmind.regions)."""
     return run.regions.deliveries()
+
+
+@registry.register("score", "model_calls")
+def model_calls_score(run) -> np.ndarray:
+    """Model decisions of each slot's current occupant (Cognition.calls; zeros without cognition)."""
+    cog = run.cognition
+    return np.asarray(cog.calls, float) if cog is not None else np.zeros(run.world.n)
 
 
 @registry.register("score", "attribute")

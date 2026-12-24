@@ -164,6 +164,38 @@ def _scores(world, score) -> np.ndarray:
     return np.asarray(a.numpy(), float)
 
 
+def deliberation(scores: np.ndarray, calls, call_cost: float = 0.0) -> np.ndarray:
+    """Scores minus a deliberation cost: call_cost per model call (`calls`: per agent; None or cost 0: unchanged)."""
+    s = np.asarray(scores, float)
+    if calls is None or not call_cost:
+        return s
+    return s - float(call_cost) * np.asarray(calls, float)
+
+
+def best_of(draw: np.ndarray, scores: np.ndarray, calls=None, lexicographic: float | None = None) -> np.ndarray:
+    """The winner of each row of drawn candidates (indices into scores): the highest score (ties: the first drawn);
+    with `lexicographic` (a relative tolerance) and `calls`, among the candidates within that share of the best
+    score, the one with the fewest model calls (ties: the higher score, then the first drawn)."""
+    s = scores[draw]
+    if lexicographic is None or calls is None:
+        return draw[np.arange(len(draw)), s.argmax(1)]
+    c = np.asarray(calls, float)[draw]
+    top = s.max(1, keepdims=True)
+    near = s >= top - float(lexicographic) * np.abs(top)
+    out = np.empty(len(draw), dtype=draw.dtype)
+    for i in range(len(draw)):
+        cand = np.flatnonzero(near[i])
+        j = cand[np.lexsort((np.arange(len(cand)), -s[i, cand], c[i, cand]))[0]]
+        out[i] = draw[i, j]
+    return out
+
+
+def _calls_of(world, calls):
+    if calls is None:
+        return None
+    return _scores(world, calls)
+
+
 @registry.register("parent", "uniform")
 def uniform_parent():
     """Each refill's parent: a living agent drawn uniformly (with replacement)."""
@@ -173,26 +205,33 @@ def uniform_parent():
 
 
 @registry.register("parent", "fitness")
-def fitness_parent(score):
+def fitness_parent(score, calls=None, call_cost: float = 0.0):
     """Each refill's parent drawn with probability proportional to its score (negative scores count as 0; all 0:
-    uniform). `score`: an attribute name or fn(world) -> (N,) array."""
+    uniform). `score`: an attribute name or fn(world) -> (N,) array. calls / call_cost: each agent's model calls (as
+    score) and a deliberation cost per call subtracted from its score."""
     def rule(world, living, slots, rng):
-        s = np.maximum(_scores(world, score)[living], 0.0)
+        s = np.maximum(deliberation(_scores(world, score), _calls_of(world, calls), call_cost)[living], 0.0)
         p = s / s.sum() if s.sum() > 0 else None
         return living[rng.choice(len(living), len(slots), p=p)]
     return rule
 
 
 @registry.register("parent", "tournament")
-def tournament_parent(score, k: int = 3):
+def tournament_parent(score, k: int = 3, calls=None, call_cost: float = 0.0, lexicographic: float | None = None):
     """Each refill's parent: the best of k living agents drawn uniformly (with replacement; ties: the first drawn).
-    `score`: an attribute name or fn(world) -> (N,) array."""
+    `score`: an attribute name or fn(world) -> (N,) array. calls: each agent's model calls (as score); call_cost: a
+    deliberation cost per call subtracted from the score; lexicographic: among the drawn agents within this share of
+    the best score, the one with the fewest calls wins (`best_of`)."""
     assert k >= 1, "tournament size k must be at least 1"
 
     def rule(world, living, slots, rng):
         pick = rng.integers(0, len(living), (len(slots), k))
-        s = _scores(world, score)[living][pick]
-        return living[pick[np.arange(len(slots)), s.argmax(1)]]
+        c = _calls_of(world, calls)
+        if c is None and lexicographic is None and not call_cost:
+            s = _scores(world, score)[living][pick]
+            return living[pick[np.arange(len(slots)), s.argmax(1)]]
+        s = deliberation(_scores(world, score), c, call_cost)[living]
+        return living[best_of(pick, s, None if c is None else c[living], lexicographic)]
     return rule
 
 

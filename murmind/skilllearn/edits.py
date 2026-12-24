@@ -243,8 +243,9 @@ class Edit:
 
     def __init__(self, p: float = 0.1, weights: dict | None = None, skills: Callable | None = None,
                  conditions: list[str] | None = None, keep: bool = False, tries: int = 5, name: str | None = None,
-                 max_repeat: int = 8, allowed=None):
+                 max_repeat: int = 8, allowed=None, compress_on_full: bool = False):
         self.allowed = None if allowed is None else set(allowed)  # categories it may add or remove (phases)
+        self.compress_on_full = compress_on_full  # a full gene makes room by moving a repeated part into a sub-gene
         self.p, self.weights = p, dict(weights or self.WEIGHTS)
         self.skills, self.conditions, self.keep, self.tries = skills, conditions, keep, tries
         self.name = name or ("duplicate" if keep else self.name)
@@ -321,7 +322,7 @@ class Edit:
             if e is None or (rules is not None and not rules.permits(defn, e)):
                 continue
             try:
-                child = apply_edit(defn, e, lambda: next_inno(libs))
+                child = fit_edit(libs, agent, defn, e, rules, self.compress_on_full, parent)
             except EditError:
                 continue
             name = adopt_definition(libs, agent, child, parent, self.name)
@@ -340,8 +341,96 @@ def _rules(op, libs):
 
     if r is None:
         return PhaseRules(allowed=allowed)
-    both = allowed if r.allowed is None else allowed & r.allowed
-    return PhaseRules(allowed=both, forbidden=r.forbidden, keep=r.keep, frozen=r.frozen)
+    import dataclasses
+
+    return dataclasses.replace(r, allowed=allowed if r.allowed is None else allowed & r.allowed)
+
+
+# ---- room in a full gene --------------------------------------------------------------------------------
+def blocks_cap(rules) -> int:
+    """The most blocks a gene may have: the phase's bound, else the global one (skillkit.MAX_BLOCKS)."""
+    return rules.blocks_cap() if rules is not None else skillkit.MAX_BLOCKS
+
+
+def _content(b: dict) -> str:
+    return json.dumps({k: v for k, v in b.items() if k != "inno"}, sort_keys=True, default=str)
+
+
+def compress(libs, agent: int, defn: dict, avoid: int | None = None, name: str | None = None):
+    """Make room in a gene without losing content: a run of blocks that repeats in it (or that another gene of the
+    agent's library also has) becomes a sub-gene, referenced by one block in its place. The run never spans the
+    gap before block `avoid` (where something is to go in). Returns (definition, positions: old block -> new
+    block) or None when nothing repeats."""
+    st = defn["steps"]
+    keys = [_content(b) for b in st]
+    n = len(st)
+    best = None  # (saved, length, starts)
+
+    def clear(i, L):
+        return avoid is None or not (i < avoid < i + L)
+
+    for L in range(n // 2, 1, -1):  # repeated inside the gene: every occurrence goes
+        for i in range(n - L + 1):
+            seg = keys[i: i + L]
+            starts, j = [], 0
+            while j <= n - L:
+                if keys[j: j + L] == seg and clear(j, L):
+                    starts.append(j)
+                    j += L
+                else:
+                    j += 1
+            if len(starts) >= 2 and (best is None or len(starts) * (L - 1) > best[0]):
+                best = (len(starts) * (L - 1), L, starts)
+    if best is None:  # shared with another gene of the agent
+        other_keys = [[_content(b) for b in definition(g, libs)["steps"]] for g in genes_of(libs, agent) if g != name]
+        for L in range(n - 1, 1, -1):
+            for i in range(n - L + 1):
+                seg = keys[i: i + L]
+                if clear(i, L) and any(ok[j: j + L] == seg for ok in other_keys for j in range(len(ok) - L + 1)):
+                    best = (L - 1, L, [i])
+                    break
+            if best is not None:
+                break
+    if best is None:
+        return None
+    _, L, starts = best
+    seg = copy.deepcopy(st[starts[0]: starts[0] + L])
+    refs = sorted(set(re.findall(r"\$([A-Za-z_][A-Za-z0-9_]*)", json.dumps(seg))))
+    params = {p: defn["params"][p] for p in refs if p in defn.get("params", {})}
+    sub = adopt_definition(libs, agent, {"steps": seg, "params": params}, None, "compress",
+                           "Part of " + (name or "a skill") + ".")
+    if sub is None:
+        return None
+    ref = skillkit.Step(**{"skill": sub, "args": {p: f"${p}" for p in params}, "inno": next_inno(libs)}).to_dict()
+    out, pos, i = [], [], 0
+    while i < n:
+        if i in starts:
+            pos += [len(out)] * L
+            out.append(copy.deepcopy(ref))
+            i += L
+        else:
+            pos.append(len(out))
+            out.append(copy.deepcopy(st[i]))
+            i += 1
+    return {"steps": out, "params": copy.deepcopy(defn.get("params", {}))}, pos
+
+
+def fit_edit(libs, agent: int, defn: dict, e: dict, rules=None, compress_on_full: bool = False,
+             name: str | None = None) -> dict:
+    """apply_edit; an insertion into a gene that is full (blocks_cap) either makes room by `compress` (with
+    compress_on_full) or is refused (EditError). Nothing else of the gene is taken out to make room."""
+    cap = blocks_cap(rules)
+    if e.get("op") == "insert" and len(defn["steps"]) >= cap:
+        at = e.get("at")
+        if not compress_on_full or not isinstance(at, int):
+            raise EditError(f"the gene is full ({cap} blocks)")
+        packed = compress(libs, agent, defn, avoid=at, name=name)
+        if packed is None or len(packed[0]["steps"]) >= cap:
+            raise EditError(f"the gene is full ({cap} blocks) and has no repeated part to move into a sub-gene")
+        d2, pos = packed
+        e = {**e, "at": len(d2["steps"]) if at >= len(pos) else pos[at]}
+        return apply_edit(d2, e, lambda: next_inno(libs))
+    return apply_edit(defn, e, lambda: next_inno(libs))
 
 
 class Mutate:
@@ -517,23 +606,30 @@ class Revise:
     """A model edits a gene whose observed value is below its reference (SkillValue.worse; with `always`, any gene).
     backend: a callable prompt -> text, or a ModelBackend (as LLMSummarizer). The answer's edits are applied in order;
     an edit that does not apply is dropped; the result is validated and replaces the gene in the agent's library.
-    With probability `p` per call; at most `max_edits` edits."""
+    With probability `p` per call; at most `max_edits` edits. Every revision is a model call: `every` keeps a robot's
+    revisions at least that many records (generations or windows) apart; each event carries model_calls: 1, counted
+    per operator in the records."""
 
     name = "revise"
 
     def __init__(self, backend, p: float = 1.0, max_edits: int = 3, template: str = REVISE_TEMPLATE, always: bool = False,
-                 skills: Callable | None = None, model: str | None = None, max_tokens: int = 512, allowed=None):
+                 skills: Callable | None = None, model: str | None = None, max_tokens: int = 512, allowed=None,
+                 compress_on_full: bool = False, every: int = 0):
         self.allowed = None if allowed is None else set(allowed)  # categories it may add or remove (phases)
+        self.compress_on_full = compress_on_full  # as Edit's
+        self.every = int(every)
+        self.revised: dict[int, int] = {}  # agent -> libs.windows at its last revision
         self.backend, self.p, self.max_edits, self.template, self.always = backend, p, max_edits, template, always
         self.skills, self.model, self.max_tokens = skills, model, max_tokens
         self.calls = 0
         self.last_prompt = None
 
     def state_dict(self) -> dict:
-        return {"calls": self.calls}
+        return {"calls": self.calls, **({"revised": {str(a): w for a, w in self.revised.items()}} if self.revised else {})}
 
     def load_state_dict(self, d: dict) -> None:
         self.calls = int(d["calls"])
+        self.revised = {int(a): int(w) for a, w in d.get("revised", {}).items()}
 
     def ask(self, prompt: str) -> str:
         if not hasattr(self.backend, "submit"):
@@ -573,30 +669,33 @@ class Revise:
         cand = [g for g in genes_of(libs, agent) if self.always or (val is not None and val.worse(agent, g))]
         if not cand:
             return []
+        if self.every and libs.windows - self.revised.get(agent, -self.every) < self.every:
+            return []
         gene = cand[int(rng.integers(len(cand)))]
         self.calls += 1
+        self.revised[agent] = libs.windows
         self.last_prompt = pr = self.prompt(libs, agent, gene)
         try:
             ans = json.loads(_json_part(self.ask(pr)))
             edits = list(ans.get("edits") or [])[: self.max_edits]
         except (ValueError, AttributeError, TypeError):
-            return [{"op": self.name, "agent": agent, "gene": gene, "error": "no edits"}]
+            return [{"op": self.name, "model_calls": 1, "agent": agent, "gene": gene, "error": "no edits"}]
         d, done = definition(gene, libs), []
         rules = _rules(self, libs)
         for e in edits:
             if rules is not None and (not isinstance(e, dict) or not rules.permits(d, e)):
                 continue
             try:
-                d = apply_edit(d, e, lambda: next_inno(libs))
+                d = fit_edit(libs, agent, d, e, rules, self.compress_on_full, gene)
                 done.append(e)
             except (EditError, TypeError, KeyError, skillkit.SkillError):
                 continue
         if not done:
-            return [{"op": self.name, "agent": agent, "gene": gene, "error": "no edit applied"}]
+            return [{"op": self.name, "model_calls": 1, "agent": agent, "gene": gene, "error": "no edit applied"}]
         name = adopt_definition(libs, agent, d, gene, self.name)
         if name is None or not replace_in_library(libs, agent, gene, name):
-            return [{"op": self.name, "agent": agent, "gene": gene, "rejected": True, "edits": done}]
-        return [{"op": self.name, "agent": agent, "added": name, "from": gene, "edits": done}]
+            return [{"op": self.name, "model_calls": 1, "agent": agent, "gene": gene, "rejected": True, "edits": done}]
+        return [{"op": self.name, "model_calls": 1, "agent": agent, "added": name, "from": gene, "edits": done}]
 
 
 def _json_part(text: str) -> str:

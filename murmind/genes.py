@@ -35,19 +35,19 @@ import numpy as np
 
 from murmind import skillkit
 from murmind.conditions import PREDICATES, parse_cond, parse_until
-from murmind.skillkit import MAX_ALTS, MAX_BLOCKS, MAX_CONDS, MAX_REPEAT, ON_FAIL, Composite, SkillError, Step
+from murmind.skillkit import ON_FAIL, Composite, SkillError, Step
 
 ALT_KEYS = {"skill", "args", "when", "unless"}
 
 
 def check_blocks(steps: list[Step], params: dict) -> None:
     """Raise SkillError if the blocks of a structured composite break a rule or a bound."""
-    if len(steps) > MAX_BLOCKS:
-        raise SkillError(f"a gene has at most {MAX_BLOCKS} blocks, this one {len(steps)}")
+    if len(steps) > skillkit.MAX_BLOCKS:
+        raise SkillError(f"a gene has at most {skillkit.MAX_BLOCKS} blocks, this one {len(steps)}")
     for n, s in enumerate(steps):
         where = f"block {n}"
-        if not isinstance(s.alts, list) or len(s.alts) + 1 > MAX_ALTS:
-            raise SkillError(f"{where}: at most {MAX_ALTS - 1} alternatives besides its own skill")
+        if not isinstance(s.alts, list) or len(s.alts) + 1 > skillkit.MAX_ALTS:
+            raise SkillError(f"{where}: at most {skillkit.MAX_ALTS - 1} alternatives besides its own skill")
         for a in s.alts:
             if not isinstance(a, dict) or "skill" not in a or set(a) - ALT_KEYS:
                 raise SkillError(f"{where}: an alternative is {{skill, args, when, unless}}, got {a!r}")
@@ -62,8 +62,8 @@ def check_blocks(steps: list[Step], params: dict) -> None:
         if isinstance(r, str):
             if not r.startswith("$") or r[1:] not in params:
                 raise SkillError(f"{where}: repeat {r!r} must be a number or a parameter of the gene ($name)")
-        elif not isinstance(r, int) or isinstance(r, bool) or not 1 <= r <= MAX_REPEAT:
-            raise SkillError(f"{where}: repeat must be an integer in 1..{MAX_REPEAT}, got {r!r}")
+        elif not isinstance(r, int) or isinstance(r, bool) or not 1 <= r <= skillkit.MAX_REPEAT:
+            raise SkillError(f"{where}: repeat must be an integer in 1..{skillkit.MAX_REPEAT}, got {r!r}")
         if s.on_fail not in ON_FAIL:
             raise SkillError(f"{where}: on_fail must be one of {', '.join(ON_FAIL)}, got {s.on_fail!r}")
         if s.inno is not None and (not isinstance(s.inno, int) or isinstance(s.inno, bool)):
@@ -79,8 +79,8 @@ def _check_args(args: dict, params: dict, where: str) -> None:
 def _check_conds(conds, params: dict, where: str, parse) -> None:
     if not isinstance(conds, list):
         raise SkillError(f"{where}: a list of conditions")
-    if len(conds) > MAX_CONDS:
-        raise SkillError(f"{where}: at most {MAX_CONDS} conditions")
+    if len(conds) > skillkit.MAX_CONDS:
+        raise SkillError(f"{where}: at most {skillkit.MAX_CONDS} conditions")
     for t in conds:
         c = parse(t)
         for _, v in c.args:

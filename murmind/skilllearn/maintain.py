@@ -87,7 +87,8 @@ class SharedFitness:
         self.libs, self.threshold, self.select = libs, threshold, select or Tournament()
         self.reps: list = []
 
-    def __call__(self, scores: np.ndarray, rng: np.random.Generator, alive: np.ndarray | None = None) -> np.ndarray:
+    def __call__(self, scores: np.ndarray, rng: np.random.Generator, alive: np.ndarray | None = None,
+                 calls=None) -> np.ndarray:
         sp, self.reps = species(self.libs, self.threshold, alive, self.reps)
         self.libs.species = sp
         s = np.asarray(scores, float)
@@ -95,7 +96,7 @@ class SharedFitness:
         s = s - (s[live].min() if live.any() else 0.0) + 1e-9
         size = np.bincount(sp[live], minlength=int(sp.max()) + 1 if live.any() else 0)
         shared = np.where(live, s / np.maximum(size[np.maximum(sp, 0)], 1), s)
-        return self.select(shared, rng, alive)
+        return self.select(shared, rng, alive) if calls is None else self.select(shared, rng, alive, calls=calls)
 
     def describe(self) -> dict:
         return {"selection": "shared", "threshold": self.threshold}

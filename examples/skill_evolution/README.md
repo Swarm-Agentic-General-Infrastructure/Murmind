@@ -114,3 +114,22 @@ A population's simulation advances by at most the declared latency per round tri
 ## Staged training
 
 `staged.yaml` trains the foragers in stages (`murmind stages examples/skill_evolution/staged.yaml --out runs/staged`). First a pool of robots, each alone: they share the arena but see no neighbors, send no messages and pass no skills, their prompt says nothing of other robots, and their libraries may hold core and environment content only. Then groups that grow: the members of the previous group stay, and newcomers sampled from the pool by diversity join one at a time, each with its own library. In the groups, edits may add or remove environment and social content only, so the core blocks a robot brought and the conditions they carry stay. Each stage ends when its conditions hold (a plateau of deliveries, no bad skills) and writes `generations.jsonl`, `skills.jsonl` and `stage.json` to `<out>/<k>_<stage>/`.
+
+## Skill length and the cost of model calls
+
+Skills are made long so that the model is called less: a robot that runs one long skill instead of asking for every primitive makes fewer model calls, waits less, and the simulation runs longer and faster for the same model capacity. Every knob below keeps today's behaviour at its default, and each can be swept (`murmind sweep --grid-file`, `murmind stages --grid-file`).
+
+| Knob | Where | Default | What it bounds |
+|---|---|---|---|
+| `max_blocks`, `max_alts`, `max_conds`, `max_repeat`, `max_depth` | `skillkit.set_limits(...)` (global), `libraries.limits` (scenario), a stage (`max_blocks: 10`), `continuous.py --max-blocks ...` | 16, 4, 3, 16, 8 | blocks of a gene, alternatives of a block (its own skill included), conditions per list, repeat count, levels of composites within composites |
+| `min_length`, `max_length`, `length` | `libraries.limits`, a stage, `continuous.py --min-length --max-length --length` | none, none, `blocks` | length of every new composite, counted as top-level blocks or as primitives (every level expanded, repeats included) |
+| `min_steps`, `max_steps` | `Summarize`, `continuous.py --min-steps --max-steps` | 2, 3 | length of the call sequences the summarizer mines |
+| `max_length`, `length` | `Chain`, `continuous.py --chain-max-length` | none, `primitives` | what the two chained skills may add up to |
+| `compress_on_full` | `Edit`, `Revise` | off | an insertion into a full gene moves a repeated (or shared) run of blocks into a sub-gene instead of being refused; nothing is removed |
+| `measure`, `call_cost` | `SkillValue` | `rate`, 0 | a skill is judged by hits per call or per simulated second (`per_time`), minus a deliberation cost per call |
+| `call_cost`, `lexicographic` | `Tournament` selection, `tournament` and `fitness` parent rules, a stage's `selection`, `continuous.py --call-cost --lexicographic` | 0, none | a cost per model call subtracted from a parent's score; or: among parents within this share of the best score, the one with the fewest calls |
+| `every` | `Revise` | 0 | records between two model revisions of one robot's skills (each revision is a model call, counted as `model_calls`) |
+
+A stage's bounds may not fall below an earlier stage's: the individual phase uses a lower `max_blocks` (10 in `staged.yaml`) so that long skills enter the group with room for social blocks (16).
+
+Every run reports the trade-off together: the task score next to `calls_per_min` (model calls per robot per simulated minute), `call_interval_s` (simulated seconds per call), `realtime_factor` (simulated per wall-clock second), `bad_share` and `effective_genotypes` (in a generations run's result and `summary.json`, in `continuous.py`'s `summary.json` "tradeoff", and per stage in `stage.json` and `stages.json`). `tradeoff_sweep.yaml` (max length x call cost over `skill_evolution.yaml`) and `staged_sweep.yaml` (the individual cap x the lexicographic tolerance) are example sweeps. Read them as a score-versus-calls curve: plot the score against `calls_per_min` for every grid point; the points no other point beats on both (a higher score with fewer calls) are the useful settings, and among them the choice is how much score a call saved is worth.

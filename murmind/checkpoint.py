@@ -608,6 +608,7 @@ def cognition_state(cog, in_flight: str = "error") -> dict:
             continue
         pending[a] = {"ticket": tk.ref(t), "event": [int(ev.kind), ev.time, ev.info], "refs": refs, "prompt": prompt}
     d = {k: getattr(cog, k) for k in _COG_ARRAYS + _COG_DICTS}
+    d["calls"] = cog.calls
     d.update({
         "n_controllers": len(cog.controllers), "pending": pending, "dropped": dropped,
         "current": {a: [s, list(p)] for a, (s, p) in cog.current.items()},
@@ -676,6 +677,8 @@ def load_cognition_state(cog, d: dict) -> None:
         setattr(cog, k, np.array(d[k], dtype=getattr(cog, k).dtype))
     for k in _COG_DICTS:
         setattr(cog, k, d[k])
+    if "calls" in d:
+        cog.calls = np.array(d["calls"], dtype=np.int64)
     cog.ids = np.nonzero(cog.ctrl >= 0)[0]
     cog.current = {int(a): (int(s), list(p)) for a, (s, p) in d["current"].items()}
     cog._updates = {int(a): (int(s), list(p)) for a, (s, p) in d["updates"].items()}
