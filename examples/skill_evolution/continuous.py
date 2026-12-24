@@ -5,6 +5,7 @@ foundation model and carries its own skill library), in one world that never res
 
     food       seeds lie in dense piles (Hecker and Moses' clustered distribution); a seed taken
                home grows back at a random spot of its own pile, so every pile keeps its size
+               (--regrow: each pile regrows at a fixed rate up to its first size)
     death      every robot lives --lifespan simulated seconds (the first robots: a random part of it)
     birth      a robot with --credit own deliveries not yet spent may have one offspring in a free
                slot beside it (murmind.evolution.Lifecycle with the reproduction rule `ready`); the
@@ -12,7 +13,8 @@ foundation model and carries its own skill library), in one world that never res
                With --population the Lifecycle's population policy bounds the population
                (fixed, floor:N, cap:N, logistic:K[:r]); free slots it refills get a parent by
                --parent (uniform, fitness, tournament[:k], local[:radius], scored by own
-               deliveries) and cost nobody credit
+               deliveries) and cost nobody credit. --replace: fixed, no earned births, refill
+               parents by own deliveries in the last --replace-window seconds
     heredity   the offspring inherits its parent's library and the parent's recent evidence, and the
                operators vary the copy (SkillLibraries.attach): Forget, Summarize, Chain
 
@@ -20,6 +22,8 @@ Selection is local and continuous: a robot reproduces from its own deliveries on
 overlap, and nothing compares robots. Every --window simulated seconds each robot's own decisions and
 outcomes join its lineage's evidence and one line goes to generations.jsonl. With --control the
 libraries are never varied (Forget only): the same world, the same rules, base skills only.
+With --frozen no operator runs at all, and --library gives every robot the same fixed library.
+--controller primitive runs the short motion primitives of primitives.py, one skill per answer.
 
     python examples/skill_evolution/continuous.py --n 60 --seeds 400 --half-size 15 --clusters 4 \
         --lifespan 120 --hours 0.1 --device cpu --out runs/cont_mock
@@ -28,9 +32,10 @@ libraries are never varied (Forget only): the same world, the same rules, base s
 
 Outputs in --out: generations.jsonl (one line per window: deliveries, population, births, deaths,
 lineage generations, decisions, library frequencies, skills that spread, appeared or died out),
-skills.jsonl (the skill tree), births.jsonl (child, parent, time, generation), run.json,
-summary.json, decisions_w<k>.jsonl.gz every --keep-logs windows, checkpoint.mckpt every
---checkpoint-every wall seconds (--resume continues from it) and with --record-at a replay.
+skills.jsonl (the skill tree), births.jsonl (child, parent, time, generation), deliveries.jsonl (time,
+robot, seeds), run.json, summary.json, decisions_w<k>.jsonl.gz every --keep-logs windows,
+checkpoint.mckpt every --checkpoint-every wall seconds (--resume continues from it) and with
+--record-at a replay.
 """
 
 from __future__ import annotations

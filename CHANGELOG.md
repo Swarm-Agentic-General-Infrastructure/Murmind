@@ -3,6 +3,9 @@
 ## Unreleased
 
 - **Population policies.** A Lifecycle can keep its population fixed, above a floor, under a cap or growing logistically toward a capacity while selection goes on. Free slots are refilled from parents chosen by a pluggable rule (`uniform`, `fitness`, `tournament`, `local`); refills inherit like any birth and are marked in the birth log. Scenario files set it under `lifecycle.population`.
+- **Motion primitives example.** `examples/skill_evolution/primitives.py`: foragers controlled through short motion primitives, one skill per answer, offered by situation; `continuous.py --controller primitive`.
+- **Continuous skill evolution.** `continuous.py` gains `--regrow` (piles regrow at a fixed rate), `--transfer periodic`, `--replace` (a fixed population refilled by recent own deliveries), `--value-forget` (a learned skill leaves when it delivers less than its first primitive), `--frozen` and `--library` (a fixed library for every robot), `--first-life`, `deliveries.jsonl`, and idle, depth and learned-call metrics per window.
+- **Resume.** `continuous.py --resume` drops delivery records and decision logs written after the checkpoint, and a finished replay is closed once.
 
 ## 0.1.0
 

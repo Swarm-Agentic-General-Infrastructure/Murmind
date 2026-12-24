@@ -35,6 +35,26 @@ python examples/skill_evolution/skill_evolution.py --generations 6 --n 50 --seco
 
 In this mock run the first generation has no learned skills yet; from the second on, robots sent 50 to 178 skills per generation, 290 were accepted over the six generations, and skills summarized in one lineage reached all 50 robots within two generations. Without `--transfer` the results are those of a run without transfer.
 
+## One continuing world
+
+`continuous.py` runs the same robots in one world that never resets: every robot lives `--lifespan` seconds, a robot with `--credit` own deliveries has an offspring in a free slot beside it, the offspring inherits the parent's library and the operators vary it, and one line goes to `generations.jsonl` every `--window` seconds.
+
+- `--controller primitive` (`primitives.py`): short motion primitives (`search_step`, `step_to`, `carry_step`, `grab`, `release`), each at most 3 s, one skill per answer. Only the skills that apply in the robot's situation are offered; a learned skill applies when its first primitive does. A learned composite runs its primitives back to back without waking the model.
+- `--regrow R`: each pile regrows R seeds per second up to its first size (default: a delivered seed grows back at once in its own pile).
+- `--transfer periodic`: every `--transfer-every` seconds each robot sends the learned skill it called most to its neighbors.
+- `--population fixed|floor:N|cap:N|logistic:K[:r]` with `--parent uniform|fitness|tournament[:k]|local[:radius]`: the Lifecycle's population policy. `--replace` is `--population fixed` without earned births, each refill's parent drawn by its own deliveries in the last `--replace-window` seconds plus `--replace-eps`.
+- `--value-forget`: a learned skill leaves a library when the lineage's rate of own deliveries within 60 s of calling it falls below that of the primitive it starts with (at least `--value-min` calls of both, decayed by `--value-decay` per window).
+- `--frozen`: no operators, libraries never change. `--library FILE`: a JSON file `{"skills": [{name, kind, description, definition}, ...], "library": [names]}` whose skills every robot starts with. Together they evaluate a fixed library.
+- `--first-life a b`: the first robots live a uniform share in [a, b] of `--lifespan`.
+- `--resume` continues from `checkpoint.mckpt` and drops the records written after it.
+
+Outputs besides those below: `deliveries.jsonl` (time, robot, seeds) and `births.jsonl`; `generations.jsonl` also has the decisions per delivery, the share of calls to learned skills, the share of robots standing still waiting for an answer (`idle_share`), the depth of held skills above the base skills, seeds left, refills and value-forgotten skills.
+
+```
+python examples/skill_evolution/continuous.py --controller primitive --replace --n 40 --seeds 200 --half-size 12 \
+    --clusters 4 --lifespan 60 --window 30 --hours 0.05 --device cpu --out runs/cont_primitive
+```
+
 ## Fast mode
 
 The run is not paced to wall time. A model answer lands after a declared latency (`--latency fixed:2`, `tokens:0.3,0.02` for 0.3 s plus 0.02 s per output token, or `recorded:<decision log>[,scale]` to draw from measured latencies), and the simulation waits for the answer before it passes that time. The results depend on the seed and the model's answers (temperature 0), not on the servers' speed; every record carries the latency model (`timing`). `--latency paced` with `--urls` runs paced to wall time instead.
