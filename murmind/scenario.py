@@ -1185,7 +1185,8 @@ class _Evolution:
         alive = run.world.alive.numpy() > 0
         calls = np.asarray(cog.calls, float) if cog is not None else None
         self.trade = tradeoff(s.duration, wall, calls, alive, libs)
-        row = libs.record(metric=r["result"], **self.trade, decisions=stats.get("decisions"), wakes=stats.get("wakes"),
+        calls_row = call_numbers(s.duration, calls, alive) if calls is not None else {}
+        row = libs.record(metric=r["result"], **calls_row, decisions=stats.get("decisions"), wakes=stats.get("wakes"),
                           invalid=stats.get("invalid"), by_event=stats.get("by_event"),
                           score={"mean": round(float(scores.mean()), 3), "max": float(scores.max()) if
                                  not float(scores.max()).is_integer() else int(scores.max()),
@@ -1221,18 +1222,21 @@ class _Evolution:
                 "realtime_factor": round(G.count * s.duration / max(wall, 1e-9), 2)}
 
 
+def call_numbers(sim_s: float, calls, alive) -> dict:
+    """Model calls per living robot per simulated minute, and simulated seconds per call of one robot."""
+    alive = np.asarray(alive, bool)[: len(calls)]
+    c = np.asarray(calls, float)[alive]
+    total = float(c.sum())
+    return {"calls_per_min": round(60.0 * total / max(len(c), 1) / sim_s, 4) if sim_s > 0 else None,
+            "call_interval_s": round(sim_s * len(c) / total, 3) if total else None}
+
+
 def tradeoff(sim_s: float, wall_s: float, calls, alive, libs=None) -> dict:
     """The numbers of the score-versus-calls trade-off of one episode or window: model calls per robot per simulated
     minute, simulated seconds per call of one robot (call_interval_s), wall-clock speed (realtime_factor), the share
     of living robots holding a skill judged worse than its reference (bad_share, with a SkillValue) and the
     effective number of library genotypes (with libraries)."""
-    out = {}
-    if calls is not None:
-        alive = np.asarray(alive, bool)[: len(calls)]
-        c = np.asarray(calls, float)[alive]
-        total = float(c.sum())
-        out["calls_per_min"] = round(60.0 * total / max(len(c), 1) / sim_s, 4) if sim_s > 0 else None
-        out["call_interval_s"] = round(sim_s * len(c) / total, 3) if total else None
+    out = call_numbers(sim_s, calls, alive) if calls is not None else {}
     out["realtime_factor"] = round(sim_s / wall_s, 3) if wall_s > 0 else None
     if libs is not None:
         ids = [a for a in range(libs.n) if a < len(alive) and alive[a]]

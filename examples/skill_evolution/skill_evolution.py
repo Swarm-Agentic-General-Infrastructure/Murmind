@@ -145,7 +145,10 @@ def main() -> None:
                     f.write(json.dumps(row) + "\n")
         libs.observe(log.rows)
         res = r["result"]
-        row = libs.record(metric=res, decisions=stats["decisions"], wakes=stats["wakes"], invalid=stats["invalid"],
+        from murmind.scenario import call_numbers
+
+        row = libs.record(metric=res, **call_numbers(a.seconds, ctrl.cog.calls, np.ones(len(scores), bool)),
+                          decisions=stats["decisions"], wakes=stats["wakes"], invalid=stats["invalid"],
                           by_event=stats["by_event"], score={"mean": round(float(scores.mean()), 3),
                                                              "max": int(scores.max()), "zero": int((scores == 0).sum())},
                           sim_seconds=a.seconds, wall_s=round(time.perf_counter() - t0, 2), timing=backend.timing)
