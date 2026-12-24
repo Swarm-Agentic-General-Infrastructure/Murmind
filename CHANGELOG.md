@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **Library diversity.** `skilllearn.diversity` measures how different the robots' libraries and skill use are: distinct genotypes, their entropy, block distance between libraries (by content fingerprints, so a renamed copy is the same gene), use entropy and division of labour. Every `SkillLibraries.record()` line carries it as `diversity` (`diversity=False` leaves it out).
 - **Prefix caching.** `murmind serve` starts vLLM with `--enable-prefix-caching` (`--no-prefix-caching` turns it off).
 - **Sticky routing.** `RemoteGateway(routing="sticky")` keeps each agent on one replica, falling back to the least busy one while it is down; `continuous.py --routing sticky`.
 - **Independent replicas.** A replica of `murmind serve` that stops or does not start leaves the others serving; `--stop-together` stops them all.

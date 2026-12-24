@@ -40,8 +40,8 @@ one unused longest goes first). Skills no library holds any more, and that no he
 are unregistered (`prune`).
 
 Records: `record()` writes one JSON line per generation (library frequencies across the population,
-skills that spread, shrank, appeared or died out, operator counts, the parents of every slot and
-the task metric); every skill that enters the pool (again, after it died out) is written to `tree_path`
+skills that spread, shrank, appeared or died out, operator counts, the parents of every slot, the task
+metric and the libraries' diversity, murmind.skilllearn.diversity); every skill that enters the pool (again, after it died out) is written to `tree_path`
 with what it was built from (steps or base skill), the generation, the operator and the agent: the skill tree.
 
 Skills also pass between living agents through local messages (murmind.skilllearn.transfer.SkillTransfer):
@@ -280,13 +280,17 @@ class SkillLibraries:
     base: tool (and playbook) names every agent is offered; initial: learned skills every library starts with.
     max_skills: most learned skills per library. memory: generations of a lineage's own evidence kept for the
     operators. near / bounds: passed to validate. log_path / tree_path: JSON lines of record() and of the pool.
+    diversity: record() adds "diversity" (murmind.skilllearn.diversity.diversity: genotypes, block distance, use
+    entropy, division of labour).
     """
 
     def __init__(self, n: int, base: list[str], operators: list | None = None, max_skills: int = 8, memory: int = 2,
                  seed: int = 0, initial: list[str] | None = None, near: float = 0.05, bounds: dict | None = None,
                  log_path: str | None = None, tree_path: str | None = None, max_name: int = 64,
-                 success: Callable[[dict], bool | None] = default_success, prune: bool = True):
+                 success: Callable[[dict], bool | None] = default_success, prune: bool = True,
+                 diversity: bool = True):
         self.n, self.base = n, list(base)
+        self.diversity = diversity  # record() measures the libraries' diversity (murmind.skilllearn.diversity)
         self.operators = default_operators() if operators is None else list(operators)
         self.max_skills, self.memory, self.near, self.bounds = max_skills, memory, near, bounds
         self.max_name, self.success, self.auto_prune = max_name, success, prune
@@ -526,6 +530,10 @@ class SkillLibraries:
             row["transfers"] = self._transfer_summary()
         if self.parents is not None:
             row["parents"] = self.parents.tolist()
+        if self.diversity:
+            from murmind.skilllearn.diversity import diversity
+
+            row["diversity"] = diversity(self, alive)
         if self._log:
             self._log.write(json.dumps(row, default=float) + "\n")
             self._log.flush()
