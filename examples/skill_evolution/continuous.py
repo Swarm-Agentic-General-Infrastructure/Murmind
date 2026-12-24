@@ -148,18 +148,8 @@ class Demography:
     # the reproduction rule (Lifecycle.ready): the robot's own unspent credit; a slot free for longer than --refill
     # seconds lets every living robot reproduce (a birth without credit), so the population cannot die out
     def ready(self, world) -> np.ndarray:
-        if self.a.replace:  # every free slot at once, parents drawn by recent own deliveries (+ epsilon)
-            alive = world.alive.numpy().astype(bool)
-            free = int((~alive).sum())
-            ok = np.zeros(len(alive), bool)
-            live = np.flatnonzero(alive)
-            if free and len(live):
-                t0 = world.time - self.a.replace_window
-                w = np.array([sum(1 for x in self.dtimes.get(int(k), ()) if x >= t0) for k in live], float) + self.a.replace_eps
-                pick = self.rng.choice(live, size=min(free, len(live)), replace=False, p=w / w.sum())
-                ok[pick] = True
-                self.replaced += len(pick)
-            return ok
+        if self.a.replace:  # no earned births: the population policy refills every free slot (population())
+            return np.zeros(world.n, bool)
         ok = self.credit >= self.a.credit
         if self.a.refill > 0:
             dead = world.alive.numpy() == 0
@@ -167,6 +157,11 @@ class Demography:
                 self.refills += 1
                 return np.ones_like(ok)
         return ok
+
+    def recent(self, world) -> np.ndarray:
+        """--replace: each robot's own deliveries in the last --replace-window seconds plus --replace-eps."""
+        t0 = world.time - self.a.replace_window
+        return np.array([sum(1 for x in self.dtimes.get(k, ()) if x >= t0) for k in range(world.n)], float) + self.a.replace_eps
 
     def on_birth(self, children, parents, refill=None) -> None:
         w = self.s.world
@@ -272,8 +267,9 @@ def main() -> None:
     ap.add_argument("--memory", type=int, default=4, help="windows of a lineage's evidence the operators see")
     ap.add_argument("--control", action="store_true", help="no variation (Forget only): libraries stay empty")
     ap.add_argument("--replace", action="store_true",
-                    help="constant population: every free slot is refilled at once by the offspring of a living robot "
-                         "drawn with probability proportional to its deliveries in the last --replace-window s plus --replace-eps")
+                    help="constant population (--population fixed, no earned births): every free slot is refilled by the "
+                         "offspring of a living robot drawn with probability proportional to its deliveries in the last "
+                         "--replace-window s plus --replace-eps")
     ap.add_argument("--replace-window", type=float, default=300.0)
     ap.add_argument("--replace-eps", type=float, default=0.1)
     ap.add_argument("--value-forget", action="store_true",
@@ -304,6 +300,8 @@ def main() -> None:
     ap.add_argument("--record-at", type=float, default=0.0, help="simulated second to start a replay recording")
     ap.add_argument("--record-seconds", type=float, default=120.0)
     a = ap.parse_args()
+    if a.replace and a.population:
+        ap.error("--replace is --population fixed with its own parent rule: give one of them")
 
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -353,7 +351,7 @@ def main() -> None:
         k += 1
         births_path = out / f"births_{k}.jsonl"
     life = Lifecycle(w, Genome([], [], [], []), skill="stop", ready=demo.ready, birth_radius=0.6, rate_hz=2.0,
-                     seed=a.seed, log_path=str(births_path), population=population(a, scene))
+                     seed=a.seed, log_path=str(births_path), population=population(a, scene, demo))
     libs.attach(life, vary=True)
     life.on_birth.append(demo.on_birth)
     extra = {"demography": demo}
@@ -432,8 +430,11 @@ def main() -> None:
     backend.close()
 
 
-def population(a, scene) -> PopulationPolicy | None:
-    """--population and --parent as a murmind.evolution.PopulationPolicy."""
+def population(a, scene, demo) -> PopulationPolicy | None:
+    """--population and --parent as a murmind.evolution.PopulationPolicy. --replace: population fixed, every
+    refill's parent drawn by recent own deliveries (fitness scored by Demography.recent)."""
+    if a.replace:
+        return PopulationPolicy("fixed", parent={"type": "fitness", "score": demo.recent})
     if not a.population:
         return None
     mode, *v = a.population.split(":")
@@ -539,7 +540,7 @@ def window_end(a, w, scene, ctrl, libs, life, log, demo, backend, out, wall) -> 
                       calls=len(dec_rows), learned_call_share=round(learned_calls / len(dec_rows), 4) if dec_rows else 0.0,
                       idle_share=round(idle, 4) if idle is not None else None,
                       depth={"mean": round(float(np.mean(depths)), 3) if depths else 0.0, "max": int(max(depths, default=0))},
-                      regrown=demo.regrown, seeds_left=len(demo.pile), replaced=demo.replaced, value_forgotten=demo.value_forgotten,
+                      regrown=demo.regrown, seeds_left=len(demo.pile), replaced=demo.replaced + (life.refills if a.replace else 0), value_forgotten=demo.value_forgotten,
                       message_wakes_held=int(st.get("message_wakes_held", 0)),
                       latency_p50=round(lat[len(lat) // 2], 3) if lat else None,
                       latency_p95=round(lat[int(0.95 * (len(lat) - 1))], 3) if lat else None,
