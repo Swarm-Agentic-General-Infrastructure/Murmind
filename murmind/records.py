@@ -13,6 +13,7 @@ Line types (rows without "type" are decisions; their first keys are the original
               tools and schema (keys of the tools / schema rows: the tool definitions and the decoding
               schema the request carried, e.g. the skills offered to this agent at this decision),
               adapter and base (a LoRA adapter served on a base model, if the backend says so),
+              library (the agent's skill-library version, with a controller routed by library),
               logprobs (per output token, if the backend returned them),
               playbooks (names offered, if any), playbook_text (names whose full text was in the input:
               all offered in full mode, the ones read in progressive mode); decision.read_skill (asked to read),

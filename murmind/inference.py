@@ -257,15 +257,19 @@ class ModelController:
     `parse(text) -> Decision` is the decision parser; if it has a `schema` or `tools` attribute,
     requests carry it for constrained decoding or tool calls. The same controller works with every
     backend. `model` picks one of the models a backend serves; `version` and `name` only label the
-    decision records.
+    decision records. `route(agent_id) -> model name or None` picks the model per request, e.g. the
+    adapter bound to the agent's own skill library (murmind.skilllearn.adapters.LibraryAdapters); None,
+    or a model the backend does not serve, falls back to `model`.
     """
 
     kind = "llm"
 
     def __init__(self, gateway, render: Callable[[int, Event, Observation], object], max_tokens: int = 128,
                  parse: Callable[[str], Decision] = parse_json_decision, model: str | None = None,
-                 version: str | None = None, name: str | None = None, kind: str | None = None):
+                 version: str | None = None, name: str | None = None, kind: str | None = None,
+                 route: Callable[[int], str | None] | None = None):
         self.gateway = gateway
+        self.route = route
         self.render = render
         self.max_tokens = max_tokens
         self.parse = parse
@@ -298,7 +302,35 @@ class ModelController:
             self._variants[key] = c
         return self._variants[key]
 
+    def _routed(self, agent_id: int) -> str | None:
+        """The model of this agent's request: the route's choice if the backend serves it, else `model`."""
+        m = self.route(agent_id)
+        if m is None or m == self.model:
+            return self.model
+        servers = getattr(self.gateway, "servers", None)
+        return m if not isinstance(servers, dict) or m in servers else self.model
+
     def on_event(self, agent_id: int, event: Event, obs: Observation) -> PendingDecision:
+        if self.route is None:
+            return self._ask(agent_id, event, obs)
+        model = self._routed(agent_id)
+        c = self
+        if model != self.model:
+            key = ("route", model, self.version)
+            if key not in self._variants:  # the same controller asking the routed model
+                import copy
+
+                c = copy.copy(self)
+                c.model, c._variants, c.route = model, {}, None
+                self._variants[key] = c
+            c = self._variants[key]
+        pd = c._ask(agent_id, event, obs)
+        version = getattr(self.route, "version", None)
+        if callable(version):  # the agent's library version, for the decision records
+            pd.ticket.source = {**pd.ticket.source, "library": version(agent_id)}
+        return pd
+
+    def _ask(self, agent_id: int, event: Event, obs: Observation) -> PendingDecision:
         inp = self.render(agent_id, event, obs)
         if isinstance(inp, str):
             request = Request(agent_id, inp, self.max_tokens, submit_time=event.time, model=self.model)

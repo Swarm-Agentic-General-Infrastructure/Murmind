@@ -19,6 +19,8 @@ user's choice, and the summarizers here are defaults and examples.
                  Periodic) and acceptance rules (LeastRecentlyUsed, HigherScore, Probability)
     value        SkillValue: calls and hits of learned skills per origin, shared by inherited and transferred
                  copies; forgetting below a reference (ValueForget), transfer by value (ValueAtLeast)
+    adapters     LibraryAdapters: model adapters (e.g. LoRA) bound to library versions (fingerprints or labels);
+                 each agent's requests go to the adapter bound to its own library
     skillmd      Agent Skills folders (SKILL.md): SkillLibrary.export_skills / import_skills
 
     ev = collect("run1.jsonl", "run2.jsonl")                       # or from_genomes("evolved.npz", scene={...})
@@ -68,6 +70,7 @@ libraries' log and skill tree, apart from inheritance.
     cog = Cognition(world, controllers, channel=LocalChannel(n), offer=libs.offer, transfer=tr)
 """
 
+from murmind.skilllearn.adapters import LibraryAdapters, fingerprint
 from murmind.skilllearn.evaluation import (ABResult, Arm, BetterThanBaseline, UsedAtLeast, ab_test, evaluate, from_task,
                                            hidden, registered, run_arm)
 from murmind.skilllearn.evidence import (Evidence, GenomeSet, Step, Trace, Usage, collect, default_situation,
@@ -86,11 +89,11 @@ from murmind.skilllearn.transfer import (HigherScore, LeastRecentlyUsed, ModelSh
 from murmind.skilllearn.value import SkillValue, ValueAtLeast, ValueForget, first_skill
 
 __all__ = ["ABResult", "Arm", "BetterThanBaseline", "Chain", "Check", "Entry", "Evidence", "Forget", "GenomeSet",
-           "HigherScore", "KINDS", "LeastRecentlyUsed", "ModelShares", "Periodic", "Probability", "SkillTransfer", "SkillValue", "ValueAtLeast", "ValueForget",
+           "HigherScore", "KINDS", "LeastRecentlyUsed", "LibraryAdapters", "ModelShares", "Periodic", "Probability", "SkillTransfer", "SkillValue", "ValueAtLeast", "ValueForget",
            "LLMSummarizer", "LOCALITY_PATTERNS", "PLAYBOOK_TEMPLATE", "PROPOSAL_SCHEMA", "PlaybookRules", "PresetMiner",
            "SceneRetriever", "SequenceMiner", "SkillLibraries", "SkillLibrary", "SkillProposal", "Step", "Summarize", "TEMPLATE",
            "Tournament", "Trace", "Truncation", "Usage", "UsedAtLeast", "ab_test", "chain", "collect", "default_retirement", "default_score",
-           "default_situation", "default_success", "evaluate", "first_skill", "from_genomes", "from_log", "from_population", "from_rows",
+           "default_situation", "default_success", "evaluate", "fingerprint", "first_skill", "from_genomes", "from_log", "from_population", "from_rows",
            "from_task", "hidden", "leaf_skills", "locality_flags", "parse_proposals", "playbook_schema", "preset_namer", "provenance",
            "read_entry", "read_skill_md", "registered", "run_arm", "scene_similarity", "short_namer", "text_similarity",
            "validate"]
