@@ -233,18 +233,16 @@ def mock_model(nest_radius: float, half_size: float):
         n_free = 0 if seeds.startswith("none") else int(seeds.split(",")[0])
         site = re.match(r"at \((-?[\d.]+), (-?[\d.]+)\), (\d+) other", f.get("last pick-up", ""))
         pos = re.match(r"\((-?[\d.]+), (-?[\d.]+)\)", f.get("position", ""))
-        mem = {}
         retried = "error in your last answer" in f
         if status == "running":
             return {"skill_calls": []}
-        msgs, memory = [], None
         if carrying:
             call = ("release", {}) if inside else ("carry_step", {"tolerance": tol})
         elif n_free:
             call = ("grab", {})
         else:
             target = None
-            if site and int(site.group(3)) >= 1 and not mem.get("done_site"):
+            if site and int(site.group(3)) >= 1:
                 target = (float(site.group(1)), float(site.group(2)))
             if target is not None and pos and np.hypot(float(pos.group(1)) - target[0], float(pos.group(2)) - target[1]) > STEP_TO_MIN + 0.05:
                 call = ("step_to", {"x": target[0], "y": target[1]})
@@ -263,12 +261,7 @@ def mock_model(nest_radius: float, half_size: float):
             if best is not None:
                 spec = skillkit.get(best[0])
                 name, args = best[0], {k: v for k, v in args.items() if k in spec.params}
-        out = {"skill_calls": [{"skill": name, "args": args}]}
-        if msgs:
-            out["messages"] = msgs
-        if memory:
-            out["memory"] = memory
-        return out
+        return {"skill_calls": [{"skill": name, "args": args}]}
 
     def respond(request) -> str:
         msgs = getattr(request, "messages", None)
@@ -303,8 +296,7 @@ class PrimitiveForagers(foragers.EvolvingForagers):
         self.memory = {"site": {}}
         holding = lambda a: bool(w.objects.held.numpy()[a] >= 0)  # noqa: E731
         self.gateway = c["backend"]
-        called: dict = {}
-        self.formatter = Formatter(system, BASE, self.memory, nest, holding, called)
+        self.formatter = Formatter(system, BASE, self.memory, nest, holding, {})
         ctrl = ModelController(self.gateway, self.formatter, max_tokens=c["max_tokens"], parse=JsonParser(schema=True),
                                name="forager")
         self.channel = LocalChannel(w.n, ChannelConfig(range=float(p["comm_range"])), seed=seed)
@@ -324,12 +316,10 @@ class PrimitiveForagers(foragers.EvolvingForagers):
         self.t0 = None
         LAST.append(self)
 
-
     def offer(self, a: int, obs=None, event=None) -> list[str]:
         """The skills that apply in the robot's own situation: carrying, carry_step and release; not carrying,
         search_step, grab when a free seed is in sight, step_to when it remembers a pick-up place farther than
-        STEP_TO_MIN meters. A learned skill
-        applies when its first primitive does."""
+        STEP_TO_MIN meters. A learned skill applies when its first primitive does."""
         held = bool(self.s.world.objects.held.numpy()[a] >= 0)
         if held:
             ok = {"carry_step", "release"}
