@@ -32,6 +32,9 @@ and any callable `op(libs, agent, rng) -> [event dicts]` can be added:
     Forget     drops learned skills the lineage has not called for `after` generations
     ValueForget  drops learned skills whose observed hit rate is below that of their reference
                (murmind.skilllearn.value.SkillValue)
+    Edit, Mutate, Crossover, Extract, Revise  edit the blocks of genes, their alleles, recombine them with a mate's,
+               share common parts, or let a model revise a gene that does worse than its reference
+               (murmind.skilllearn.edits)
 
 Proposals are registered once, globally (skillkit's registry is global), and are offered only to
 the agents whose library holds them. A proposal with the same definition as a registered skill
@@ -300,6 +303,8 @@ class SkillLibraries:
         self.libs: list[list[str]] = [list(initial or []) for _ in range(n)]
         # alleles: per agent, the values of a held gene's parameters that differ from the gene's defaults
         self.alleles: list[dict[str, dict]] = [{} for _ in range(n)]
+        self.inno = 0  # next innovation number of an edited gene's new block (murmind.skilllearn.edits)
+        self.edits = 0  # edited genes named so far
         self.idle: list[dict] = [dict.fromkeys(lib, 0) for lib in self.libs]
         self.lineage: list[list[Evidence]] = [[] for _ in range(n)]  # recent generations of the lineage's own evidence
         self.pool: dict[str, dict] = {}  # learned skills registered by these libraries: name -> record
@@ -624,6 +629,7 @@ class SkillLibraries:
                 "operators": [op.state_dict() if hasattr(op, "state_dict") else None for op in self.operators],
                 **({"transfers": self.transfers} if self.transfers is not None else {}),
                 **({"alleles": self.alleles} if any(self.alleles) else {}),
+                **({"genes": {"inno": self.inno, "edits": self.edits}} if self.inno or self.edits else {}),
                 **({"value": self.value.state_dict()} if self.value is not None else {})}
 
     def load_state_dict(self, d: dict) -> None:
@@ -633,6 +639,8 @@ class SkillLibraries:
         self.libs = [list(lib) for lib in d["libs"]]
         self.alleles = [{g: dict(v) for g, v in a.items()} for a in d["alleles"]] if "alleles" in d else \
             [{} for _ in range(self.n)]
+        g = d.get("genes") or {}
+        self.inno, self.edits = int(g.get("inno", 0)), int(g.get("edits", 0))
         self.idle = [dict(i) for i in d["idle"]]
         self.lineage = [[table[k] for k in row] for row in d["lineage"]]
         self.pool = {k: dict(v) for k, v in d["pool"].items()}

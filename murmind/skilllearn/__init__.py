@@ -19,6 +19,9 @@ user's choice, and the summarizers here are defaults and examples.
                  Periodic) and acceptance rules (LeastRecentlyUsed, HigherScore, Probability)
     diversity    diversity(libs): genotypes, block distance, use entropy and division of labour of the libraries
                  (by content fingerprints); a "diversity" entry in every SkillLibraries.record() line
+    edits        genetic operators on the blocks of genes (murmind.genes): Edit (insert, delete, conditions,
+                 repeats, alternatives), Mutate (alleles), Crossover (at a homologous block), Extract (a shared
+                 part becomes its own gene), Revise (a model edits a gene that does worse than its reference)
     value        SkillValue: calls and hits of learned skills per origin, shared by inherited and transferred
                  copies; forgetting below a reference (ValueForget), transfer by value (ValueAtLeast)
     adapters     LibraryAdapters: model adapters (e.g. LoRA) bound to library versions (fingerprints or labels);
@@ -74,6 +77,8 @@ libraries' log and skill tree, apart from inheritance.
 
 from murmind.skilllearn.adapters import LibraryAdapters, fingerprint
 from murmind.skilllearn.diversity import Fingerprints, content_fingerprint, diversity, division_of_labour
+from murmind.skilllearn.edits import (Crossover, Edit, EditError, Extract, Mutate, Revise, apply_edit, crossover,
+                                     definition, homology)
 from murmind.skilllearn.evaluation import (ABResult, Arm, BetterThanBaseline, UsedAtLeast, ab_test, evaluate, from_task,
                                            hidden, registered, run_arm)
 from murmind.skilllearn.evidence import (Evidence, GenomeSet, Step, Trace, Usage, collect, default_situation,
@@ -91,7 +96,8 @@ from murmind.skilllearn.transfer import (HigherScore, LeastRecentlyUsed, ModelSh
                                          SkillTransfer)
 from murmind.skilllearn.value import SkillValue, ValueAtLeast, ValueForget, first_skill
 
-__all__ = ["ABResult", "Arm", "BetterThanBaseline", "Chain", "Check", "Fingerprints", "content_fingerprint", "diversity",
+__all__ = ["Crossover", "Edit", "EditError", "Extract", "Mutate", "Revise", "apply_edit", "crossover", "definition",
+           "homology", "ABResult", "Arm", "BetterThanBaseline", "Chain", "Check", "Fingerprints", "content_fingerprint", "diversity",
            "division_of_labour", "Entry", "Evidence", "Forget", "GenomeSet",
            "HigherScore", "KINDS", "LeastRecentlyUsed", "LibraryAdapters", "ModelShares", "Periodic", "Probability", "SkillTransfer", "SkillValue", "ValueAtLeast", "ValueForget",
            "LLMSummarizer", "LOCALITY_PATTERNS", "PLAYBOOK_TEMPLATE", "PROPOSAL_SCHEMA", "PlaybookRules", "PresetMiner",
