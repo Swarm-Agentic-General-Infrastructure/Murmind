@@ -131,7 +131,8 @@ class Demography:
 
     def load_state_dict(self, d: dict) -> None:
         for k in self.KEYS:
-            setattr(self, k, d[k])
+            if k in d:  # a checkpoint of an earlier version lacks the newer keys
+                setattr(self, k, d[k])
         self.pile = {int(k): int(v) for k, v in d["pile"].items()}
         self.dtimes = {int(k): v for k, v in self.dtimes.items()}
         for k in ("credit", "last", "born", "death", "died", "acc"):
@@ -198,7 +199,8 @@ class Demography:
             self.delivered_window += len(new)
             gone = [self.pile.pop(int(e["object"]), None) for e in new]
             if self.a.regrow <= 0:  # each delivered seed grows back at once in its own pile
-                piles = [int(self.rng.integers(len(self.centers))) if j is None else j for j in gone]
+                draw = [int(self.rng.integers(len(self.centers))) for _ in gone]  # one draw per seed, as before --regrow
+                piles = [r if j is None else j for j, r in zip(gone, draw)]
         if self.a.regrow > 0:  # every pile regrows at a fixed rate, up to its first size
             self.acc += self.a.regrow * max(w.time - self.t_last, 0.0)
             have = np.bincount(np.fromiter(self.pile.values(), int, len(self.pile)), minlength=len(self.cap))
