@@ -46,7 +46,7 @@ pairs = dataset.preferences(recs, score=dataset.hit_score, key=my_situation)    
 python -m murmind.dataset sft decisions.jsonl --events deliveries.jsonl --event-window 60 --keep hit --format trl --out sft.jsonl
 ```
 
-`match=` picks the events that count; the label also goes into each row's `meta`. `dataset.Later` is the same rule as an outcome signal during a run, with events added as they happen.
+`match=` picks the events that count; the label also goes into each row's `meta`. A slot taken over by a newborn holds another robot: once a slot has had a birth, its decision records carry `born`, and an event counts for a decision only if the slot had no birth between them. `births=` adds the births of a Lifecycle birth log (`--births` on the command line), and `who=` matches by your own key instead. `dataset.Later` is the same rule as an outcome signal during a run, with events added as they happen.
 
 ## Adapters bound to skill libraries
 

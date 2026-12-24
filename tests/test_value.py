@@ -127,3 +127,15 @@ def test_transfer_by_value():
     assert not ValueAtLeast()(tr, 2, m, tr.rng) and ValueAtLeast(min_rate=0.0)(tr, 2, m, tr.rng)
     assert not ValueAtLeast()(tr, 2, {"skill": "x"}, tr.rng) and ValueAtLeast(unproven=True)(tr, 2, {"skill": "x"}, tr.rng)
     cog.close()
+
+
+def test_earlier_occupant_not_counted():
+    libs, sp, value = setup(min_calls=1)
+    libs.inherit([1], [0])
+    old = decisions(1, sp, [1.0, 2.0])  # the slot's first occupant
+    new = [{**r, "born": 2.5, "t": r["t"] + 2.0, "id": r["id"] + 50} for r in old]  # a newborn in slot 1 from 2.5 s
+    value.update(new + old, lambda r: True)
+    assert value.of(1, sp)["calls"] == 2 and value.born == {1: 2.5}
+    clocked = SkillValue(SkillLibraries(2, BASE, operators=[]), clock=lambda: 7.0)
+    clocked.inherit([1], [0])
+    assert clocked.born == {1: 7.0}

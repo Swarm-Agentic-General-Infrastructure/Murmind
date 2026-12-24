@@ -335,6 +335,8 @@ class Cognition:
         if not len(ids):
             return
         self._forget(ids)
+        if self.log is not None and hasattr(self.log, "spawned"):
+            self.log.spawned(ids, world.time)
         for a in ids.tolist():
             self.memory[a] = {}
             for d in (self.errors, self.refs, self.offered, self.offered_playbooks, self.read, self.current, self._updates):

@@ -66,10 +66,15 @@ class SkillValue:
     a fixed rate, or a fixed rate for every skill. min_calls: calls (after decay) a rate needs before it counts.
     decay: tallies are multiplied by it at every update. margin: worse means below the reference by more than this.
     shared: copies share their origin's tally (False: each copy counts on its own from a copy of it).
+    clock: fn() -> the current time (e.g. lambda: world.time), to note when a newborn takes a slot.
+
+    A slot that a newborn takes over holds another individual with other skills: decision rows of an earlier
+    occupant (an older `born`, or none, after a birth of the slot; the decision records' `born` field, or the time
+    `clock` gave at the birth) are not counted for the newborn's skills.
     """
 
     def __init__(self, libs, reference: Callable[[str], str | float] | float | None = None, min_calls: float = 5.0,
-                 decay: float = 1.0, margin: float = 0.0, shared: bool = True):
+                 decay: float = 1.0, margin: float = 0.0, shared: bool = True, clock: Callable[[], float] | None = None):
         self.libs = libs
         self.reference = reference
         self.min_calls, self.decay, self.margin, self.shared = float(min_calls), float(decay), float(margin), shared
@@ -78,6 +83,8 @@ class SkillValue:
         self.pending: list[list] = []  # [decision row, [[origin, "own" | "ref"], ...]] waiting for their outcome
         self.next_id = 0
         self.forgotten = 0
+        self.clock = clock
+        self.born: dict[int, float] = {}  # slot -> birth time of its latest occupant, for slots that have had a birth
         first: dict[str, int] = {}
         for a, lib in enumerate(libs.libs):  # skills held before: one origin per skill
             for s in lib:
@@ -119,6 +126,10 @@ class SkillValue:
     def inherit(self, children, parents) -> None:
         """Children take their parents' origins (shared) or copies of their tallies."""
         got = [dict(self.origin[p]) for p in np.asarray(parents, int).tolist()]
+        if self.clock is not None:
+            t = float(self.clock())
+            for c in np.asarray(children, int).tolist():
+                self.born[c] = t
         for c, o in zip(np.asarray(children, int).tolist(), got):
             self.origin[c] = o if self.shared else {s: self._new(s, c, "inherited", self.tally[k]) for s, k in o.items()}
 
@@ -135,12 +146,22 @@ class SkillValue:
     def update(self, rows, outcome: Callable[[dict], bool | None]) -> int:
         """Take new decision rows (DecisionLog rows) and count the ones whose outcome is known: `outcome(row)` is True
         (a hit), False, or None (not known yet: asked again at the next update). Tallies decay first. Returns the
-        number of decisions counted."""
+        number of decisions counted. An outcome with `observe(rows)` (murmind.dataset.Later) sees the rows first."""
+        rows = list(rows)
+        if hasattr(outcome, "observe"):
+            outcome.observe(rows)
+        for r in rows:
+            if r.get("born") is not None and r.get("agent") is not None:
+                a = int(r["agent"])
+                self.born[a] = max(self.born.get(a, -np.inf), float(r["born"]))
         for r in rows:
             names = _calls(r)
             if not names:
                 continue
-            org = self.origin[int(r["agent"])]
+            a = int(r["agent"])
+            if a in self.born and (r.get("born") if r.get("born") is not None else -np.inf) < self.born[a] - 0.01:
+                continue  # an earlier occupant of the slot
+            org = self.origin[a]
             hits = [[org[s], "own"] for s in names if s in org]
             hits += [[o, "ref"] for s in names for o in org.values() if self.tally[o]["ref"] == s]
             if hits:
@@ -228,13 +249,14 @@ class SkillValue:
     def state_dict(self) -> dict:
         return {"tally": {str(o): dict(t) for o, t in self.tally.items()}, "origin": [dict(o) for o in self.origin],
                 "pending": [[r, [list(h) for h in hs]] for r, hs in self.pending], "next_id": self.next_id,
-                "forgotten": self.forgotten}
+                "forgotten": self.forgotten, "born": {str(a): t for a, t in self.born.items()}}
 
     def load_state_dict(self, d: dict) -> None:
         self.tally = {int(o): dict(t) for o, t in d["tally"].items()}
         self.origin = [{s: int(o) for s, o in org.items()} for org in d["origin"]]
         self.pending = [[r, [[int(o), h] for o, h in hs]] for r, hs in d["pending"]]
         self.next_id, self.forgotten = int(d["next_id"]), int(d["forgotten"])
+        self.born = {int(a): float(t) for a, t in d.get("born", {}).items()}
 
 
 class ValueForget:

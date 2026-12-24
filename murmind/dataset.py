@@ -217,50 +217,106 @@ class Later:
     """Whether an agent produced a matching event within `window` seconds after a decision (strictly after it, at most
     `window` later). Events are dicts with the agent under `agent` and the time under `time`; `match(event)` picks the
     ones that count (default: all). `horizon`: the time up to which events are known (default: the latest event);
-    a decision whose window reaches past it has no label yet (None)."""
+    a decision whose window reaches past it has no label yet (None).
+
+    A slot that a newborn takes over holds another individual. The births of a slot come from `births` (birth log
+    rows of murmind.evolution.Lifecycle, {"t", "child"}, or (slot, time) pairs), from the `born` field of decision
+    records (written once a slot has had a birth) and of events; an event counts for a decision only if no birth of
+    the slot falls after the decision and at or before the event, and an event that carries `born` only if it is the
+    decision's. `who(record) -> key` matches decisions and events by the user's own key instead."""
 
     def __init__(self, events=(), window: float = 60.0, match: Callable[[dict], bool] | None = None,
-                 agent: str = "agent", time: str = "t", horizon: float | None = None):
-        self.window, self.match, self.agent_key, self.time_key = float(window), match, agent, time
-        self.times: dict = {}
+                 agent: str = "agent", time: str = "t", horizon: float | None = None, births=(),
+                 who: Callable[[dict], object] | None = None):
+        self.window, self.match, self.agent_key, self.time_key, self.who = float(window), match, agent, time, who
+        self.times: dict = {}  # key -> event times, sorted
+        self.borns: dict = {}  # key -> the `born` of each event (None: not given), in the order of times
+        self.births: dict = {}  # slot -> birth times, sorted
         self.horizon = -float("inf")
-        self.add(read_events(events), horizon)
+        self.add(read_events(events), horizon, births)
 
-    def add(self, events, horizon: float | None = None) -> None:
-        """More events; `horizon`: events are known up to this time."""
+    def _birth(self, slot, t: float) -> None:
+        """One birth of a slot; times within 10 ms of a known one (logs rounded differently) are the same birth."""
+        b = self.births.setdefault(slot, [])
+        k = bisect.bisect_left(b, t)
+        for j in (k - 1, k):
+            if 0 <= j < len(b) and abs(b[j] - t) <= 0.01:
+                b[j] = min(b[j], t)
+                return
+        b.insert(k, t)
+
+    def add(self, events, horizon: float | None = None, births=()) -> None:
+        """More events and births; `horizon`: events are known up to this time."""
         for e in events:
             if self.match is not None and not self.match(e):
                 continue
             t = float(e[self.time_key])
-            bisect.insort(self.times.setdefault(e[self.agent_key], []), t)
+            key = self.who(e) if self.who is not None else e[self.agent_key]
+            ts = self.times.setdefault(key, [])
+            k = bisect.bisect_right(ts, t)
+            ts.insert(k, t)
+            self.borns.setdefault(key, []).insert(k, e.get("born"))
+            if e.get("born") is not None and self.who is None:
+                self._birth(key, float(e["born"]))
             self.horizon = max(self.horizon, t)
+        for b in births:
+            slot, t = (b["child"], b["t"]) if isinstance(b, dict) else b
+            self._birth(int(slot), float(t))
         if horizon is not None:
             self.horizon = max(self.horizon, float(horizon))
 
+    def observe(self, rows) -> None:
+        """Decision rows seen: the births their `born` fields show."""
+        if self.who is None:
+            for r in rows:
+                if r.get("born") is not None and r.get("agent") is not None:
+                    self._birth(r["agent"], float(r["born"]))
+
+    def _end(self, r: dict) -> tuple[float, float | None]:
+        """The end of a decision's window and the next birth of its slot after it (None without one)."""
+        t = float(r["t"])
+        if self.who is not None:
+            return t + self.window, None
+        if r.get("born") is not None:
+            self._birth(r["agent"], float(r["born"]))
+        b = self.births.get(r["agent"], ())
+        k = bisect.bisect_right(b, t)
+        nb = b[k] if k < len(b) else None
+        return (t + self.window if nb is None else min(t + self.window, nb)), nb
+
     def delay(self, r: dict) -> float | None:
         """Seconds from the decision to the agent's first matching event in the window, None if there is none."""
-        ts = self.times.get(r["agent"], ())
+        key = self.who(r) if self.who is not None else r["agent"]
+        ts, bs = self.times.get(key, ()), self.borns.get(key, ())
         t = float(r["t"])
-        k = bisect.bisect_right(ts, t)
-        return ts[k] - t if k < len(ts) and ts[k] <= t + self.window else None
+        end, nb = self._end(r)
+        mine = r.get("born")
+        for k in range(bisect.bisect_right(ts, t), len(ts)):
+            x = ts[k]
+            if x > t + self.window or (nb is not None and x >= nb):
+                break
+            if self.who is None and bs[k] is not None and bs[k] != mine:
+                continue
+            return x - t
+        return None
 
     def __call__(self, r: dict) -> bool | None:
-        if self.delay(r) is not None:
-            return True
-        return None if float(r["t"]) + self.window > self.horizon else False
+        return self.label(r)["hit"]
 
     def label(self, r: dict) -> dict:
         d = self.delay(r)
-        hit = True if d is not None else (None if float(r["t"]) + self.window > self.horizon else False)
+        hit = True if d is not None else (None if self._end(r)[0] > self.horizon else False)
         return {"hit": hit, "delay": None if d is None else round(d, 4), "window": self.window}
 
 
 def label(recs: Iterable[dict], events, window: float = 60.0, match: Callable[[dict], bool] | None = None,
-          agent: str = "agent", time: str = "t", horizon: float | None = None, key: str = "later") -> list[dict]:
-    """Label decisions (from `load` / `join`) by later events of the same agent (see Later): r[key] = {"hit", "delay",
-    "window"}, in place; hit is None where the window reaches past the known events. Returns the records."""
-    lab = Later(events, window, match, agent, time, horizon)
+          agent: str = "agent", time: str = "t", horizon: float | None = None, key: str = "later", births=(),
+          who: Callable[[dict], object] | None = None) -> list[dict]:
+    """Label decisions (from `load` / `join`) by later events of the same individual (see Later): r[key] = {"hit",
+    "delay", "window"}, in place; hit is None where the window reaches past the known events. Returns the records."""
+    lab = Later(events, window, match, agent, time, horizon, births, who)
     recs = list(recs)
+    lab.observe(recs)
     for r in recs:
         if r.get("agent") is not None and r.get("t") is not None:
             r[key] = lab.label(r)
@@ -435,12 +491,13 @@ def main() -> None:
     ap.add_argument("--events", nargs="+", default=None,
                     help="JSON lines of later events (agent, t): label each decision by them (--keep hit)")
     ap.add_argument("--event-window", type=float, default=60.0, help="--events: seconds after a decision")
+    ap.add_argument("--births", nargs="+", default=None, help="--events: birth logs (JSON lines with t, child)")
     ap.add_argument("--format", choices=["murmind", "trl"], default="murmind",
                     help="trl: prompt / completion (SFT) or prompt / chosen / rejected (preferences) chat columns")
     a = ap.parse_args()
     recs = load(a.log)
     if a.events:
-        recs = label(recs, a.events, a.event_window)
+        recs = label(recs, a.events, a.event_window, births=read_events(a.births) if a.births else ())
     elif a.keep == "hit":
         ap.error("--keep hit needs --events")
     if a.kind == "sft":

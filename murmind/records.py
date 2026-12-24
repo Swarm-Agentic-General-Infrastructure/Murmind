@@ -14,6 +14,7 @@ Line types (rows without "type" are decisions; their first keys are the original
               schema the request carried, e.g. the skills offered to this agent at this decision),
               adapter and base (a LoRA adapter served on a base model, if the backend says so),
               library (the agent's skill-library version, with a controller routed by library),
+              born (the time a newborn took the agent's slot; only in slots that have had a birth),
               logprobs (per output token, if the backend returned them),
               playbooks (names offered, if any), playbook_text (names whose full text was in the input:
               all offered in full mode, the ones read in progressive mode); decision.read_skill (asked to read),
@@ -105,6 +106,7 @@ class DecisionLog:
         self._keys: dict = {}  # id of a tool list or schema -> (the object, its key)
         self.woke: dict[int, tuple] = {}  # agent -> (obs dict, ticket or None) of its latest wake
         self.woke_playbooks: dict[int, tuple] = {}  # agent -> (offered, shown in full) of its latest wake
+        self.born: dict[int, float] = {}  # slot -> birth time of its occupant, for slots that have had a birth
 
     @property
     def seen_models(self) -> set:
@@ -167,6 +169,8 @@ class DecisionLog:
         self.next_id += 1
         obs, ticket = self.woke.get(a, (None, None))
         row["id"] = rid
+        if a in self.born:
+            row["born"] = self.born[a]
         if self.observations:
             row["obs"] = obs
         if a in self.woke_playbooks:
@@ -241,6 +245,11 @@ class DecisionLog:
         for a in row.get("dropped", []):
             self.woke.pop(a, None)
         self.write({"type": "switch", **row})
+
+    def spawned(self, agents, t: float) -> None:
+        """Newborns took these slots at time t: their decisions carry `born`."""
+        for a in np.asarray(agents, int).tolist():
+            self.born[a] = round(float(t), 3)
 
     def died(self, agents) -> None:
         """These agents died (or their slots were given to newborns): their running calls end as "died"."""

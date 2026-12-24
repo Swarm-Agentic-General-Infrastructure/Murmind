@@ -73,7 +73,7 @@ value.forget(alive=alive)
 tr = SkillTransfer(libs, triggers=[Periodic(every=30, pick="value")], accept=ValueAtLeast())
 ```
 
-`ValueForget()` among the operators forgets at births instead. Each line of `generations.jsonl` counts the removals under `operators.value_forget`.
+Decisions of a slot's earlier occupant are not counted for the newborn that took it over. `ValueForget()` among the operators forgets at births instead. Each line of `generations.jsonl` counts the removals under `operators.value_forget`.
 
 ## Fast mode
 

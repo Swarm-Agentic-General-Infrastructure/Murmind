@@ -28,3 +28,47 @@ def test_label_decisions_by_later_events(tmp_path):
                     "--keep", "hit", "--out", str(out)], check=True, capture_output=True)
     assert [json.loads(x)["meta"]["id"] for x in open(out)] == [0]
     assert "later" not in dataset.sft(dataset.join(rows))[0]["meta"]  # unlabeled rows as before
+
+
+def test_slot_reused_by_a_newborn(tmp_path):
+    # slot 0 dies and a refill takes it: the newborn's delivery must not label its predecessor's decisions
+    import numpy as np
+
+    from murmind import AgentSpec, Skill, World, WorldConfig
+    from murmind.agents import Decision, RuleController, SkillCall
+    from murmind.cognition import Cognition, CognitionConfig
+    from murmind.evolution import Genome, Lifecycle
+    from murmind.records import DecisionLog
+
+    w = World(WorldConfig(half_size=12.0, seed=0, device="cpu"), AgentSpec(pos=np.array([[0, 0], [3, 0], [0, 3], [3, 3.0]])))
+    w.set_skill(slice(None), Skill.FLOCK)
+    lc = Lifecycle(w, Genome([], [], [], []), skill="flock", ready=lambda w: np.zeros(w.n, bool), population="fixed",
+                   seed=0, log_path=str(tmp_path / "births.jsonl"))
+    log = DecisionLog(None)
+    cog = Cognition(w, [(np.arange(4), RuleController(lambda a, ev, obs: Decision([SkillCall("stop")])))],
+                    CognitionConfig(heartbeat=1.0), log=log)
+    w.step(int(2.2 * w.cfg.physics_hz))
+    w.kill([0])
+    w.step(lc.every)
+    t_born = w.time
+    w.step(int(2.2 * w.cfg.physics_hz))
+    lc.close()
+    cog.close()
+    rows = [r for r in log.rows if r.get("type") is None and r["agent"] == 0]
+    old = [r for r in rows if "born" not in r]
+    new = [r for r in rows if "born" in r]
+    assert old and new and all(abs(r["born"] - t_born) < 0.6 and r["t"] >= r["born"] for r in new), rows
+    assert all("born" not in r for r in log.rows if r.get("agent") in (1, 2, 3))  # slots without a birth as before
+    x = new[0]["t"] + 0.5  # the newborn delivers
+    ev = [{"t": x, "agent": 0}]
+    recs = dataset.label(dataset.join(log.rows), ev, window=30.0, horizon=60.0)
+    mine = {r["id"]: r["later"]["hit"] for r in recs if r["agent"] == 0}
+    assert all(mine[r["id"]] is False for r in old) and mine[new[0]["id"]] is True
+    # the same from the birth log alone, decisions without `born` (as in a log written before births were recorded)
+    births = dataset.read_events(str(tmp_path / "births.jsonl"))
+    plain = [{k: v for k, v in r.items() if k != "born"} for r in rows]
+    lab = dataset.Later(ev, window=30.0, horizon=60.0, births=births)
+    assert [lab(r) for r in plain[:len(old)]] == [False] * len(old)
+    # by the user's own key
+    who = dataset.Later([{"t": x, "agent": 0, "life": 1}], window=30.0, horizon=60.0, who=lambda r: (r["agent"], r.get("life", 0)))
+    assert who({"t": x - 1, "agent": 0}) is False and who({"t": x - 1, "agent": 0, "life": 1}) is True

@@ -648,6 +648,8 @@ def cognition_state(cog, in_flight: str = "error") -> dict:
                     "plan": {a: [rid, step, [[_call_dict(c), comp] for c, comp in calls]] for a, (rid, step, calls) in log.plan.items()},
                     "woke": {a: [obs, tk.ref(t) if t is not None and (t.done or id(t) in live) else None]
                              for a, (obs, t) in log.woke.items()}}
+        if getattr(log, "born", None):
+            d["log"]["born"] = log.born
         if getattr(log, "woke_playbooks", None):
             d["log"]["woke_playbooks"] = {a: [list(x), list(y)] for a, (x, y) in log.woke_playbooks.items()}
         if log.rows is not None:  # records kept in memory are state (e.g. SkillLibraries.observe reads them)
@@ -735,5 +737,6 @@ def load_cognition_state(cog, d: dict) -> None:
         log.plan = {int(a): (rid, step, [(_call_obj(c), comp) for c, comp in calls]) for a, (rid, step, calls) in L["plan"].items()}
         log.woke = {int(a): (obs, tickets[t] if t is not None else None) for a, (obs, t) in L["woke"].items()}
         log.woke_playbooks = {int(a): (x, y) for a, (x, y) in L.get("woke_playbooks", {}).items()}
+        log.born = {int(a): float(t) for a, t in L.get("born", {}).items()}
         if "rows" in L and log.rows is not None:
             log.rows[:] = L["rows"]
