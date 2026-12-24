@@ -25,6 +25,8 @@ user's choice, and the summarizers here are defaults and examples.
     maintain     keeping libraries diverse (all off by default): SelfAdapt (inherited mutation scales),
                  SharedFitness (species, fitness sharing), libs.protect (new skills kept a while), Rare (accept
                  rare skills), Archive and FromArchive (MAP-Elites)
+    phases       categories of skills and conditions (core, environment, social) and PhaseRules: what a training
+                 phase forbids in the libraries and what its edits may add or remove (start_phase)
     value        SkillValue: calls and hits of learned skills per origin, shared by inherited and transferred
                  copies; forgetting below a reference (ValueForget), transfer by value (ValueAtLeast)
     adapters     LibraryAdapters: model adapters (e.g. LoRA) bound to library versions (fingerprints or labels);

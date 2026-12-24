@@ -324,6 +324,7 @@ class SkillLibraries:
         self._born_at: dict[str, int] = {}  # skill -> windows at its birth (while protect > 0)
         self.species: np.ndarray | None = None  # species per agent at the last SharedFitness selection
         self.archive = None  # a maintain.Archive keeps its elites' skills registered
+        self.rules = None  # a phase's rules (murmind.skilllearn.phases.PhaseRules): forbidden and allowed categories
         self._log = open(log_path, "w") if log_path else None
         self._tree = open(tree_path, "w") if tree_path else None
         for name in initial or []:
@@ -348,6 +349,11 @@ class SkillLibraries:
         lib = self.libs[agent]
         if name in lib or name in self.base:
             return False
+        if self.rules is not None and self.rules.forbidden:
+            from murmind.skilllearn.phases import skill_categories
+
+            if skill_categories(name) & self.rules.forbidden:
+                return False
         if len(lib) >= self.max_skills:  # the one unused longest goes (the oldest among ties), protected ones last
             idle = self.idle[agent]
             worst = lib[max(range(len(lib)), key=lambda k: (not self.protected(lib[k]), idle.get(lib[k], 0), -k))]
@@ -433,6 +439,12 @@ class SkillLibraries:
     def adopt(self, p: SkillProposal, agent: int = -1, operator: str = "") -> str | None:
         """Register a proposal once, globally, and return its name; a proposal whose definition is that of a skill
         in the pool returns that skill's name; an invalid one returns None."""
+        if self.rules is not None and self.rules.forbidden:
+            bad = self.rules.refuses(p.kind, p.definition)
+            if bad:
+                self.events.append({"op": operator, "agent": agent, "rejected": p.name,
+                                    "errors": [f"this phase forbids {', '.join(bad)} content"]})
+                return None
         k = _key(p)
         if k in self._keys and self._keys[k] in self.pool:
             return self._keys[k]
@@ -651,7 +663,10 @@ class SkillLibraries:
                 **({"alleles": self.alleles} if any(self.alleles) else {}),
                 **({"genes": {"inno": self.inno, "edits": self.edits}} if self.inno or self.edits else {}),
                 **({"value": self.value.state_dict()} if self.value is not None else {}),
-                **({"maintain": self._maintain_state()} if self._maintained() else {})}
+                **({"maintain": self._maintain_state()} if self._maintained() else {}),
+                **({"rules": {"allowed": None if self.rules.allowed is None else sorted(self.rules.allowed),
+                              "forbidden": sorted(self.rules.forbidden), "keep": self.rules.keep,
+                              "frozen": self.rules.frozen}} if self.rules is not None else {})}
 
     def _maintained(self) -> bool:
         return self.mutation_scale is not None or self.protect > 0 or self.species is not None or self.archive is not None
@@ -688,6 +703,10 @@ class SkillLibraries:
                 op.load_state_dict(s)
         if "value" in d and self.value is not None:
             self.value.load_state_dict(d["value"])
+        if "rules" in d:
+            from murmind.skilllearn.phases import PhaseRules
+
+            self.rules = PhaseRules(**d["rules"])
         m = d.get("maintain")
         if m is not None:
             self.mutation_scale = None if m["mutation_scale"] is None else np.asarray(m["mutation_scale"], float)

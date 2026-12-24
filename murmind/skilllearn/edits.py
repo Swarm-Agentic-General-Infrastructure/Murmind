@@ -243,7 +243,8 @@ class Edit:
 
     def __init__(self, p: float = 0.1, weights: dict | None = None, skills: Callable | None = None,
                  conditions: list[str] | None = None, keep: bool = False, tries: int = 5, name: str | None = None,
-                 max_repeat: int = 8):
+                 max_repeat: int = 8, allowed=None):
+        self.allowed = None if allowed is None else set(allowed)  # categories it may add or remove (phases)
         self.p, self.weights = p, dict(weights or self.WEIGHTS)
         self.skills, self.conditions, self.keep, self.tries = skills, conditions, keep, tries
         self.name = name or ("duplicate" if keep else self.name)
@@ -251,13 +252,26 @@ class Edit:
 
     def _skills(self, libs, agent) -> list[str]:
         if self.skills is not None:
-            return list(self.skills(libs, agent))
-        return [s for s in libs.offer(agent) if s not in skillkit.PLAYBOOKS]
+            out = list(self.skills(libs, agent))
+        else:
+            out = [s for s in libs.offer(agent) if s not in skillkit.PLAYBOOKS]
+        rules = _rules(self, libs)
+        if rules is not None:
+            from murmind.skilllearn.phases import skill_categories
 
-    def _conditions(self) -> list[str]:
+            out = [s for s in out if all(rules.may(c) for c in skill_categories(s))]
+        return out
+
+    def _conditions(self, libs=None) -> list[str]:
         from murmind.conditions import PREDICATES
 
-        return list(self.conditions) if self.conditions is not None else sorted(PREDICATES)
+        out = list(self.conditions) if self.conditions is not None else sorted(PREDICATES)
+        rules = _rules(self, libs)
+        if rules is not None:
+            from murmind.skilllearn.phases import condition_category
+
+            out = [c for c in out if rules.may(condition_category(c))]
+        return out
 
     def propose(self, defn: dict, libs, agent: int, rng) -> dict | None:
         """One random edit that applies to this definition, or None."""
@@ -266,7 +280,7 @@ class Edit:
         w = np.array([self.weights[k] for k in kinds], float)
         kind = kinds[int(rng.choice(len(kinds), p=w / w.sum()))]
         i = int(rng.integers(len(st)))
-        skills, conds = self._skills(libs, agent), self._conditions()
+        skills, conds = self._skills(libs, agent), self._conditions(libs)
         if kind == "insert" and skills:
             return {"op": "insert", "at": int(rng.integers(len(st) + 1)), "block": {"skill": skills[int(rng.integers(len(skills)))]}}
         if kind == "delete" and len(st) > 1:
@@ -301,9 +315,10 @@ class Edit:
             return []
         parent = own[int(rng.integers(len(own)))]
         defn = definition(parent, libs)
+        rules = _rules(self, libs)
         for _ in range(self.tries):
             e = self.propose(defn, libs, agent, rng)
-            if e is None:
+            if e is None or (rules is not None and not rules.permits(defn, e)):
                 continue
             try:
                 child = apply_edit(defn, e, lambda: next_inno(libs))
@@ -313,6 +328,20 @@ class Edit:
             if name is not None and replace_in_library(libs, agent, parent, name, self.keep):
                 return [{"op": self.name, "agent": agent, "added": name, "from": parent, "edit": e}]
         return []
+
+
+def _rules(op, libs):
+    """The phase rules an operator follows: the libraries' (libs.rules), narrowed by the operator's own `allowed`."""
+    r = getattr(libs, "rules", None) if libs is not None else None
+    allowed = getattr(op, "allowed", None)
+    if allowed is None:
+        return r
+    from murmind.skilllearn.phases import PhaseRules
+
+    if r is None:
+        return PhaseRules(allowed=allowed)
+    both = allowed if r.allowed is None else allowed & r.allowed
+    return PhaseRules(allowed=both, forbidden=r.forbidden, keep=r.keep, frozen=r.frozen)
 
 
 class Mutate:
@@ -493,7 +522,8 @@ class Revise:
     name = "revise"
 
     def __init__(self, backend, p: float = 1.0, max_edits: int = 3, template: str = REVISE_TEMPLATE, always: bool = False,
-                 skills: Callable | None = None, model: str | None = None, max_tokens: int = 512):
+                 skills: Callable | None = None, model: str | None = None, max_tokens: int = 512, allowed=None):
+        self.allowed = None if allowed is None else set(allowed)  # categories it may add or remove (phases)
         self.backend, self.p, self.max_edits, self.template, self.always = backend, p, max_edits, template, always
         self.skills, self.model, self.max_tokens = skills, model, max_tokens
         self.calls = 0
@@ -524,9 +554,17 @@ class Revise:
                     and v["reference"] is not None else ""))
         names = list(self.skills(libs, agent)) if self.skills is not None else [s for s in libs.offer(agent)
                                                                                  if s not in skillkit.PLAYBOOKS]
+        rules = _rules(self, libs)
+        conds = None
+        if rules is not None:
+            from murmind.conditions import PREDICATES
+            from murmind.skilllearn.phases import condition_category, skill_categories
+
+            names = [s for s in names if all(rules.may(c) for c in skill_categories(s))]
+            conds = [c for c in PREDICATES if rules.may(condition_category(c))]
         skills = "\n".join(f"- {s}: {skillkit.get(s).description}" for s in names if s != gene)
         return self.template.format(gene=numbered(gene), stats=stats, skills=skills,
-                                    conditions="\n".join(f"- {x}" for x in vocabulary()), max_edits=self.max_edits)
+                                    conditions="\n".join(f"- {x}" for x in vocabulary(conds)), max_edits=self.max_edits)
 
     def __call__(self, libs, agent: int, rng) -> list[dict]:
         if rng.random() >= self.p:
@@ -544,7 +582,10 @@ class Revise:
         except (ValueError, AttributeError, TypeError):
             return [{"op": self.name, "agent": agent, "gene": gene, "error": "no edits"}]
         d, done = definition(gene, libs), []
+        rules = _rules(self, libs)
         for e in edits:
+            if rules is not None and (not isinstance(e, dict) or not rules.permits(d, e)):
+                continue
             try:
                 d = apply_edit(d, e, lambda: next_inno(libs))
                 done.append(e)

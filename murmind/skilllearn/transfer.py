@@ -340,7 +340,8 @@ class SkillTransfer:
                 status = "dead"
             elif name in lib and (own := _spec(libs, name)) is not None and _same(own[:2], sp):
                 status = "had"
-            elif not self.accept(self, r, msg, self.rng):
+            elif not self.accept(self, r, msg, self.rng) or (
+                    libs.rules is not None and libs.rules.refuses(*sp)):
                 status = "refused"
             else:
                 name, rebuilt = self._resolve(r, msg)
