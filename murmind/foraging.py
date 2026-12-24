@@ -223,3 +223,9 @@ def seed_in_sight(i: int, ctx: SkillContext, q: Params, ob: ObjectsView, home: w
            description="You are within `tolerance` meters of home (by your home vector).")
 def at_home(i: int, ctx: SkillContext, q: Params, home: wp.array2d(dtype=float)):
     return wp.length(home_vec(home, i)) < q.tolerance
+
+
+# ---- categories (murmind.skilllearn.phases): reactions to the surroundings ---------------------------
+from murmind.skilllearn.phases import tag  # noqa: E402
+
+tag("environment", conditions=["seed_in_sight", "at_home"])

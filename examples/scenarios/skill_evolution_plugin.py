@@ -22,17 +22,32 @@ mock_model = foragers.mock_model
 
 
 def forager_formatter(run, base: list, sense_range: float = 1.0, comm_range: float = 3.0, region: str = "nest",
-                      share: bool = False):
-    """share: the system message tells the model how to send skills (libraries.transfer with the model trigger)."""
+                      share: bool = False, alone: bool = False):
+    """share: the system message tells the model how to send skills (libraries.transfer with the model trigger).
+    alone: the system message says nothing of other robots or messages (an isolated stage of staged training)."""
     w = run.world
     nest = run.regions.regions[run.regions.index(region)].radius
     tol = max(nest - 1.0, 0.5 * nest)
     system = foragers.SYSTEM.format(n=w.n, nest=nest, half=w.cfg.half_size, sense=sense_range, comm=comm_range, tol=tol,
                                     tools="\n".join(foragers.tool_lines(base)))
-    if share:
+    if alone:
+        system = solo(system, w.n, comm_range)
+    elif share:
         system += foragers.SHARE_SYSTEM.format(comm=comm_range)
     holding = lambda a: bool(w.objects.held.numpy()[a] >= 0)  # noqa: E731
     return foragers.Formatter(system, list(base), {"site": {}}, nest, holding)
+
+
+def solo(system: str, n: int, comm_range: float) -> str:
+    """The system message without the swarm, the messages and the message wakes."""
+    comm = f"{comm_range:.0f}"
+    for a, b in ((f" in a swarm of {n} identical robots", ""),
+                 (f", messages from robots that were within {comm} m,", ","),
+                 (", a message arrived,", ","),
+                 (', "messages": [{"text": <short text>}]', ""),
+                 (f"- messages: optional, received by the robots within {comm} m of you now.\n", "")):
+        system = system.replace(a, b)
+    return system
 
 
 registry.register("formatter", "forager", forager_formatter, description="foraging prompt of examples/skill_evolution")
@@ -53,7 +68,8 @@ class PickupNotes:
         w = run.world
         if w.tick >= self.end:
             return
-        self.messages = run.cognition.channel.stats["messages"]
+        ch = run.cognition.channel
+        self.messages = ch.stats["messages"] if ch is not None else 0
         held = w.objects.held.numpy() >= 0
         got = np.flatnonzero(held & ~self.held_before)
         if len(got):

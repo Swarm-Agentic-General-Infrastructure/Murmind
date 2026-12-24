@@ -60,7 +60,8 @@ def _list(kind: str | None) -> None:
 
 FORWARD = {"viz": ("murmind.viz", "render or replay recordings"), "export": ("murmind.export", "export recordings (USD, Rerun)"),
            "bench": ("murmind.bench", "built-in benchmark tasks"), "dataset": ("murmind.dataset", "decision logs to datasets"),
-           "serve": ("murmind.serve", "start model servers (vLLM)"), "loadtest": ("murmind.loadtest", "load test model servers")}
+           "serve": ("murmind.serve", "start model servers (vLLM)"), "loadtest": ("murmind.loadtest", "load test model servers"),
+           "stages": ("murmind.stages", "staged training: an individual pool, then groups growing by newcomers")}
 
 
 def _forward(cmd: str, rest: list[str]) -> int:

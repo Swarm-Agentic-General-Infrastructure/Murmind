@@ -1,0 +1,45 @@
+# Staged training of foragers (murmind stages): an individual pool first, then groups that grow by newcomers.
+#   murmind stages examples/skill_evolution/staged.yaml --out runs/staged --device cpu
+#   murmind stages examples/skill_evolution/staged.yaml --set stages.0.agents=20 stages.3.agents=100
+# 1. individual: robots trained side by side without seeing or hearing each other; their libraries may hold core
+#    and environment content only (no social skills or conditions, no messages, no transfer, a prompt without
+#    other robots). The pool keeps them all.
+# 2. group stages: the previous group's members stay; newcomers are sampled from the individual pool by
+#    diversity and join one at a time. Edits may only add or remove environment and social content: the core
+#    blocks each robot brought stay, and so do the conditions they brought.
+# The numbers are small defaults for the mock model; a real run sets the backend (see skill_evolution.yaml).
+scenario: ../scenarios/skill_evolution.yaml
+group: robots
+seed: 0
+set:
+  duration: 60
+  vars.seeds: 120
+  vars.half: 12.0
+stages:
+  - name: individual
+    agents: 6
+    isolated: true
+    set:
+      agents.0.controller.formatter.alone: true
+      cognition.channel: null
+      libraries.transfer: null
+      sensors.2.max_range: 0.01           # no neighbors in range
+    operators: [{type: forget, after: 3}, {type: summarize, p: 0.1}, {type: chain, p: 0.1}, {type: edit, p: 0.1},
+                {type: mutate, p: 0.1}]
+    evolve: vary
+    until: {plateau: {key: delivered, rounds: 2, tol: 0.05}}
+    max_rounds: 4
+  - name: group_3
+    agents: 3
+    allowed: [environment, social]
+    join: {from: individual, sample: diverse, start: 2, every_s: 20, place: {shape: disc, radius: 1.5}}
+    operators: [{type: edit, p: 0.1, allowed: [environment, social]}, {type: mutate, p: 0.1}]
+    until: {plateau: {key: delivered, rounds: 2, tol: 0.05}, at_most: {bad_share: 0.1}}
+    max_rounds: 3
+  - name: group_6
+    agents: 6
+    allowed: [environment, social]
+    join: {every_s: 10, place: {shape: disc, radius: 1.5}}
+    operators: [{type: edit, p: 0.1, allowed: [environment, social]}, {type: mutate, p: 0.1}]
+    until: {plateau: {key: delivered, rounds: 2, tol: 0.05}, at_most: {bad_share: 0.1}}
+    max_rounds: 3
