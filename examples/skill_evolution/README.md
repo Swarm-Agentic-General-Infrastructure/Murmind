@@ -55,6 +55,26 @@ python examples/skill_evolution/continuous.py --controller primitive --replace -
     --clusters 4 --lifespan 60 --window 30 --hours 0.05 --device cpu --out runs/cont_primitive
 ```
 
+## Skill value
+
+`Forget` drops skills that go unused. `SkillValue` also judges skills by what follows them: for each learned skill it counts calls and hits, a hit being a decision that the user's outcome signal calls good (for example, the robot delivered within 60 s). Copies of a skill inherited from a parent or received from a neighbor share the tally of the copy they came from. A skill with at least `min_calls` calls whose hit rate is below that of its first primitive, called by the same robots, or below a fixed rate, is judged worse and leaves the libraries.
+
+```python
+from murmind.dataset import Later
+from murmind.skilllearn import Periodic, SkillTransfer, SkillValue, ValueAtLeast
+
+value = SkillValue(libs, min_calls=5, decay=0.9)          # reference=0.3 for a fixed rate
+later = Later(window=60.0)
+# every window of the run
+later.add(new_deliveries, horizon=world.time)
+value.update(log.rows, later)                             # decisions wait until their outcome is known
+value.forget(alive=alive)
+# transfer by value: send the best-rated skill, accept only skills that reach their reference
+tr = SkillTransfer(libs, triggers=[Periodic(every=30, pick="value")], accept=ValueAtLeast())
+```
+
+`ValueForget()` among the operators forgets at births instead. Each line of `generations.jsonl` counts the removals under `operators.value_forget`.
+
 ## Fast mode
 
 The run is not paced to wall time. A model answer lands after a declared latency (`--latency fixed:2`, `tokens:0.3,0.02` for 0.3 s plus 0.02 s per output token, or `recorded:<decision log>[,scale]` to draw from measured latencies), and the simulation waits for the answer before it passes that time. The results depend on the seed and the model's answers (temperature 0), not on the servers' speed; every record carries the latency model (`timing`). `--latency paced` with `--urls` runs paced to wall time instead.

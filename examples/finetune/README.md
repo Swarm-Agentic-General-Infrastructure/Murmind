@@ -32,6 +32,37 @@ gw.load_adapter("flock-lora-v2", "ft/adapter2")         # a new adapter into run
 
 Decision records then carry `model`, `version`, `adapter` and `base`; with `RemoteGateway(logprobs=True)` also the log probability of each output token.
 
+## Labels from later outcomes
+
+A decision's worth often shows later: a robot delivers a seed a minute after it chose to search. `dataset.label` joins decisions with a stream of later events (JSON lines with `agent` and `t`, e.g. one line per delivery) and marks each decision with whether the same robot produced a matching event within a window after it, and how long it took. Decisions whose window reaches past the last known event stay unlabeled (`hit: None`).
+
+```python
+recs = dataset.label(dataset.load("decisions.jsonl"), "deliveries.jsonl", window=60.0)   # r["later"] = {"hit", "delay", "window"}
+sft = dataset.sft(recs, keep=lambda r: dataset.valid(r) and r["later"]["hit"])               # expert iteration
+pairs = dataset.preferences(recs, score=dataset.hit_score, key=my_situation)                  # DPO
+```
+
+```bash
+python -m murmind.dataset sft decisions.jsonl --events deliveries.jsonl --event-window 60 --keep hit --format trl --out sft.jsonl
+```
+
+`match=` picks the events that count; the label also goes into each row's `meta`. `dataset.Later` is the same rule as an outcome signal during a run, with events added as they happen.
+
+## Adapters bound to skill libraries
+
+Skills and weights can evolve together: each version of a skill library gets its own adapter, fine-tuned on the decisions of the robots that held it. A version is the fingerprint of a library's learned skills (or a label, or the user's own key). Every robot's request goes to the adapter bound to its own library, and to the controller's model when none is bound or the server does not serve it.
+
+```python
+from murmind.skilllearn import LibraryAdapters
+
+bound = LibraryAdapters(libs)
+v = bound.version(agent)                                              # the fingerprint of its library now
+bound.bind(v, "forager-v3", path="ft/adapter-v3", gateway=gw)         # loaded into the running servers
+ctrl = ModelController(gw, fmt, parse=parser, route=bound)
+```
+
+Decision records then carry `library` (the version) besides `model` and `adapter`, so the next round of training data can be split by version.
+
 ## Data formats
 
 `python -m murmind.dataset sft decisions.jsonl --out sft.jsonl --format trl` (or `dataset.trl(rows)`) writes what `trl.SFTTrainer` and `trl.DPOTrainer` read directly:

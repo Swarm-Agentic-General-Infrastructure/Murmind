@@ -6,6 +6,9 @@
 - **Motion primitives example.** `examples/skill_evolution/primitives.py`: foragers controlled through short motion primitives, one skill per answer, offered by situation; `continuous.py --controller primitive`.
 - **Continuous skill evolution.** `continuous.py` gains `--regrow` (piles regrow at a fixed rate), `--transfer periodic`, `--replace` (a fixed population refilled by recent own deliveries), `--value-forget` (a learned skill leaves when it delivers less than its first primitive), `--frozen` and `--library` (a fixed library for every robot), `--first-life`, `deliveries.jsonl`, and idle, depth and learned-call metrics per window.
 - **Resume.** `continuous.py --resume` drops delivery records and decision logs written after the checkpoint, and a finished replay is closed once.
+- **Skill value.** `SkillValue` counts calls and hits of learned skills per origin, shared by inherited and transferred copies; `forget` and the `value_forget` operator drop skills whose hit rate falls below their first primitive's or a fixed rate; `Periodic(pick="value")` and the `value` acceptance rule pass skills by their rate.
+- **Adapters bound to skill libraries.** `LibraryAdapters` binds model adapters to library versions (fingerprints or labels); `ModelController(route=...)` sends each agent's request to the adapter of its own library, falling back to the controller's model, and records the version as `library`.
+- **Labels from later outcomes.** `dataset.label` and `dataset.Later` mark decisions by whether the same agent produced a matching event within a window, with the delay; `--events` and `--keep hit` on the dataset command line.
 
 ## 0.1.0
 
