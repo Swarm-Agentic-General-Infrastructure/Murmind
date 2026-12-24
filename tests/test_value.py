@@ -139,3 +139,23 @@ def test_earlier_occupant_not_counted():
     clocked = SkillValue(SkillLibraries(2, BASE, operators=[]), clock=lambda: 7.0)
     clocked.inherit([1], [0])
     assert clocked.born == {1: 7.0}
+
+
+def test_reference_against_others_and_all():
+    """against="others": the reference counts the first primitive's calls of agents that do not hold the skill;
+    "all": every agent's; "holders" (default) only the holders'."""
+    hits = {(0, 1.0), (3, 2.0), (3, 3.0), (3, 4.0)}
+    out = lambda r: (r["agent"], r["t"]) in hits  # noqa: E731
+    rows = decisions(0, "search", [1, 5]) + decisions(3, "search", [2, 3, 4, 6])
+    got = {}
+    for against in ("holders", "others", "all"):
+        libs, sp, value = setup(min_calls=2, against=against)
+        value.update(rows + decisions(0, sp, [7, 8]), out)
+        got[against] = value.of(0, sp)["reference"]
+    assert got == {"holders": 0.5, "others": 0.75, "all": 4 / 6}
+    try:
+        SkillValue(setup()[0], against="nobody")
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("against must be checked")
