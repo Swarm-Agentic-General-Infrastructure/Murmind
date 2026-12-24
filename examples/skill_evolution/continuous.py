@@ -464,7 +464,7 @@ def value_update(a, w, libs, demo, rows, alive) -> None:
             v[k][0] *= a.value_decay
             v[k][1] *= a.value_decay
     for t, ag, sk in ready:
-        if not alive[ag]:
+        if not alive[ag] or demo.born[ag] > t:  # dead, or the slot holds a robot born after the call
             continue
         hit = any(t < x <= t + 60.0 for x in demo.dtimes.get(ag, ()))
         e = demo.val[ag].setdefault(sk, [0.0, 0.0])
