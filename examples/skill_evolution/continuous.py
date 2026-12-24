@@ -266,6 +266,8 @@ def main() -> None:
     ap.add_argument("--model", default="Qwen/Qwen3-8B")
     ap.add_argument("--latency", default="fixed:2")
     ap.add_argument("--max-concurrency", type=int, default=128, help="requests in flight per server")
+    ap.add_argument("--routing", choices=["least_busy", "sticky"], default="least_busy",
+                    help="sticky: each robot's requests go to the same server, which keeps its prompt prefix cached")
     ap.add_argument("--heartbeat", type=float, default=60.0)
     ap.add_argument("--max-skills", type=int, default=8)
     ap.add_argument("--p-summarize", type=float, default=0.5)
@@ -317,7 +319,7 @@ def main() -> None:
     p.update(controller=a.controller, n=a.n, seeds=a.seeds, half_size=a.half_size, distribution="clustered",
              clusters=a.clusters, decide_every=0.25)
     if a.urls:
-        backend = Gateway(a.urls, a.model, max_concurrency=a.max_concurrency, latency=lat,
+        backend = Gateway(a.urls, a.model, max_concurrency=a.max_concurrency, latency=lat, routing=a.routing,
                           extra_body={"chat_template_kwargs": {"enable_thinking": False}})
     else:
         from skill_evolution import nest_radius

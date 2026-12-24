@@ -16,6 +16,11 @@ Fine-tuned LoRA adapters are served next to the base model, each under its own m
     cog.assign(ids, model="forager-lora-v1")   # these agents now ask the adapter
 
 `--runtime-lora` lets the gateway load more adapters into the running servers (RemoteGateway.load_adapter).
+
+The servers keep a prefix cache (`--enable-prefix-caching`; `--no-prefix-caching` turns it off), so
+the part of a prompt shared with earlier requests is not computed again. Replicas run independently:
+one that stops or does not start leaves the others serving (the gateway fails over), and the command
+ends when the last one stops. `--stop-together` stops all replicas when one stops.
 """
 
 from __future__ import annotations
@@ -29,6 +34,7 @@ import time
 import urllib.request
 from pathlib import Path
 
+POLL_S = 5.0  # seconds between checks of the running replicas
 
 def wait_ready(url: str, proc: subprocess.Popen, timeout: float) -> bool:
     t0 = time.time()
@@ -65,6 +71,10 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--max-lora-rank", type=int, default=None, help="largest adapter rank (vLLM default if not given)")
     ap.add_argument("--max-loras", type=int, default=None, help="adapters in one batch (vLLM default if not given)")
     ap.add_argument("--runtime-lora", action="store_true", help="allow loading adapters while the servers run")
+    ap.add_argument("--no-prefix-caching", dest="prefix_caching", action="store_false",
+                    help="start the servers without a prefix cache")
+    ap.add_argument("--stop-together", action="store_true",
+                    help="stop every replica when one stops or does not start (default: the others keep serving)")
     a = ap.parse_args(argv)
 
     gpus = [g.strip() for g in a.gpus.split(",") if g.strip()]
@@ -87,7 +97,8 @@ def main(argv: list[str] | None = None) -> None:
     for r, g in enumerate(groups):
         port = a.port + r
         cmd = [a.vllm, "serve", a.model, "--host", a.host, "--port", str(port),
-               "--gpu-memory-utilization", str(a.gpu_memory_utilization), "--tensor-parallel-size", str(k), *lora, *extra]
+               "--gpu-memory-utilization", str(a.gpu_memory_utilization), "--tensor-parallel-size", str(k),
+               "--enable-prefix-caching" if a.prefix_caching else "--no-enable-prefix-caching", *lora, *extra]
         env = {**os.environ, "CUDA_VISIBLE_DEVICES": ",".join(g)}
         if a.runtime_lora:
             env["VLLM_ALLOW_RUNTIME_LORA_UPDATING"] = "True"
@@ -109,21 +120,38 @@ def main(argv: list[str] | None = None) -> None:
 
     signal.signal(signal.SIGINT, stop)
     signal.signal(signal.SIGTERM, stop)
+    ready = []
     for r, (u, p) in enumerate(zip(urls, procs)):
-        if not wait_ready(u, p, a.timeout):
-            print(f"replica {r} did not start, see {logs / f'replica{r}.log'}", flush=True)
+        if wait_ready(u, p, a.timeout):
+            ready.append(u)
+            continue
+        print(f"replica {r} did not start, see {logs / f'replica{r}.log'}", flush=True)
+        if a.stop_together:
             stop()
-    line = ",".join(urls)
+        if p.poll() is None:
+            os.killpg(p.pid, signal.SIGTERM)
+    if not ready:
+        print("no replica started", flush=True)
+        stop()
+    line = ",".join(ready)
     if a.urls_file:
         Path(a.urls_file).write_text(line + "\n")
     print(f"ready: {line}", flush=True)
     if a.lora:
         print(f"models: {a.model}, " + ", ".join(x.split("=", 1)[0] for x in a.lora), flush=True)
-    while all(p.poll() is None for p in procs):
-        time.sleep(5)
-    print("a replica stopped; shutting down the others", flush=True)
+    watch = {r for r, u in enumerate(urls) if u in ready}
+    while watch:
+        time.sleep(POLL_S)
+        for r in sorted(watch):
+            if procs[r].poll() is not None:
+                watch.discard(r)
+                print(f"replica {r} stopped (exit code {procs[r].returncode}), see {logs / f'replica{r}.log'}; "
+                      f"{len(watch)} still serving", flush=True)
+                if a.stop_together:
+                    print("shutting down the others", flush=True)
+                    stop()
+    print("all replicas stopped", flush=True)
     stop()
-
 
 if __name__ == "__main__":
     main()

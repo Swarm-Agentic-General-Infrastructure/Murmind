@@ -93,6 +93,8 @@ murmind serve --model Qwen/Qwen3-8B --gpus 1 --urls-file urls.txt
 backend = make_backend("openai", servers=open("urls.txt").read().strip().split(","), model="Qwen/Qwen3-8B")
 ```
 
+The servers keep a prefix cache, so the system message every robot shares is computed once. `routing="sticky"` sends each robot's requests to the same replica, which keeps that robot's own prompt prefix (its skill library) cached. Replicas run independently: one that stops leaves the others serving, and the gateway moves its requests to them.
+
 The [documentation](https://swarm-agentic-general-infrastructure.github.io/Murmind-website/docs/) and [examples](https://swarm-agentic-general-infrastructure.github.io/Murmind-website/#examples) cover skills, skill learning, sensors, scenario files, reinforcement learning and fine-tuning.
 
 ## Running the tests

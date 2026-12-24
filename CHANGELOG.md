@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- **Prefix caching.** `murmind serve` starts vLLM with `--enable-prefix-caching` (`--no-prefix-caching` turns it off).
+- **Sticky routing.** `RemoteGateway(routing="sticky")` keeps each agent on one replica, falling back to the least busy one while it is down; `continuous.py --routing sticky`.
+- **Independent replicas.** A replica of `murmind serve` that stops or does not start leaves the others serving; `--stop-together` stops them all.
 - **Population policies.** A Lifecycle can keep its population fixed, above a floor, under a cap or growing logistically toward a capacity while selection goes on. Free slots are refilled from parents chosen by a pluggable rule (`uniform`, `fitness`, `tournament`, `local`); refills inherit like any birth and are marked in the birth log. Scenario files set it under `lifecycle.population`.
 - **Motion primitives example.** `examples/skill_evolution/primitives.py`: foragers controlled through short motion primitives, one skill per answer, offered by situation; `continuous.py --controller primitive`.
 - **Continuous skill evolution.** `continuous.py` gains `--regrow` (piles regrow at a fixed rate), `--transfer periodic`, `--replace` (a fixed population refilled by recent own deliveries), `--value-forget` (a learned skill leaves when it delivers less than its first primitive), `--frozen` and `--library` (a fixed library for every robot), `--first-life`, `deliveries.jsonl`, and idle, depth and learned-call metrics per window.

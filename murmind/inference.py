@@ -699,7 +699,9 @@ class RemoteGateway(ThreadedBackend):
     to the replica of its model with the fewest requests in flight; if that server fails, the
     request is tried on the other replicas, and the failed server gets no new requests for
     `cooldown` seconds. Requests are sent concurrently and the servers do the
-    batching (vLLM batches continuously).
+    batching (vLLM batches continuously). With `routing="sticky"` each agent's requests go to the
+    same replica (agent id modulo the replicas), so that the server's prefix cache keeps that agent's
+    prompt prefix; while that replica is down or failed for the request, the least busy other one answers.
 
     An answer that took L seconds of wall time lands at submit_time + L * time_scale in
     simulated time. Run the simulation paced to wall time (see `pace`) so that this mapping
@@ -726,7 +728,9 @@ class RemoteGateway(ThreadedBackend):
                  max_concurrency: int = 256, time_scale: float = 1.0, temperature: float = 0.0,
                  json_schema: dict | None = None, extra_body: dict | None = None, request_timeout: float = 120.0,
                  cooldown: float = 5.0, adapters: list[str] | dict[str, str] | None = None, logprobs: bool = False,
-                 latency=None):
+                 latency=None, routing: str = "least_busy"):
+        if routing not in ("least_busy", "sticky"):
+            raise ValueError(f"routing is least_busy or sticky, not {routing!r}")
         if isinstance(servers, str):
             servers = [servers]
         if not isinstance(servers, dict):
@@ -746,6 +750,7 @@ class RemoteGateway(ThreadedBackend):
         self.request_timeout = request_timeout
         self.cooldown = cooldown
         self.logprobs = logprobs
+        self.routing = routing
         self.adapters: dict[str, dict] = {}
         for name, label in (adapters.items() if isinstance(adapters, dict) else ((a, None) for a in adapters or [])):
             self._add_adapter(name, label, self.model)
@@ -779,7 +784,7 @@ class RemoteGateway(ThreadedBackend):
             urllib.request.urlopen(req, timeout=self.request_timeout).close()
         self.adapters.pop(name, None)
 
-    def _pick(self, model: str, tried: set) -> ServerStats | None:
+    def _pick(self, model: str, tried: set, agent_id: int | None = None) -> ServerStats | None:
         import time
 
         with self.lock:
@@ -788,7 +793,11 @@ class RemoteGateway(ThreadedBackend):
                 return None
             now = time.monotonic()
             up = [s for s in free if s.down_until <= now]
-            s = min(up or free, key=lambda s: s.inflight)
+            s = None
+            if self.routing == "sticky" and agent_id is not None:  # the agent's own replica, while it is up
+                home = self.servers[model][agent_id % len(self.servers[model])]
+                s = next((x for x in up if x is home), None)
+            s = s or min(up or free, key=lambda s: s.inflight)
             s.inflight += 1
             s.requests += 1
             return s
@@ -827,7 +836,7 @@ class RemoteGateway(ThreadedBackend):
 
         model = request.model or self.model
         tried: set = set()
-        while (s := self._pick(model, tried)) is not None:
+        while (s := self._pick(model, tried, request.agent_id)) is not None:
             tried.add(s.url)
             t0 = time.perf_counter()
             try:
