@@ -180,6 +180,7 @@ def _rank_points(keys: wp.array(dtype=int), n: int, skip: int, ids: wp.array(dty
 
 
 RANK_POINTS = 256  # on CUDA devices, grids over at most this many points are built by rank (_rank_points)
+SEARCH_BUCKETS = 8192  # on CUDA devices, grids of at most this many buckets find their ranges by binary search
 CONDITIONAL = True  # grids with skip_unchanged skip the sort when no point changed buckets (False: always sort)
 
 
@@ -213,9 +214,12 @@ class Grid:
         if by_rank is None:
             by_rank = wp.get_device(device).is_cuda and n <= RANK_POINTS
         self.by_rank = bool(by_rank)
-        # search: after the sort, every bucket finds its range by binary search (one launch, no clearing; on CUDA
-        # devices, where a memset is a node of its own) rather than the points marking where buckets change
-        self.search = wp.get_device(device).is_cuda if search is None else bool(search)
+        # search: after the sort, every bucket finds its range by binary search (one launch, no clearing) rather than
+        # the points marking where buckets change; by default on CUDA devices for up to SEARCH_BUCKETS buckets, where
+        # the memset (a node of its own) costs more than the search, which grows with the buckets
+        if search is None:
+            search = wp.get_device(device).is_cuda and dim * dim <= SEARCH_BUCKETS
+        self.search = bool(search)
         # buckets of the last build and whether one changed since; in a plain namespace, which checkpoints do not save
         # (forget() after the ids are replaced from outside, e.g. by a restored checkpoint)
         self._last = SimpleNamespace(keys=wp.full(n, -2, dtype=int, device=device),
