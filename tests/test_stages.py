@@ -64,3 +64,45 @@ def test_staged_foragers(tmp_path):
     assert [m.get("joined") for m in g6["members"]] == ["group_3"] * 3 + ["group_6"]  # carried, then a newcomer
     lines = (tmp_path / "1_group_3" / "generations.jsonl").read_text().splitlines()
     assert len(lines) == g3["rounds"] and "call_interval_s" in json.loads(lines[0])
+
+
+CALLS: list = []
+
+
+def fake_round(stage, round, members, present, joins, rules, seed, out, device, pool, args=(), **_):
+    """A runner for the test: every member gets a skill named after its stage, scores by order."""
+    CALLS.append({"stage": stage["name"], "round": round, "n": len(members), "present": present, "joins": list(joins),
+                  "args": list(args), "rules": None if rules is None else sorted(rules.allowed or [])})
+    return {"row": {"per_robot_per_min": 0.1 * (round + 1), "score": {"mean": 0.1}, "calls_per_min": 10.0,
+                    "call_interval_s": 6.0, "bad_share": 0.0},
+            "members": [{"library": list(m.get("library") or []), "alleles": {}, "score": float(i)}
+                        for i, m in enumerate(members)]}
+
+
+def test_runner_runs_the_rounds(tmp_path):
+    spec = {"seed": 3, "runner": {"call": f"{Path(__file__).resolve()}:fake_round", "args": ["--a"]},
+            "stages": [{"name": "solo", "agents": 4, "isolated": True, "duration": 100, "max_rounds": 2,
+                        "runner": {"args": ["--alone"]}},
+                       {"name": "g3", "agents": 3, "allowed": ["environment", "social"], "duration": 100, "max_rounds": 2,
+                        "join": {"start": 1, "every_s": 40}}]}
+    import sys
+
+    r = Stages(spec, out=tmp_path).run()
+    assert [s["rounds"] for s in r["stages"]] == [2, 2]
+    CALLS = sys.modules["murmind_plugin_test_stages"].CALLS  # noqa: N806  (the runner's module, loaded from its file)
+    solo, g1, g2 = CALLS[0], CALLS[2], CALLS[3]
+    assert solo["args"] == ["--a", "--alone"] and solo["present"] == 4 and solo["rules"] == ["core", "environment"]
+    assert g1["n"] == 3 and g1["present"] == 1 and g1["joins"] == [40.0, 80.0]  # newcomers one at a time
+    assert g2["present"] == 3 and g2["joins"] == []  # later rounds start with everyone
+    assert (tmp_path / "1_g3" / "stage.json").exists() and len((tmp_path / "1_g3" / "generations.jsonl").read_text().splitlines()) == 2
+    with pytest.raises(StageError):
+        Stages({"runner": {"call": f"{Path(__file__).resolve()}:fake_round"}, "stages": [{"name": "a", "agents": 2}]}, out=tmp_path).run()  # no duration
+
+
+def test_new_skills_need_a_category():
+    from murmind import foraging  # noqa: F401  (the neighbor skills)
+    from murmind.skilllearn.libraries import _uses
+
+    assert skill_categories("back_trail") == {"social"} and skill_categories("follow_neighbor") == {"social"}
+    assert _uses("composite", {"steps": [{"skill": "search"}, {"skill": "back_trail"}]}, {"social"})
+    assert not _uses("composite", {"steps": [{"skill": "search"}, {"skill": "pick_up"}]}, {"environment", "social"})

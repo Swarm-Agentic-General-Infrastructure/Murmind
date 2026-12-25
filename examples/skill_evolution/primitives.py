@@ -27,6 +27,8 @@ three differences:
     one call   an answer runs one skill: only the first of its skill_calls is kept, and at most one
                of its messages is sent. A sequence of primitives runs without the model in between
                only as a learned skill.
+    alone      with CONFIG["alone"] (continuous.py --alone) the prompt says nothing of other robots or messages and
+               no message is sent: an isolated stage of staged training.
     messages   a robot is woken by a message at most once every CONFIG["message_cooldown"] seconds;
                messages that arrive in between wait in its inbox for its next wake.
 
@@ -146,6 +148,19 @@ NBR_HOW = (" Three skills use the robots you see: toward_carrier walks back alon
            "carry nothing.")
 
 
+def solo(system: str, n: int, comm_range: float) -> str:
+    """The system message without the swarm and the messages (CONFIG["alone"]: an isolated stage of staged training)."""
+    comm = f"{comm_range:.0f}"
+    for a, b in ((f" in a swarm of {n} identical robots", ""),
+                 (f" and messages from robots that were within {comm} m.", "."),
+                 (", a message arrived,", ","),
+                 (', "messages": [{"text": <short text>}]', ""),
+                 (f"- messages: optional, at most one, received by the robots within {comm} m of you now.\n", "")):
+        assert a in system, a
+        system = system.replace(a, b)
+    return system
+
+
 def seen_robots(obs, k: int = NEIGHBOR_K) -> list[dict]:
     """The robots in sight (sensor "neighbors"), nearest first, at most k: carrying, position (x, y) in the robot's
     home frame, range, compass heading [deg] and whether it heads away from home. Empty without the sensor."""
@@ -179,10 +194,11 @@ class Formatter(foragers.Formatter):
     """foragers.Formatter, naming the skill the robot was told to run (a primitive or a learned skill), not the
     kernel that runs it: `called[agent]` is the name of the robot's latest accepted call."""
 
-    def __init__(self, system, base, memory, nest, holding, called: dict, social: bool = False):
+    def __init__(self, system, base, memory, nest, holding, called: dict, social: bool = False, alone: bool = False):
         super().__init__(system, base, memory, nest, holding)
         self.called = called
         self.social = social
+        self.alone = alone
 
     def __call__(self, agent_id, event, obs) -> ModelInput:
         own = [s for s in (obs.skills or []) if s not in self.base]
@@ -227,7 +243,8 @@ class Formatter(foragers.Formatter):
                      f"{obs.time - site[3]:.0f} s ago" if site is not None else "last pick-up: none yet")
         if self.social:
             lines += robot_lines(obs)
-        lines.append("inbox: " + (json.dumps([m.text for m in obs.inbox]) if obs.inbox else "empty"))
+        if not self.alone:
+            lines.append("inbox: " + (json.dumps([m.text for m in obs.inbox]) if obs.inbox else "empty"))
         if obs.skills_received:
             lines.append("skills received: " + ", ".join(f"{r['skill']} from {r['from']}" for r in obs.skills_received))
         if obs.shareable:
@@ -240,10 +257,11 @@ class Formatter(foragers.Formatter):
 
 class OneCall(Cognition):
     """Cognition with one skill call and at most one message per answer, and message wakes rate-limited per robot.
-    `called[a]`: the name of a's latest accepted call (for the observation)."""
+    `called[a]`: the name of a's latest accepted call (for the observation). alone: no messages are sent."""
 
-    def __init__(self, *a, message_cooldown: float = 10.0, **k):
+    def __init__(self, *a, message_cooldown: float = 10.0, alone: bool = False, **k):
         self.message_cooldown = float(message_cooldown)
+        self.alone = alone
         self.called: dict = {}
         self.msg_t = np.full(a[0].n, -np.inf)
         super().__init__(*a, **k)
@@ -260,7 +278,7 @@ class OneCall(Cognition):
 
     def _resolve(self, a, dec, ev, refs, prompt, ticket) -> None:
         dec.skill_calls = dec.skill_calls[:1]
-        dec.messages = dec.messages[:1]
+        dec.messages = [] if self.alone else dec.messages[:1]
         before = self.stats["decisions"]
         super()._resolve(a, dec, ev, refs, prompt, ticket)
         if self.stats["decisions"] > before and dec.skill_calls:
@@ -373,13 +391,16 @@ class PrimitiveForagers(foragers.EvolvingForagers):
                                prim=PRIMITIVE_S, tools="\n".join(tool_lines(self.base)),
                                nbr_obs=NBR_OBS.format(nr=nr, k=NEIGHBOR_K) if social else "",
                                nbr_how=NBR_HOW if social else "")
+        self.alone = alone = bool(c.get("alone"))
+        if alone:
+            system = solo(system, w.n, p["comm_range"])
         transfer = c.get("transfer")
         if transfer is not None and transfer.model:
             system += foragers.SHARE_SYSTEM.format(comm=p["comm_range"])
         self.memory = {"site": {}}
         holding = lambda a: bool(w.objects.held.numpy()[a] >= 0)  # noqa: E731
         self.gateway = c["backend"]
-        self.formatter = Formatter(system, self.base, self.memory, nest, holding, {}, social=social)
+        self.formatter = Formatter(system, self.base, self.memory, nest, holding, {}, social=social, alone=alone)
         ctrl = ModelController(self.gateway, self.formatter, max_tokens=c["max_tokens"], parse=JsonParser(schema=True),
                                name="forager")
         self.channel = LocalChannel(w.n, ChannelConfig(range=float(p["comm_range"])), seed=seed)
@@ -398,7 +419,7 @@ class PrimitiveForagers(foragers.EvolvingForagers):
                                            neighbor_change=int(c["encounter"]) if c["encounter"] else 1 << 30),
                            channel=self.channel, max_speed=float(p["speed"]) / 0.8,
                            sensors=sensors, skill_defaults=defaults, log=c["log"], offer=self.offer, transfer=transfer,
-                           message_cooldown=c["message_cooldown"])
+                           message_cooldown=c["message_cooldown"], alone=alone)
         self.formatter.called = self.cog.called
         self.cog.add_event_source(scene.regions.event_source(("delivered",)))
         self.saw = np.zeros(w.n, bool)

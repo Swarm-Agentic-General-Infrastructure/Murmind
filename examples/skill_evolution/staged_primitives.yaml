@@ -1,0 +1,40 @@
+# Staged training in the continuing foraging world of continuous.py (motion primitives, regrowing piles, a constant
+# population refilled by recent deliveries), each round run by continuous.py:stage_round.
+#   murmind stages examples/skill_evolution/staged_primitives.yaml --out runs/staged_prim --device cpu
+#   murmind stages examples/skill_evolution/staged_primitives.yaml --set 'runner.urls=["http://host:8000/v1"]'
+# 1. individual: robots side by side that do not see each other, no messages, no transfer and a prompt without other
+#    robots; Summarize and Chain at p 0.1; skills judged by the pooled value (SkillValue against robots that do not
+#    hold them, decay 0.97, at least 10 calls) and forgotten when worse.
+# 2. group stages: the robots see each other (social primitives), transfer by value; new skills and edits must bring
+#    environment or social content, the core blocks each robot brought stay.
+# The numbers are small defaults for the mock model.
+seed: 0
+runner:
+  call: continuous.py:stage_round
+  args: [--controller, primitive, --seeds, 60, --clusters, 2, --half-size, 5.4, --lifespan, 300, --first-life, 0.5, 1.5,
+         --regrow, 0.12, --window, 60, --heartbeat, 10, --replace, --keep-logs, 1, --latency, "fixed:2",
+         --value, shared, --value-against, others, --value-min, 10, --value-decay, 0.97, --value-forget,
+         --p-summarize, 0.1, --p-chain, 0.1]
+stages:
+  - name: individual
+    agents: 6
+    isolated: true
+    duration: 180
+    runner: {args: [--alone]}
+    max_rounds: 1
+  - name: group_3
+    agents: 3
+    allowed: [environment, social]
+    duration: 180
+    join: {from: individual, sample: diverse, start: 2, every_s: 60}
+    runner: {args: [--social, --transfer, periodic, --transfer-pick, value, --transfer-accept, value,
+                    --create-needs, environment, social, --p-edit, 0.1]}
+    max_rounds: 1
+  - name: group_6
+    agents: 6
+    allowed: [environment, social]
+    duration: 180
+    join: {every_s: 30}
+    runner: {args: [--social, --transfer, periodic, --transfer-pick, value, --transfer-accept, value,
+                    --create-needs, environment, social, --p-edit, 0.1]}
+    max_rounds: 2

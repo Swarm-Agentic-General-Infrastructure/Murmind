@@ -158,18 +158,21 @@ def preset_namer(max_len: int = 48):
 
 class Summarize:
     """With probability `p`, summarize the lineage's own recent evidence and add the first new proposal(s).
-    min_steps / max_steps: lengths of the call sequences the default summarizer mines (2 and 3)."""
+    min_steps / max_steps: lengths of the call sequences the default summarizer mines (2 and 3).
+    needs: categories (murmind.skilllearn.phases) of which a new skill must use at least one (None: any), e.g.
+    ["environment", "social"] in a group phase, where new skills of core content alone are left to the individuals."""
 
     name = "summarize"
 
     def __init__(self, summarizer: Callable[[Evidence], list] | None = None, p: float = 0.1, per_call: int = 1,
-                 name: str | None = None, min_steps: int = 2, max_steps: int = 3):
+                 name: str | None = None, min_steps: int = 2, max_steps: int = 3, needs: list | None = None):
         if not 2 <= min_steps <= max_steps:
             raise ValueError("Summarize: 2 <= min_steps <= max_steps")
         self.summarizer = summarizer or chain(
             SequenceMiner(lengths=tuple(range(min_steps, max_steps + 1)), min_support=3, min_success=0.5, top=3, namer=short_namer()),
             PresetMiner(min_calls=3, namer=preset_namer()))
         self.p, self.per_call = p, per_call
+        self.needs = None if needs is None else set(needs)
         self.name = name or self.name
         self.calls = 0
 
@@ -192,6 +195,8 @@ class Summarize:
             return [{"op": self.name, "agent": agent, "error": "no proposals"}]
         out = []
         for p in props:
+            if self.needs is not None and not _uses(p.kind, p.definition, self.needs):
+                continue
             name = libs.adopt(p, agent, self.name)
             if name is not None and libs.add(agent, name):
                 out.append({"op": self.name, "agent": agent, "added": name})
@@ -203,16 +208,18 @@ class Summarize:
 class Chain:
     """With probability `p`, a composite of two skills the lineage has, in an order it used them: a transition
     A -> B drawn from its recent traces in proportion to how often it occurred (a composite call is one unit),
-    built like SequenceMiner builds composites. `learned_only`: one of A, B must be a learned skill."""
+    built like SequenceMiner builds composites. `learned_only`: one of A, B must be a learned skill. needs: as for
+    Summarize, categories of which A or B must use at least one (None: any)."""
 
     name = "chain"
 
     def __init__(self, p: float = 0.1, learned_only: bool = False, max_len: int = 48, max_length: int | None = None,
-                 length: str = "primitives"):
+                 length: str = "primitives", needs: list | None = None):
         """max_length: the most the two chained skills may add up to, counted as `length` (blocks: one per skill;
         primitives: every level expanded, repeats included); max_len: of the new name."""
         self.p, self.learned_only = p, learned_only
         self.max_length, self.length = max_length, length
+        self.needs = None if needs is None else set(needs)
         # arguments stay parameters of the composite (rtol < 0): the chain fixes the order, the caller the values
         self.miner = SequenceMiner(lengths=(2,), min_support=1, min_success=0.0, rtol=-1.0, namer=short_namer(max_len))
 
@@ -237,6 +244,8 @@ class Chain:
                 if pair[0] in have and pair[1] in have and (not self.learned_only or own & set(pair)):
                     occ.setdefault(pair, []).append(runs[i: i + 2])
         pairs = [k for k in occ if _depth(k) < skillkit.MAX_DEPTH]
+        if self.needs is not None:
+            pairs = [k for k in pairs if _uses("composite", {"steps": [{"skill": s} for s in k]}, self.needs)]
         if self.max_length is not None:
             from murmind.skilllearn.phases import length_of
 
@@ -252,6 +261,13 @@ class Chain:
         if name is not None and libs.add(agent, name):
             return [{"op": self.name, "agent": agent, "added": name}]
         return []
+
+
+def _uses(kind: str, d: dict, needs: set) -> bool:
+    """Whether a proposal's definition uses content of one of these categories."""
+    from murmind.skilllearn.phases import categories_of, definition_of
+
+    return bool(categories_of(definition_of(kind, d)) & needs)
 
 
 def _depth(names) -> int:

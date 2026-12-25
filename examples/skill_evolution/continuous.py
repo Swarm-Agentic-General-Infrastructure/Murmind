@@ -63,6 +63,7 @@ from murmind.inference import FunctionBackend, RemoteGateway, latency_model  # n
 from murmind.records import DecisionLog  # noqa: E402
 from murmind.skilllearn import (Chain, Forget, LeastRecentlyUsed, Periodic, SkillLibraries, SkillTransfer,  # noqa: E402
                                 Summarize)
+from murmind.skilllearn.edits import Edit  # noqa: E402
 from murmind.skilllearn.value import SkillValue, ValueAtLeast  # noqa: E402
 from murmind.skilllearn.libraries import _depth  # noqa: E402
 
@@ -252,7 +253,7 @@ class Demography:
             self.deaths += len(old)
 
 
-def main() -> None:
+def main(argv=None) -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--n", type=int, default=1000, help="robot slots (the population is at most this)")
     ap.add_argument("--seeds", type=int, default=4000)
@@ -347,6 +348,19 @@ def main() -> None:
                     help="primitive: robots see the robots near them (position, heading, carrying a seed) and get the "
                          "primitives toward_carrier, follow and spread")
     ap.add_argument("--neighbor-range", type=float, default=3.0, help="--social: meters within which a robot sees others")
+    ap.add_argument("--alone", action="store_true",
+                    help="primitive: the prompt says nothing of other robots or messages, and no message is sent")
+    ap.add_argument("--p-edit", type=float, default=0.0,
+                    help="Edit operator (murmind.skilllearn.edits) after the others, with this probability (0: none); it "
+                         "follows the phase of --stage")
+    ap.add_argument("--create-needs", nargs="*", default=None, metavar="CATEGORY",
+                    help="Summarize and Chain: a new skill must use content of one of these categories (e.g. environment "
+                         "social)")
+    ap.add_argument("--stage", default="",
+                    help="JSON file of one round of a stage (murmind stages with stage_round): {skills: [pool records in "
+                         "dependency order], slots: [{library, alleles}] (robots there at the start), joins: [{t, library, "
+                         "alleles}] (newcomers spawned one at a time), rules: {allowed, forbidden, keep}}; --n is slots plus "
+                         "joins. Writes members.json (every slot's library, alleles and own deliveries) at the end")
     ap.add_argument("--device", default="cuda:0")
     ap.add_argument("--out", default="runs/skill_evolution_continuous")
     ap.add_argument("--keep-logs", type=int, default=0, help="write the decision log of every k-th window")
@@ -354,7 +368,7 @@ def main() -> None:
     ap.add_argument("--resume", action="store_true")
     ap.add_argument("--record-at", type=float, default=0.0, help="simulated second to start a replay recording")
     ap.add_argument("--record-seconds", type=float, default=120.0)
-    a = ap.parse_args()
+    a = ap.parse_args(argv)
     if a.replace and a.population:
         ap.error("--replace is --population fixed with its own parent rule: give one of them")
     if a.social and a.controller != "primitive":
@@ -381,8 +395,9 @@ def main() -> None:
         backend = FunctionBackend(mock, max_concurrency=8, model="mock", latency=lat)
     ops = [] if a.frozen else \
         [Forget(after=a.forget_after)] + ([] if a.control else [
-            Summarize(p=a.p_summarize, min_steps=a.min_steps, max_steps=a.max_steps),
-            Chain(p=a.p_chain, max_length=a.chain_max_length, length=a.length)])
+            Summarize(p=a.p_summarize, min_steps=a.min_steps, max_steps=a.max_steps, needs=a.create_needs),
+            Chain(p=a.p_chain, max_length=a.chain_max_length, length=a.length, needs=a.create_needs)]
+            + ([Edit(p=a.p_edit, compress_on_full=True)] if a.p_edit > 0 else []))
     limits = {"max_blocks": a.max_blocks, "max_repeat": a.max_repeat, "max_alts": a.max_alts, "max_conds": a.max_conds,
               "max_depth": a.max_depth, "min_length": a.min_length, "max_length": a.max_length}
     limits = {k: v for k, v in limits.items() if v is not None}
@@ -402,6 +417,7 @@ def main() -> None:
         for k in range(a.n):
             libs.libs[k] = list(spec["library"])
             libs.idle[k] = dict.fromkeys(spec["library"], 0)
+    stage = load_stage(a, libs) if a.stage else None
     value = None  # --value shared: built once the world exists (its clock)
     transfer = None
     if a.transfer == "periodic":
@@ -410,8 +426,12 @@ def main() -> None:
     log = DecisionLog(None, observations=False, meta={"scene": {"task": "foraging", "distribution": "clustered"}})
     foragers.CONFIG.update(backend=backend, libraries=libs, transfer=transfer, log=log, heartbeat=a.heartbeat, encounter=0,
                            pace=False, message_cooldown=a.message_cooldown, social=a.social, neighbor_range=a.neighbor_range)
+    if a.alone:
+        foragers.CONFIG["alone"] = True
     scene = build_scene(p, a.seed, a.device)
     w = scene.world
+    if stage is not None and stage["present"] < a.n:  # the newcomers' slots stay empty until they join
+        w.kill(np.arange(stage["present"], a.n))
     if a.value == "shared":
         from murmind.dataset import Later
 
@@ -466,6 +486,10 @@ def main() -> None:
     demo.deliveries_log = open(out / "deliveries.jsonl", mode, buffering=1)
     libs._log = open(out / "generations.jsonl", mode)
     libs._tree = open(out / "skills.jsonl", mode)
+    if stage is not None:
+        for r in stage["skills"]:
+            libs._tree.write(json.dumps(r, default=str) + "\n")
+        libs._tree.flush()
 
     tps = w.ticks_per_skill
     every = max(1, int(round(p["decide_every"] * w.cfg.physics_hz / tps))) * tps
@@ -475,6 +499,8 @@ def main() -> None:
     rec = None
     while w.time < end_t - 1e-6:
         if w.tick % every == 0:
+            while stage is not None and stage["joins"] and stage["joins"][0]["t"] <= w.time + 1e-9:
+                join(stage["joins"].pop(0), w, scene, libs, life, demo, a)
             ctrl()
             demo.step()
         w.step(every - w.tick % every)
@@ -509,7 +535,193 @@ def main() -> None:
                "http_error_reasons": dict(getattr(backend, "reasons", {})),
                "tradeoff": _tradeoff(demo.trade)}
     (out / "summary.json").write_text(json.dumps(summary, indent=1, default=float))
+    if stage is not None:
+        write_members(out, w, scene, libs)
     backend.close()
+
+
+# ---- one round of a stage of murmind stages (--stage) ------------------------------------------------------------
+def load_stage(a, libs) -> dict:
+    """--stage: register the carried skills (pool records, dependencies first), give the robots there at the start
+    their libraries and alleles, set the phase. Returns {present, joins, skills}."""
+    from murmind import skillkit
+    from murmind.skilllearn.phases import PhaseRules, start_phase
+
+    st = json.loads(Path(a.stage).read_text())
+    recs = list(st.get("skills") or [])
+    for r in recs:
+        if r["name"] not in skillkit.REGISTRY:
+            skillkit.from_dict({"kind": r["kind"], "name": r["name"], "description": r.get("description", ""),
+                                **r["definition"]})
+        libs._enter(r["name"], r["kind"], "carried", -1, r["definition"], r.get("description", ""), True)
+    slots, joins = list(st.get("slots") or []), sorted(st.get("joins") or [], key=lambda j: float(j["t"]))
+    if len(slots) + len(joins) != a.n:
+        raise SystemExit(f"--stage: {len(slots)} slots and {len(joins)} joins, but --n {a.n}")
+    for k, m in enumerate(slots):
+        set_library(libs, k, m)
+    rules = st.get("rules")
+    if rules is not None:
+        start_phase(libs, PhaseRules(allowed=rules.get("allowed"), forbidden=set(rules.get("forbidden") or []),
+                                     keep=rules.get("keep", True)))
+    return {"present": len(slots), "joins": joins, "skills": recs}
+
+
+def set_library(libs, k: int, m: dict) -> None:
+    from murmind import skillkit
+
+    lib = [s for s in m.get("library") or [] if s in skillkit.REGISTRY]
+    libs.libs[k] = lib
+    libs.idle[k] = dict.fromkeys(lib, 0)
+    libs.lineage[k] = []
+    libs.alleles[k] = {g: dict(v) for g, v in (m.get("alleles") or {}).items() if g in lib}
+
+
+def join(m: dict, w, scene, libs, life, demo, a) -> None:
+    """A newcomer of --stage takes a free slot near the nest with its own library (no parent: generation 0)."""
+    free = np.flatnonzero(w.alive.numpy() == 0)
+    if not len(free):
+        return
+    k = int(free[0])
+    ang, r = demo.rng.uniform(0.0, 2 * np.pi), scene.nest_radius * np.sqrt(demo.rng.uniform())
+    params = w.params.numpy().reshape(w.n, -1)[[k]]
+    w.spawn([k], np.array([[r * np.cos(ang), r * np.sin(ang)]]), "stop", params, generation=np.zeros(1, np.int32))
+    set_library(libs, k, m)
+    v = libs.value
+    if v is not None:  # a newcomer's copy counts toward the tally of the skill's other copies, if any
+        v.origin[k] = {}
+        for s in libs.libs[k]:
+            o = next((org[s] for j, org in enumerate(v.origin) if j != k and s in org), None)
+            if o is None:
+                v.entered(k, s)
+            else:
+                v.origin[k][s] = o
+        v.born[k] = w.time
+        demo.new_births.append((k, float(w.time)))
+    if life.population is not None:
+        life.target += 1
+    demo.val[k] = {}
+    demo.dtimes.pop(k, None)
+    demo.credit[k] = 0.0
+    demo.last[k] = scene.regions.deliveries()[k]
+    demo.born[k] = w.time
+    demo.death[k] = w.time + a.lifespan
+    demo.ctrl.memory["site"].pop(k, None)
+    demo.joined = getattr(demo, "joined", 0) + 1
+    if life._log:
+        life._log.write(json.dumps({"t": round(w.time, 2), "child": k, "parent": -1, "gen": 0, "join": True}) + "\n")
+
+
+def stage_measures(libs, alive) -> dict:
+    """bad_share: living robots holding a skill the SkillValue judges worse than its reference (0 without one);
+    kept_social: learned skills with social content held by the living robots."""
+    from murmind.skilllearn.phases import skill_categories
+
+    ids = np.flatnonzero(alive).tolist()
+    v = libs.value
+    bad = sum(1 for k in ids if v is not None and any(v.worse(k, s) for s in libs.libs[k]))
+    held = {s for k in ids for s in libs.libs[k]}
+    return {"bad_share": round(bad / len(ids), 4) if ids else 0.0,
+            "kept_social": sum(1 for s in held if "social" in skill_categories(s))}
+
+
+def write_members(out: Path, w, scene, libs) -> None:
+    """members.json: every slot's library, alleles and own deliveries in the run (slot k is member k of the stage),
+    and the pool records of the skills they hold (dependencies first)."""
+    held = set()
+    for lib in libs.libs:
+        held |= set(lib)
+    need, order = set(), []
+
+    def visit(s):
+        if s in need or s not in libs.pool:
+            return
+        need.add(s)
+        for k in _from(libs.pool[s]):
+            visit(k)
+        order.append(s)
+
+    for s in sorted(held):
+        visit(s)
+    d = scene.regions.deliveries()
+    alive = w.alive.numpy() > 0
+    members = [{"library": list(libs.libs[k]), "alleles": libs.alleles[k], "alive": bool(alive[k]),
+                "delivered": int(d[k])} for k in range(w.n)]
+    skills = [{k: libs.pool[s][k] for k in ("name", "kind", "description", "definition")} for s in order]
+    (out / "members.json").write_text(json.dumps({"members": members, "skills": skills}, default=float))
+
+
+def stage_round(stage: dict, round: int, members: list, present: int, joins: list, rules, seed: int, out, device: str,
+                pool: dict, args: list | None = None, urls: list | None = None, python: str | None = None, **_) -> dict:
+    """A round of a murmind stages stage run by this script (runner: {call: "continuous.py:stage_round", args: [...]}):
+    members[:present] are there from the start, members[present:] join at the times `joins`; `args` are the flags of
+    the run (world, model, operators), followed by --urls (`urls`, none: the mock model), --n, --seed, --hours (the
+    stage's duration), --device, --out, --stage.
+    Returns the round's row (means over its windows, the last window's libraries and diversity), the members'
+    libraries at the end and the skills they hold."""
+    import subprocess
+
+    from murmind import skillkit
+
+    out = Path(out)
+    out.mkdir(parents=True, exist_ok=True)
+    held = {s for m in members for s in m.get("library") or []}
+    need, order = set(), []
+
+    def visit(s):
+        if s in need or s not in pool:
+            return
+        need.add(s)
+        for k in _from(pool[s]):
+            visit(k)
+        order.append(s)
+
+    for s in sorted(held):
+        visit(s)
+    spec = {"skills": [{k: pool[s][k] for k in ("name", "kind", "description", "definition")} for s in order],
+            "slots": [{"library": m.get("library") or [], "alleles": m.get("alleles") or {}} for m in members[:present]],
+            "joins": [{"t": float(t), "library": m.get("library") or [], "alleles": m.get("alleles") or {}}
+                      for t, m in zip(joins, members[present:])],
+            "rules": None if rules is None else {"allowed": None if rules.allowed is None else sorted(rules.allowed),
+                                                 "forbidden": sorted(rules.forbidden), "keep": rules.keep}}
+    (out / "stage.json").write_text(json.dumps(spec, default=float))
+    hours = float(stage["duration"]) / 3600.0
+    cmd = [python or sys.executable, str(Path(__file__).resolve()), *[str(x) for x in (args or [])],
+           *(["--urls", *[str(u) for u in urls]] if urls else []), "--n", str(len(members)), "--seed", str(seed), "--hours", repr(hours), "--device", device, "--out", str(out),
+           "--stage", str(out / "stage.json"), "--checkpoint-every", "0"]
+    with open(out / "run.out", "w") as f:
+        subprocess.run(cmd, check=True, stdout=f, stderr=subprocess.STDOUT)
+    got = json.loads((out / "members.json").read_text())
+    for r in got["skills"]:
+        if r["name"] not in skillkit.REGISTRY:
+            skillkit.from_dict({"kind": r["kind"], "name": r["name"], "description": r.get("description", ""),
+                                **r["definition"]})
+        pool.setdefault(r["name"], dict(r))
+    rows = [json.loads(x) for x in open(out / "generations.jsonl") if x.strip()]
+    summ = json.loads((out / "summary.json").read_text())
+
+    def mean(k, rs=rows):
+        v = [r[k] for r in rs if r.get(k) is not None]
+        return float(np.round(np.mean(v), 4)) if v else None
+
+    half = rows[len(rows) // 2:]
+    last = rows[-1] if rows else {}
+    row = {"windows": len(rows), "delivered": int(sum(r.get("delivered", 0) for r in rows)),
+           "per_robot_per_min": mean("per_robot_per_min"), "second_half": mean("per_robot_per_min", half),
+           "calls_per_min": mean("calls_per_min"), "call_interval_s": mean("call_interval_s"),
+           "realtime_factor": mean("realtime_factor"), "bad_share": mean("bad_share", half),
+           "kept_social": last.get("kept_social"), "learned_call_share": mean("learned_call_share", half),
+           "library": last.get("library"), "diversity": last.get("diversity"),
+           "score": {"mean": mean("per_robot_per_min", half)}, "wall_s": summ.get("wall_s")}
+    new = [{"library": m["library"], "alleles": m["alleles"], "score": float(m["delivered"])} for m in got["members"]]
+    return {"row": row, "members": new}
+
+
+def _from(r: dict) -> list:
+    """The skills a pool record's definition runs (blocks and their alternatives; a preset's base; a playbook's uses)."""
+    d = r["definition"]
+    if r["kind"] == "composite":
+        return [o["skill"] for st in d.get("steps", []) for o in [st] + list(st.get("alts") or [])]
+    return [d["base"]] if r["kind"] == "preset" else list(d.get("uses", []))
 
 
 def _tradeoff(rows: list) -> dict:
@@ -652,7 +864,8 @@ def window_end(a, w, scene, ctrl, libs, life, log, demo, backend, out, wall) -> 
                       wall_s=round(wall, 2),
                       calls_per_min=round(60.0 * dlt["decisions"] / max(n_alive, 1) / span, 4) if span > 0 else None,
                       call_interval_s=round(span * n_alive / dlt["decisions"], 3) if dlt["decisions"] else None,
-                      realtime_factor=round(span / wall, 3) if wall > 0 else None)
+                      realtime_factor=round(span / wall, 3) if wall > 0 else None,
+                      **(stage_measures(libs, alive) if a.stage else {}))
     demo.trade.append({k: row[k] for k in ("per_robot_per_min", "calls_per_min", "call_interval_s", "realtime_factor")}
                       | {"bad_share": row.get("bad_share"),
                          "effective_genotypes": (row.get("diversity") or {}).get("effective_genotypes")})

@@ -42,6 +42,13 @@ members hold) and stage.json (rounds, end, members with libraries and alleles, f
 hook fn(stage=..., libs=..., out=..., rounds=..., members=..., **options) may return {"set": {...}}: overrides
 for the later stages (e.g. the adapter the agents' model uses).
 
+A runner runs a stage's rounds in place of the scenario: `runner: {call: "file.py:fn", ...}` at the top of the file
+or in a stage (a stage's options update the file's; `args` lists are joined), with `duration` (simulated seconds per
+round) in every stage. fn(stage, round, members, present, joins, rules, seed, out, device, pool, **options) runs the
+first `present` members from the start and one more at each join time, and returns {"row": {...}, "members":
+[{library, alleles, score}, ...]}; it adds the records of new skills to `pool` and registers them
+(examples/skill_evolution/continuous.py:stage_round runs the continuing foraging world with them).
+
 A bound given as a stage name (call_interval_s: individual) is that stage's last value. Each stage also reports its
 trade-off: calls_per_min, call_interval_s, realtime_factor, bad_share, score, effective_genotypes.
 
@@ -157,8 +164,8 @@ class Stages:
             scenario.set_key(self.spec, k, v)
         if not self.spec.get("stages"):
             raise StageError("a stage file needs `stages`")
-        if "scenario" not in self.spec:
-            raise StageError("a stage file needs `scenario` (a file or a scenario dict)")
+        if "scenario" not in self.spec and not (self.spec.get("runner") or all(s.get("runner") for s in self.spec["stages"])):
+            raise StageError("a stage file needs `scenario` (a file or a scenario dict) or a `runner`")
         self.out = Path(out) if out is not None else None
         self.device, self.verbose = device, verbose
         self.seed = int(self.spec.get("seed", 0))
@@ -288,7 +295,61 @@ class Stages:
             self.pool.setdefault(name, rec)
         return {**m, "library": list(libs.libs[0]), "alleles": copy.deepcopy(libs.alleles[0])}
 
+    def _register(self, members: list[dict]) -> None:
+        """Register the skills the members hold that are not registered (any more), from the pool's records,
+        dependencies first: a skill pruned in a later stage stays usable by the pool's newcomers."""
+        def visit(s, depth=0):
+            if s in skillkit.REGISTRY or s not in self.pool or depth > skillkit.MAX_DEPTH + 1:
+                return
+            r = self.pool[s]
+            d = r.get("definition") or {}
+            deps = [o["skill"] for st in d.get("steps", []) for o in [st] + list(st.get("alts") or [])] \
+                if r.get("kind") == "composite" else [d.get("base")] if r.get("kind") == "preset" else list(d.get("uses", []))
+            for x in deps:
+                if isinstance(x, str):
+                    visit(x, depth + 1)
+            try:
+                skillkit.from_dict({"kind": r["kind"], "name": s, "description": r.get("description", ""), **d})
+            except skillkit.SkillError:
+                pass
+
+        for m in members:
+            for s in m.get("library") or []:
+                visit(s)
+
+    def _closure(self, names) -> list[str]:
+        """These pool skills and the pool skills they run, dependencies first."""
+        seen, order = set(), []
+
+        def visit(s, depth=0):
+            if s in seen or s not in self.pool or depth > skillkit.MAX_DEPTH + 1:
+                return
+            seen.add(s)
+            r = self.pool[s]
+            d = r.get("definition") or {}
+            deps = [o["skill"] for st in d.get("steps", []) for o in [st] + list(st.get("alts") or [])] \
+                if r.get("kind") == "composite" else [d.get("base")] if r.get("kind") == "preset" else list(d.get("uses", []))
+            for x in deps:
+                if isinstance(x, str):
+                    visit(x, depth + 1)
+            order.append(s)
+
+        for s in sorted(names):
+            visit(s)
+        return order
+
+    def _runner(self, st: dict):
+        """The stage's round runner (the file's `runner`, updated by the stage's; `args` lists are joined), or None."""
+        a, b = self.spec.get("runner"), st.get("runner")
+        if not a and not b:
+            return None
+        opts = {**(a or {}), **(b or {})}
+        opts["args"] = list((a or {}).get("args") or []) + list((b or {}).get("args") or [])
+        return _call(opts, self.base), {kk: v for kk, v in opts.items() if kk != "call"}
+
     def run_stage(self, k: int) -> dict:
+        if self._runner(self.spec["stages"][k]) is not None:
+            return self.run_stage_with(k)
         from murmind import bench
         from murmind.scenario import ScenarioTask, _score, make_libraries
         from murmind.skilllearn.phases import start_phase
@@ -296,6 +357,7 @@ class Stages:
         st = self.spec["stages"][k]
         name = st["name"]
         o = (self.out / f"{k}_{name}") if self.out is not None else None
+        self._register([m for r in self.done.values() for m in r["members"]])
         members, present = self._members(k, st)
         every = float((st.get("join") or {}).get("every_s", 0.0))
         queue = len(members) - present
@@ -393,6 +455,75 @@ class Stages:
                                                        "forbidden": sorted(rules.forbidden), "keep": rules.keep}
             (o / "stage.json").write_text(json.dumps(out, indent=1, default=_jsonable))
         libs.close()
+        return rec
+
+    def run_stage_with(self, k: int) -> dict:
+        """A stage whose rounds a runner runs (see the module text): fn(stage, round, members, present, joins, rules,
+        seed, out, device, pool, **options) -> {"row": {...}, "members": [{library, alleles, score}, ...]} for the
+        members that took part (the first `present` from the start, then one per join time)."""
+        st = self.spec["stages"][k]
+        name = st["name"]
+        fn, opts = self._runner(st)
+        o = (self.out / f"{k}_{name}") if self.out is not None else None
+        self._register([m for r in self.done.values() for m in r["members"]])
+        members, present = self._members(k, st)
+        if st.get("duration") is None:
+            raise StageError(f"stage {name}: a stage run by a runner needs `duration` (simulated seconds per round)")
+        dur = float(st["duration"])
+        every = float((st.get("join") or {}).get("every_s", 0.0))
+        queue = len(members) - present
+        rules = self._rules(st)
+        rows, t0, sim, end = [], time.perf_counter(), 0.0, None
+        groups = _as_list(st.get("until"))
+        for rnd in range(int(st.get("max_rounds", 10))):
+            if every <= 0:
+                queue = 0  # no interval: everyone is there from the start
+            joins = [every * (i + 1) for i in range(queue) if every * (i + 1) < dur] if every > 0 else []
+            here = len(members) - queue
+            took = members[: here + len(joins)]
+            res = fn(stage={**st, "duration": dur}, round=rnd, members=took, present=here, joins=joins, rules=rules,
+                     seed=self.seed * 100000 + k * 1000 + rnd, out=(o / f"r{rnd:03d}") if o is not None else None,
+                     device=self.device, pool=self.pool, **opts)
+            queue -= len(joins)
+            for m, got in zip(took, res["members"]):
+                m["library"] = list(got.get("library") or [])
+                m["alleles"] = copy.deepcopy(got.get("alleles") or {})
+                m["score"] = 0.5 * m.get("score", 0.0) + float(got.get("score", 0.0))
+            sim += dur
+            row = {"stage": name, "round": rnd, "members": len(took), **res["row"]}
+            rows.append(row)
+            if o is not None:
+                o.mkdir(parents=True, exist_ok=True)
+                with open(o / "generations.jsonl", "a") as f:
+                    f.write(json.dumps(row, default=_jsonable) + "\n")
+            if self.verbose:
+                print(json.dumps({kk: row.get(kk) for kk in ("stage", "round", "members", "per_robot_per_min",
+                                                             "call_interval_s", "kept_social", "bad_share")}), flush=True)
+            if rnd + 1 >= int(st.get("min_rounds", 1)) and not queue and \
+                    any(group_holds(g, rows, self._ref) for g in groups):
+                end = "until"
+            elif st.get("max_wall_s") is not None and time.perf_counter() - t0 >= st["max_wall_s"]:
+                end = "max_wall_s"
+            elif st.get("max_sim_s") is not None and sim >= st["max_sim_s"]:
+                end = "max_sim_s"
+            if end is not None:
+                break
+        end = end or "max_rounds"
+        for i, m in enumerate(members):
+            m.setdefault("origin", f"{name}:{i}")
+        rec = {"stage": name, "index": k, "agents": st["agents"], "rounds": len(rows), "end": end,
+               "wall_s": round(time.perf_counter() - t0, 2), "sim_s": sim, "members": members, "rules": rules,
+               "last": rows[-1] if rows else None, **self._totals(rows, sim, time.perf_counter() - t0)}
+        self.done[name] = rec
+        if o is not None:
+            o.mkdir(parents=True, exist_ok=True)
+            with open(o / "skills.jsonl", "w") as f:  # the skills the members hold and those they run, dependencies first
+                for s in self._closure({s for m in members for s in m["library"]}):
+                    f.write(json.dumps(self.pool[s], default=_jsonable) + "\n")
+            out = {kk: v for kk, v in rec.items() if kk != "rules"}
+            out["rules"] = None if rules is None else {"allowed": None if rules.allowed is None else sorted(rules.allowed),
+                                                       "forbidden": sorted(rules.forbidden), "keep": rules.keep}
+            (o / "stage.json").write_text(json.dumps(out, indent=1, default=_jsonable))
         return rec
 
     def _ref(self, stage: str, key: str):
