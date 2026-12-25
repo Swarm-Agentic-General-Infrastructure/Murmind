@@ -5,7 +5,8 @@ Every skill and condition has a category: "core" (the task's own actions and the
 neighbors, conditions on neighbors, messages, skill transfer). Users may add more.
 
     tag("social", skills=["toward_carrier"], conditions=["carrier_in_sight"])
-    skill_category("follow")            # tagged, else "social" for a code skill that reads `neighbors`, else "core";
+    skill_category("follow")            # tagged, else "social" for a code skill that reads `neighbors`
+                                        # (or a sensor named neighbors), else "core";
                                         # a composite: the categories of its blocks and conditions (with references)
     categories_of(definition)           # the set of categories a definition uses
 
@@ -54,7 +55,11 @@ def condition_category(text: str) -> str:
 
 def _code_category(s) -> str:
     inputs = getattr(s, "inputs", None) or []
-    return "social" if any(str(k).split(":")[0] == "neighbors" for k in inputs) else "core"
+    def nbr(k: str) -> bool:
+        kind, _, rest = k.partition(":")
+        return kind == "neighbors" or (kind == "sensor" and rest.split(".")[0] == "neighbors")
+
+    return "social" if any(nbr(str(k)) for k in inputs) else "core"
 
 
 def categories_of(defn: dict, depth: int = 0, own: str | None = None) -> set:

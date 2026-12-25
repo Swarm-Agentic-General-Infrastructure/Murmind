@@ -23,7 +23,9 @@ overlap, and nothing compares robots. Every --window simulated seconds each robo
 outcomes join its lineage's evidence and one line goes to generations.jsonl. With --control the
 libraries are never varied (Forget only): the same world, the same rules, base skills only.
 With --frozen no operator runs at all, and --library gives every robot the same fixed library.
---controller primitive runs the short motion primitives of primitives.py, one skill per answer.
+--controller primitive runs the short motion primitives of primitives.py, one skill per answer;
+with --social the robots also see the robots within --neighbor-range meters and get the primitives
+toward_carrier, follow and spread.
 
     python examples/skill_evolution/continuous.py --n 60 --seeds 400 --half-size 15 --clusters 4 \
         --lifespan 120 --hours 0.1 --device cpu --out runs/cont_mock
@@ -341,6 +343,10 @@ def main() -> None:
                          "rate reaches their reference (ValueAtLeast, needs --value shared)")
     ap.add_argument("--sense-range", type=float, default=None, help="robots see free seeds within this many meters "
                                                                     "(default: murmind.bench.foraging's)")
+    ap.add_argument("--social", action="store_true",
+                    help="primitive: robots see the robots near them (position, heading, carrying a seed) and get the "
+                         "primitives toward_carrier, follow and spread")
+    ap.add_argument("--neighbor-range", type=float, default=3.0, help="--social: meters within which a robot sees others")
     ap.add_argument("--device", default="cuda:0")
     ap.add_argument("--out", default="runs/skill_evolution_continuous")
     ap.add_argument("--keep-logs", type=int, default=0, help="write the decision log of every k-th window")
@@ -351,6 +357,8 @@ def main() -> None:
     a = ap.parse_args()
     if a.replace and a.population:
         ap.error("--replace is --population fixed with its own parent rule: give one of them")
+    if a.social and a.controller != "primitive":
+        ap.error("--social needs --controller primitive")
     if a.value != "shared" and (a.transfer_pick == "value" or a.transfer_accept == "value"):
         ap.error("--transfer-pick value and --transfer-accept value need --value shared")
 
@@ -368,7 +376,8 @@ def main() -> None:
     else:
         from skill_evolution import nest_radius
 
-        mock = (primitives if a.controller == "primitive" else foragers).mock_model(nest_radius(a.n), a.half_size)
+        mock = primitives.mock_model(nest_radius(a.n), a.half_size, social=a.social) if a.controller == "primitive" \
+            else foragers.mock_model(nest_radius(a.n), a.half_size)
         backend = FunctionBackend(mock, max_concurrency=8, model="mock", latency=lat)
     ops = [] if a.frozen else \
         [Forget(after=a.forget_after)] + ([] if a.control else [
@@ -379,7 +388,7 @@ def main() -> None:
     limits = {k: v for k, v in limits.items() if v is not None}
     if limits:
         limits["length"] = a.length
-    base = primitives.BASE if a.controller == "primitive" else foragers.BASE
+    base = primitives.base(a.social) if a.controller == "primitive" else foragers.BASE
     libs = SkillLibraries(a.n, base, max_skills=a.max_skills, memory=a.memory, seed=a.seed, operators=ops,
                           limits=limits or None)
     if a.library:
@@ -400,7 +409,7 @@ def main() -> None:
                                  accept=ValueAtLeast() if a.transfer_accept == "value" else LeastRecentlyUsed(), seed=a.seed)
     log = DecisionLog(None, observations=False, meta={"scene": {"task": "foraging", "distribution": "clustered"}})
     foragers.CONFIG.update(backend=backend, libraries=libs, transfer=transfer, log=log, heartbeat=a.heartbeat, encounter=0,
-                           pace=False, message_cooldown=a.message_cooldown)
+                           pace=False, message_cooldown=a.message_cooldown, social=a.social, neighbor_range=a.neighbor_range)
     scene = build_scene(p, a.seed, a.device)
     w = scene.world
     if a.value == "shared":
@@ -427,6 +436,7 @@ def main() -> None:
     meta = {"design": "continuous", "control": a.control, "timing": backend.timing, "controller": a.controller,
             "base": base, "primitive_s": primitives.PRIMITIVE_S if a.controller == "primitive" else None,
             "transfer": transfer.describe() if transfer is not None else None, "frozen": a.frozen,
+            **({"social": {"neighbor_range": a.neighbor_range, "k": primitives.NEIGHBOR_K}} if a.social else {}),
             "library": json.loads(Path(a.library).read_text())["library"] if a.library else None,
             "food": {"regrow_per_pile_s": a.regrow, "piles": a.clusters, "seeds": a.seeds},
             "selection": {"rule": "local reproduction", "ready": f"own unspent deliveries >= {a.credit}",
