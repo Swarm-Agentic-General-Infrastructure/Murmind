@@ -25,6 +25,9 @@ def fetch(*arrays: wp.array) -> list[np.ndarray]:
         wp.copy(h, a)
         hosts.append(h)
         dev.append(a.device)
-    for d in set(dev):
-        wp.synchronize_device(d)
+    seen = set()
+    for d in dev:  # warp devices are not hashable: one synchronize per device alias
+        if d.alias not in seen:
+            seen.add(d.alias)
+            wp.synchronize_device(d)
     return [h.numpy().copy() if h is not a else a.numpy() for h, a in zip(hosts, arrays)]
