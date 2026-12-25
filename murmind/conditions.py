@@ -31,6 +31,7 @@ import numpy as np
 import warp as wp
 
 from murmind import registry, skillkit
+from murmind.devio import fetch
 from murmind.skillkit import CORE_INPUTS, INPUTS, Param, SkillContext, SkillError
 
 MAX_CONDITIONS = 64  # condition instances per Conditions table
@@ -323,7 +324,7 @@ class Conditions:
                     hit = (key, wp.launch(key[0], dim=n, inputs=args, device=c.device, record_cmd=True))
                     self._launches[k] = hit
                 hit[1].launch()
-            out = self._out.numpy()
+            out = fetch(self._out)[0]
             self.table[:, dev] = out[:, dev].astype(bool)
         sel = np.arange(n) if ids is None else np.asarray(ids, int)
         for k in cols:

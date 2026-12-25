@@ -134,7 +134,7 @@ def set_rng_state(rng: np.random.Generator, state: dict) -> None:
 
 
 # ---- finding the GPU arrays ---------------------------------------------------------------------
-_WORLD_SKIP = ("attr", "fields", "sensors", "_extensions", "_observers", "env", "cfg", "metrics")
+_WORLD_SKIP = ("attr", "fields", "sensors", "_extensions", "_observers", "env", "cfg", "metrics", "_graph_ops")
 
 
 def _walk(obj, prefix: str, out: dict, seen: tuple, depth: int = 0, skip=()) -> None:

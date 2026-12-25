@@ -40,6 +40,8 @@ from dataclasses import dataclass
 import numpy as np
 import warp as wp
 
+from murmind.devio import fetch
+
 
 @dataclass
 class GaussianNoise:
@@ -152,7 +154,7 @@ class Sensor:
         hit = self._cache.get(name)
         if hit is None or hit[0] != t:
             arr = self.valid if name == "valid" else self.outputs[name]
-            hit = (t, arr.numpy())
+            hit = (t, fetch(arr)[0])
             self._cache[name] = hit
         return hit[1]
 

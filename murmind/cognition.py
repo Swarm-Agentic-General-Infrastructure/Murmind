@@ -62,6 +62,7 @@ from murmind.comm import LocalChannel
 from murmind.inference import Gateway, PendingDecision
 from murmind.records import DecisionLog, describe
 from murmind.skillkit import SkillError, Status
+from murmind.devio import fetch
 
 # Accepted model calls in this process, by the name the model used (a composite counts once, not its steps) and
 # playbooks read on request as "read:<name>". Diagnostics only (not simulation state, not checkpointed); the A/B
@@ -153,15 +154,15 @@ class _State(dict):
     def __missing__(self, key):
         w = self.world
         if key == "pos":
-            v = w.pos.numpy()[:, :2]
+            v = fetch(w.pos)[0][:, :2]
         elif key == "vel":
-            v = w.vel.numpy()[:, :2]
+            v = fetch(w.vel)[0][:, :2]
         elif key == "head":
-            v = w.heading.numpy()[:, :2]
+            v = fetch(w.heading)[0][:, :2]
         elif key == "nbr":
-            v = w.nbr.numpy().reshape(-1, w.cfg.neighbor_capacity)
+            v = fetch(w.nbr)[0].reshape(-1, w.cfg.neighbor_capacity)
         elif key == "skill":
-            v = w.skill.numpy()
+            v = fetch(w.skill)[0]
         elif key == "type":
             v = np.asarray(w.type_id)
         else:
@@ -435,9 +436,8 @@ class Cognition:
     # ---- state ---------------------------------------------------------------------------
     def _snapshot(self) -> None:
         w = self.world
-        self.s_status = w.status.numpy()
-        self.s_count = w.nbr_count.numpy()
-        self.s_alive = w.alive.numpy().copy()  # a copy: on CPU numpy() is a view of the world's array
+        self.s_status, self.s_count, alive = fetch(w.status, w.nbr_count, w.alive)
+        self.s_alive = alive.copy() if w.alive.device.is_cpu else alive  # on CPU numpy() is a view of the world's array
         self._full = None  # positions and neighbor lists, fetched only if someone wakes
 
     def world_state(self) -> dict:

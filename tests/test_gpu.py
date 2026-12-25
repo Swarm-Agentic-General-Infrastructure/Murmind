@@ -63,8 +63,8 @@ def test_one_launch_grid_matches_sort(n, cell, half, alive):
     p[: n // 4, :2] = p[0, :2]
     pos = wp.array(p, dtype=wp.vec3, device="cuda:0")
     al = wp.array((rng.random(n) < 0.7).astype(np.int32), dtype=int, device="cuda:0") if alive else None
-    a = Grid(n, cell, half, "cuda:0", alive=al, one_launch=False)
-    b = Grid(n, cell, half, "cuda:0", alive=al, one_launch=True)
+    a = Grid(n, cell, half, "cuda:0", alive=al, by_rank=False)
+    b = Grid(n, cell, half, "cuda:0", alive=al, by_rank=True)
     for g in (a, b):
         g.build(pos)
     assert np.array_equal(a.ids.numpy()[:n], b.ids.numpy()[:n])
@@ -85,3 +85,19 @@ def test_foraging_graph_matches_eager():
         w.sync()
         out.append((w.pos.numpy().copy(), w.objects.pos.numpy().copy(), w.status.numpy().copy()))
     assert np.allclose(out[0][0], out[1][0], atol=1e-5) and np.allclose(out[0][1], out[1][1], atol=1e-5)
+
+
+def test_fetch_reads_like_numpy():
+    import warp as wp
+    from murmind.world import fetch
+
+    w = flock(300, True)
+    w.step(57)
+    a = [w.pos, w.status, w.nbr, w.alive, wp.zeros(5, dtype=int, device="cpu")]
+    for _ in range(2):  # the second time through the kept pinned buffers
+        got = fetch(*a)
+        for x, y in zip(a, got):
+            assert np.array_equal(x.numpy(), y)
+        w.step(10)
+    got[0][:] = 7  # a fresh copy each time
+    assert not np.array_equal(fetch(w.pos)[0], got[0])

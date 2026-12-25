@@ -47,6 +47,7 @@ import numpy as np
 import warp as wp
 
 from murmind import registry
+from murmind.devio import fetch
 
 DISC = 0
 BOX = 1
@@ -426,11 +427,11 @@ class Regions:
 
     def deliveries(self) -> np.ndarray:
         """(N,) objects delivered per agent (credited to its holders)."""
-        return self._deliveries.numpy()
+        return fetch(self._deliveries)[0]
 
     def collect(self) -> None:
         """Move the device log into the host log (done by log(); call it at least every `log_capacity` deliveries)."""
-        k = int(self.log_n.numpy()[0])
+        k = int(fetch(self.log_n)[0][0])
         if k == 0:
             return
         if k > self.log_capacity:
@@ -453,7 +454,7 @@ class Regions:
 
     def take_events(self) -> list[dict]:
         """Agents that entered or left a region, or were credited with a delivery, since the last call."""
-        e, lft, dl = self.entered.numpy(), self.left.numpy(), self.delivered_flag.numpy()
+        e, lft, dl = fetch(self.entered, self.left, self.delivered_flag)
         e2, l2 = e.reshape(self.n, -1), lft.reshape(self.n, -1)
         out = []
         for k, r in enumerate(self.regions):

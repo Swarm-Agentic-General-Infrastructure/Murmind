@@ -7,7 +7,8 @@ Rates: physics runs every tick; sensing and skills run every `physics_hz // skil
 One such skill period (sensing, skills and its physics ticks) is captured once as a graph and
 replayed (a CUDA graph on CUDA devices, a Warp CPU graph on the CPU where Warp supports it), which
 gives the same results with far fewer kernel launches. Between two host interventions (a call of
-step(), an observer acting) the captured period is replayed without rebuilding its operations.
+step(), an observer acting) the captured periods are replayed without rebuilding their operations,
+and on CUDA the periods up to the next intervention run as few graphs of 1, 2, 4, ... periods.
 
 The core holds what every agent has (position, velocity, heading, alive, body) and the physics.
 Everything else is added: per-agent attributes (`add_attribute`, murmind.attributes), fields over
@@ -27,6 +28,7 @@ import warp as wp
 
 from murmind import ecology, metrics, registry, sensing, skillkit
 from murmind.attributes import Attributes, AttributeSpec
+from murmind.devio import fetch
 from murmind.ecology import EcologyConfig
 from murmind.environment import Environment, repulsion_field
 from murmind.fields import Field, FieldGrid, FieldUpdater
@@ -417,8 +419,12 @@ class World:
         self._tick_dev = wp.zeros(1, dtype=int, device=d)  # current tick on the device, for captured graphs
         self._tick_dev_value = None
         self._graph_on = cfg.cuda_graph and _can_capture(d)
-        self._graph = None
+        self._graph = None  # the graph replayed last
+        self._graphs: dict = {}  # periods covered -> captured graph, for the operations of _graph_key
         self._graph_key = None
+        self._graph_ops = None
+        self.captures = 0  # graphs captured so far
+        self._max_periods = self.MAX_PERIODS if wp.get_device(cfg.device).is_cuda else 1
         self._graph_ok = False  # the captured graph matches the operations: no host code ran since they were checked
         self._skill_set: set = set()  # with graphs: every skill run so far (a kernel for a skill nobody runs is a no-op)
         self.sensors: dict = {}  # name -> murmind.sensors.Sensor
@@ -561,8 +567,7 @@ class World:
             return
         q = np.asarray(params, np.float32)
         self._fit_params(q.shape[1])
-        sk = self.skill.numpy()
-        pr = self.params.numpy()
+        sk, pr = fetch(self.skill, self.params)
         sk[ids] = np.asarray(skill, np.int32)
         pr[ids] = 0.0
         pr[ids, : q.shape[1]] = q
@@ -681,7 +686,7 @@ class World:
         self._graph_ok = False  # host code ran since the last step
         while self.tick < end:
             if self.tick + self.ticks_per_skill <= end and self._graph_fits():
-                self._launch_period()
+                self._launch_periods(self._periods_ahead(end))
                 continue
             self._graph_ok = False
             if self.tick % self.ticks_per_skill == 0:
@@ -691,7 +696,9 @@ class World:
             for o in self._observers:
                 o.on_tick(self)
 
-    # ---- CUDA graph ----------------------------------------------------------------------
+    # ---- graphs --------------------------------------------------------------------------
+    MAX_PERIODS = 16  # skill periods one replayed graph covers at most on CUDA (a power of two)
+
     def _graph_fits(self) -> bool:
         """A whole skill period starts now and no observer needs to run inside it."""
         if not self._graph_on or self.tick % self.ticks_per_skill:
@@ -703,39 +710,62 @@ class World:
                 return False
         return True
 
-    def _launch_period(self) -> None:
+    def _periods_ahead(self, end: int) -> int:
+        """Whole skill periods from now that one graph covers: a power of two (so few lengths are ever captured), up
+        to `end` and up to the next tick at which an observer acts (observers act only between periods, as with one
+        period per graph). On the CPU one period: a longer graph saves nothing there and costs a capture each."""
+        k = self.ticks_per_skill
+        m = min((end - self.tick) // k, self._max_periods)
+        for o in self._observers:
+            e = o.every
+            if e % k:
+                return 1
+            m = min(m, ((self.tick // e + 1) * e - self.tick) // k)
+        return 1 << (max(m, 1).bit_length() - 1)
+
+    def _launch_periods(self, m: int) -> None:
+        """Replay m skill periods as one captured graph (captured for this m on first use)."""
         k = self.ticks_per_skill
         if not self._graph_ok:  # host code ran: the operations may have changed (arrays, skills, extensions)
             sense, phys = self._sense_ops(True), self._physics_ops()
             key = _ops_key(sense + phys)
-            if self._graph is None or key != self._graph_key:
-                if not self._capture(sense, phys, key):
-                    return  # graphs turned off; the caller's loop goes on tick by tick
+            if key != self._graph_key:
+                self._graphs, self._graph_key = {}, key
+            self._graph_ops = (sense, phys)
             self._graph_ok = True
+        g = self._graphs.get(m)
+        if g is None:
+            g = self._capture(*self._graph_ops, m)
+            if g is None:
+                return  # graphs turned off; the caller's loop goes on tick by tick
+        self._graph = g
         if self._tick_dev_value != self.tick:
             self._tick_dev.assign(np.array([self.tick], np.int32))
-        self.last_sense_tick = self.tick
-        wp.capture_launch(self._graph)
-        self.tick += k
+        self.last_sense_tick = self.tick + (m - 1) * k
+        wp.capture_launch(g)
+        self.tick += m * k
         self._tick_dev_value = self.tick
         for o in self._observers:
             if self.tick % o.every == 0:
                 self._graph_ok = False  # an observer may change what the next period runs
                 o.on_tick(self)
 
-    def _capture(self, sense: list, phys: list, key: tuple) -> bool:
-        self._graph = None
+    def _capture(self, sense: list, phys: list, m: int = 1):
+        """m skill periods as one graph (None if capturing fails: graphs are then turned off)."""
+        period = sense + phys * self.ticks_per_skill + [(advance_tick, 1, [self._tick_dev, self.ticks_per_skill])]
         try:
             with wp.ScopedCapture(device=self.cfg.device) as cap:
-                self._run(sense + phys * self.ticks_per_skill + [(advance_tick, 1, [self._tick_dev, self.ticks_per_skill])])
+                self._run(period * m)
         except Exception as e:  # noqa: BLE001
             if wp.get_device(self.cfg.device).is_cuda:
                 warnings.warn(f"CUDA graph capture failed, stepping without graphs: {e}")
             self._graph_on = False
-            return False
-        self._graph, self._graph_key = cap.graph, key
+            self._graphs, self._graph_key = {}, None
+            return None
+        self._graphs[m] = cap.graph
+        self.captures += 1
         self._tick_dev_value = None
-        return True
+        return cap.graph
 
     def set_box_active(self, index: int, active: bool) -> None:
         """Switch an obstacle on or off during the run (the environment changes)."""

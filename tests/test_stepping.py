@@ -24,8 +24,8 @@ def test_one_launch_grid_matches_sort(n, cell, half, alive):
     p[: n // 4, :2] = p[0, :2]  # several points in one cell
     pos = wp.array(p, dtype=wp.vec3, device="cpu")
     al = wp.array((rng.random(n) < 0.7).astype(np.int32), dtype=int, device="cpu") if alive else None
-    a = Grid(n, cell, half, "cpu", alive=al, one_launch=False)
-    b = Grid(n, cell, half, "cpu", alive=al, one_launch=True)
+    a = Grid(n, cell, half, "cpu", alive=al, by_rank=False)
+    b = Grid(n, cell, half, "cpu", alive=al, by_rank=True)
     for g in (a, b):
         g.ranges.fill_(-7)
         g.ids.fill_(-7)
@@ -54,13 +54,14 @@ class Every:
             w.spawn(np.arange(2), np.array([[1.5, -2.0], [0.6, 0.3]]), Skill.NAVIGATE, [])
 
 
-def stepped(graph: bool):
+def stepped(graph: bool, every: int = 30):
     rng = np.random.default_rng(3)
     w = World(WorldConfig(half_size=6.0, seed=5, device="cpu", cuda_graph=graph),
               AgentSpec(pos=rng.uniform(-5, 5, (40, 2))))
     w.add_objects(rng.uniform(-4, 4, (12, 2)), radius=0.2)
     w.set_skill(slice(None), Skill.NAVIGATE)
-    w.attach(Every(30))
+    w._max_periods = 16  # as on CUDA: several periods in one graph
+    w.attach(Every(every))
     for k in (17, 200, 3, 400):  # steps that start and end mid period
         w.step(k)
         if k == 200:
@@ -69,9 +70,11 @@ def stepped(graph: bool):
 
 
 @needs_graph
-def test_cpu_graph_matches_eager():
-    a, b = stepped(False), stepped(True)
+@pytest.mark.parametrize("every", [25, 50])  # 50: several periods in one graph between observer calls
+def test_cpu_graph_matches_eager(every):
+    a, b = stepped(False, every), stepped(True, every)
     assert b._graph is not None and a._graph is None
+    assert (max(b._graphs) > 1) == (every == 50)
     for name in ("pos", "vel", "heading", "skill", "status", "nbr", "nbr_count"):
         assert np.array_equal(getattr(a, name).numpy(), getattr(b, name).numpy(), equal_nan=True), name
     assert np.array_equal(a.objects.pos.numpy(), b.objects.pos.numpy())
@@ -99,6 +102,7 @@ def sensed_world(graph: bool):
               ImageCamera(size=(8, 8), field="food", pixel_noise=2.0, on_demand=False, name="cam", rate_hz=10)):
         w.add_sensor(s)
     w.set_skill(slice(None), Skill.FLOCK)
+    w._max_periods = 16
     for k in (33, 120, 7, 200):
         w.sensors["rab"].send(np.arange(0, w.n, 2), np.full((25, 4), float(k)))
         w.step(k)
@@ -133,6 +137,20 @@ def test_graph_kept_while_running_skills_change():
         w.set_skill(np.arange(3), s)
         w.step(20)
         assert w._graph is g
+
+
+@needs_graph
+def test_periods_run_as_one_graph_up_to_the_next_observer():
+    rng = np.random.default_rng(0)
+    w = World(WorldConfig(half_size=6.0, seed=0, device="cpu"), AgentSpec(pos=rng.uniform(-5, 5, (20, 2))))
+    w.set_skill(slice(None), Skill.NAVIGATE)
+    w._max_periods = 16
+    seen = []
+    w.attach(type("Obs", (), {"every": 100, "on_tick": lambda self, w: seen.append(w.tick)})())
+    w.step(10)  # one period
+    w.step(1000)  # 9 periods to tick 100 (8 + 1), then 10 at a time (8 + 2)
+    assert sorted(w._graphs) == [1, 2, 8]
+    assert seen == list(range(0, 1011, 100)) and w.tick == 1010 and w.last_sense_tick == 1000
 
 
 def test_validate_call_index_follows_the_registry():
@@ -181,6 +199,9 @@ def test_continuous_graph_matches_eager(tmp_path):
         d.mkdir()
         code = (f"import sys; sys.path.insert(0, {str(EXAMPLES / 'skill_evolution')!r})\n"
                 f"from murmind.bench.foraging import Foraging; Foraging.defaults['cuda_graph'] = {graph}\n"
+                "import murmind.world as W; _i = W.World.__init__\n"  # several periods per graph, as on CUDA
+                "def _init(self, *a, **k): _i(self, *a, **k); self._max_periods = 16\n"
+                "W.World.__init__ = _init\n"
                 f"import continuous; continuous.main({args!r})\n")
         run_python(["-c", code], d)
         out = {}
@@ -196,3 +217,11 @@ def test_continuous_graph_matches_eager(tmp_path):
     assert got[True]["deliveries.jsonl"], "nothing delivered: the check would be weak"
     for f in files:
         assert got[False][f] == got[True][f], f"{f}: graphs changed the run"
+
+
+def test_fetch_on_the_cpu_is_numpy():
+    from murmind.world import fetch
+    a = wp.array(np.arange(6, dtype=np.float32), device="cpu")
+    b = wp.array(np.ones((2, 3), np.int32), device="cpu")
+    x, y = fetch(a, b)
+    assert np.array_equal(x, a.numpy()) and np.array_equal(y, b.numpy())
