@@ -763,7 +763,7 @@ def tools(names=None) -> list:
 
 def _with_tool(name: str) -> list:
     """The registered skills whose tool name is `name`, in registration order (an index kept with REGISTRY)."""
-    key = (_VERSION[0], len(REGISTRY))
+    key = (_VERSION[0], tuple(REGISTRY))  # the order too: a restored checkpoint reorders REGISTRY in place
     if _TOOLS[0] != key:
         idx: dict = {}
         for s in REGISTRY.values():

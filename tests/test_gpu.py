@@ -160,3 +160,19 @@ def test_fetch_reads_like_numpy():
         w.step(10)
     got[0][:] = 7  # a fresh copy each time
     assert not np.array_equal(fetch(w.pos)[0], got[0])
+
+
+@pytest.mark.parametrize("sectors", [False, True])
+def test_object_lanes_match_on_a_dense_field_on_cuda(sectors):
+    """Agents in a dense field of discs and boxes (lanes full and overflowing): the same bits as one thread per
+    agent, contact sectors included."""
+    from test_stepping import pushed_objects
+
+    (a, _), (b, lc) = pushed_objects(False, sectors, "cuda:0"), pushed_objects(True, sectors, "cuda:0")
+    assert lc.max() > 4 and ((lc > 0) & (lc <= 4)).sum() > 10
+    for name in ("pos", "vel", "heading"):
+        assert np.array_equal(getattr(a, name).numpy(), getattr(b, name).numpy(), equal_nan=True), name
+    for name in ("pos", "vel", "angle", "omega", "held"):
+        assert np.array_equal(getattr(a.objects, name).numpy(), getattr(b.objects, name).numpy()), name
+    if sectors:
+        assert np.array_equal(a._contact_acc.numpy(), b._contact_acc.numpy())

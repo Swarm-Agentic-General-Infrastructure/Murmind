@@ -751,26 +751,36 @@ class World:
                 self._graph_ok = False  # an observer may change what the next period runs
                 o.on_tick(self)
 
+    def _capture_ops(self, ops: list):
+        with wp.ScopedCapture(device=self.cfg.device) as cap:
+            self._run(ops)
+        return cap.graph
+
     def _capture(self, sense: list, phys: list, m: int = 1):
         """m skill periods as one graph (None if capturing fails: graphs are then turned off)."""
         period = sense + phys * self.ticks_per_skill + [(advance_tick, 1, [self._tick_dev, self.ticks_per_skill])]
         try:
-            with wp.ScopedCapture(device=self.cfg.device) as cap:
-                self._run(period * m)
+            g = self._capture_ops(period * m)
         except Exception as e:  # noqa: BLE001
-            if grid_mod.CONDITIONAL:  # e.g. a driver without conditional graph nodes: grids sort at every build
-                warnings.warn(f"graph capture with conditional grid builds failed, sorting every build: {e}")
+            g = None
+            if grid_mod.CONDITIONAL:  # was it the grids' conditional nodes (e.g. a driver without them)?
                 grid_mod.CONDITIONAL = False
-                return self._capture(sense, phys, m)
-            if wp.get_device(self.cfg.device).is_cuda:
-                warnings.warn(f"CUDA graph capture failed, stepping without graphs: {e}")
-            self._graph_on = False
-            self._graphs, self._graph_key = {}, None
-            return None
-        self._graphs[m] = cap.graph
+                try:
+                    g = self._capture_ops(period * m)
+                    warnings.warn(f"graph capture with conditional grid builds failed ({e}); without them it works, "
+                                  "so grids now sort at every build")
+                except Exception:  # noqa: BLE001
+                    grid_mod.CONDITIONAL = True  # not the cause
+            if g is None:
+                if wp.get_device(self.cfg.device).is_cuda:
+                    warnings.warn(f"CUDA graph capture failed, stepping without graphs: {e}")
+                self._graph_on = False
+                self._graphs, self._graph_key = {}, None
+                return None
+        self._graphs[m] = g
         self.captures += 1
         self._tick_dev_value = None
-        return cap.graph
+        return g
 
     def set_box_active(self, index: int, active: bool) -> None:
         """Switch an obstacle on or off during the run (the environment changes)."""

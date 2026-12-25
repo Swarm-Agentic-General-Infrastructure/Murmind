@@ -7,7 +7,8 @@ unchanged). The build is made of kernel launches, a sort and a memset only, so i
 captured in a CUDA graph and replayed. For a few hundred points on a CUDA device the sort is
 replaced by one launch that puts every point at its rank in the same order (the same ids and
 ranges as the sort). A grid made with `skip_unchanged` compares each point's bucket with the one
-of its last build and sorts only when one differs (a conditional node in a graph): the ids and
+of its last build and sorts only when one differs (a conditional node, in a captured graph; outside
+one every build sorts, so eager stepping never waits for the device): the ids and
 ranges depend on the buckets only, so they are then still right (for points that rarely change
 cells, such as objects lying on the ground).
 
@@ -191,6 +192,7 @@ class Grid:
                  by_rank: bool | None = None, skip_unchanged: bool = False, search: bool | None = None):
         self.n = n
         self.device = device
+        self._dev = wp.get_device(device)
         self.alive = alive
         side = int(np.ceil(2.0 * half_size / cell)) + 2  # the whole arena without wrapping, if affordable
         dim = max(8, min(side, int(np.ceil(np.sqrt(4.0 * n)))))  # at most about 4 buckets per point
@@ -228,7 +230,7 @@ class Grid:
 
     def build(self, pos: wp.array) -> None:
         v = self.view
-        if self._last is not None and CONDITIONAL:
+        if self._last is not None and CONDITIONAL and self._dev.is_capturing:  # outside a graph: no host sync
             la = self._last
             wp.launch(_bucket_changes, dim=self.n, inputs=[pos, la.alive, int(self.alive is not None), v.inv, v.dim,
                                                            la.keys, la.changed], device=self.device)

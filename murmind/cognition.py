@@ -144,38 +144,6 @@ class _Ctx:
         return self._visible
 
 
-class _State(dict):
-    """The world as of a check, fetched from the device one array at a time, on first use (see Cognition._full_state)."""
-
-    def __init__(self, world):
-        super().__init__()
-        self.world = world
-
-    def __missing__(self, key):
-        w = self.world
-        if key == "pos":
-            v = fetch(w.pos)[0][:, :2]
-        elif key == "vel":
-            v = fetch(w.vel)[0][:, :2]
-        elif key == "head":
-            v = fetch(w.heading)[0][:, :2]
-        elif key == "nbr":
-            v = fetch(w.nbr)[0].reshape(-1, w.cfg.neighbor_capacity)
-        elif key == "skill":
-            v = fetch(w.skill)[0]
-        elif key == "type":
-            v = np.asarray(w.type_id)
-        else:
-            raise KeyError(key)
-        self[key] = v
-        return v
-
-    def full(self) -> dict:
-        for k in ("pos", "vel", "head", "nbr", "skill", "type"):
-            self[k]
-        return self
-
-
 @dataclass
 class _Step(SkillCall):
     on_timeout: str = "wake"  # a step of a composite skill may move on when its time is up
@@ -444,12 +412,15 @@ class Cognition:
         """The world as of the current check, observer side: arrays over all agent slots "pos", "vel", "head" (xy),
         "nbr" (neighbor ids, N x capacity), "skill" and "type". Fetched from the device once per check, on first use.
         For decision-log metrics and analysis; controllers get only their local observation."""
-        return self._full_state().full()
+        return self._full_state()
 
-    def _full_state(self) -> _State:
-        """The world as of the current check; each array is fetched once, when first read."""
+    def _full_state(self) -> dict:
+        """The world as of the current check: every array fetched together (one synchronize), on first use."""
         if self._full is None:
-            self._full = _State(self.world)
+            w = self.world
+            pos, vel, head, nbr, skill = fetch(w.pos, w.vel, w.heading, w.nbr, w.skill)
+            self._full = dict(pos=pos[:, :2], vel=vel[:, :2], head=head[:, :2],
+                              nbr=nbr.reshape(-1, w.cfg.neighbor_capacity), skill=skill, type=np.asarray(w.type_id))
         return self._full
 
     def _raise(self, agents: np.ndarray, kind: EventKind, info: dict | None = None) -> None:
@@ -803,8 +774,6 @@ class Cognition:
     def _flush(self) -> None:
         if not self._updates:
             return
-        if self._full is not None:  # the state of this check holds the skills as they were before these updates
-            self._full["skill"]
         ids = np.array(list(self._updates), int)
         sk = np.array([self._updates[a][0] for a in ids], np.int32)
         pr = np.zeros((len(ids), max(len(v) for _, v in self._updates.values())), np.float32)

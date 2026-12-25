@@ -84,25 +84,25 @@ def test_grid_skips_unchanged_builds(graph):
         pos.assign(p)
         alive.assign(al)
         before = g._last.keys.numpy().copy()
-        wp.capture_launch(cap) if graph else g.build(pos)
+        wp.capture_launch(cap) if graph else g.build(pos)  # eager: a full build (no wait for a condition)
         sorts += int(not np.array_equal(before, g._last.keys.numpy()))
         ids, st, en = grid_reference(p, al, g)
         assert np.array_equal(g.ids.numpy()[:n], ids), step
         assert np.array_equal(g.starts.numpy(), st) and np.array_equal(g.ends.numpy(), en), step
-    assert 0 < sorts < 40
+    assert 0 < sorts < 40 if graph else (g._last.keys.numpy() == -2).all()
     g.forget()  # e.g. after a checkpoint replaced the ids: the next build sorts
     g.ids.fill_(0)
     g.build(pos)
     assert np.array_equal(g.ids.numpy()[:n], grid_reference(p, al, g)[0])
 
 
-def pushed_objects(lanes: bool, sectors: bool):
+def pushed_objects(lanes: bool, sectors: bool, device: str = "cpu"):
     """Agents driving through a dense field of discs and boxes (many contacts each, more than a lane keeps), some
     holding one."""
     from murmind.sensors import Contact
 
     rng = np.random.default_rng(7)
-    w = World(WorldConfig(half_size=1.6, seed=1, device="cpu", cuda_graph=False),
+    w = World(WorldConfig(half_size=1.6, seed=1, device=device, cuda_graph=False),
               AgentSpec(pos=rng.uniform(-1, 1, (12, 2)), radius=0.15))
     g = np.stack(np.meshgrid(np.arange(-1.3, 1.3, 0.04), np.arange(-1.3, 1.3, 0.04)), -1).reshape(-1, 2)
     w.add_objects(g[::2], radius=0.018, mass=0.5)
@@ -131,6 +131,63 @@ def test_object_lanes_match_one_thread_per_agent(sectors):
         assert np.array_equal(getattr(a.objects, name).numpy(), getattr(b.objects, name).numpy()), name
     if sectors:
         assert np.array_equal(a._contact_acc.numpy(), b._contact_acc.numpy())
+
+
+@needs_graph
+@pytest.mark.parametrize("cause", ["conditional", "other"])
+def test_capture_failure_turns_off_only_its_cause(cause, monkeypatch):
+    """Conditional grid builds are turned off only when capturing without them works; any other failure turns graphs
+    off and leaves them on."""
+    import murmind.grid as G
+
+    real_if, real_run = wp.capture_if, World._run
+
+    def bad_if(*a, **k):
+        raise RuntimeError("no conditional nodes here")
+
+    def bad_run(self, ops):
+        if wp.get_device("cpu").is_capturing:
+            raise RuntimeError("capture broken")
+        return real_run(self, ops)
+
+    if cause == "conditional":
+        monkeypatch.setattr(wp, "capture_if", bad_if)
+    else:
+        monkeypatch.setattr(World, "_run", bad_run)
+    monkeypatch.setattr(G, "CONDITIONAL", True)
+    rng = np.random.default_rng(0)
+    w = World(WorldConfig(half_size=6.0, seed=0, device="cpu"), AgentSpec(pos=rng.uniform(-5, 5, (20, 2))))
+    w.add_objects(rng.uniform(-4, 4, (12, 2)), radius=0.2)
+    w.set_skill(slice(None), Skill.NAVIGATE)
+    import warnings
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        w.step(40)
+    said = " ".join(str(x.message) for x in caught)
+    assert ("without them it works" in said) == (cause == "conditional")
+    if cause == "conditional":
+        assert not G.CONDITIONAL and w._graph_on and w._graphs
+    else:
+        assert G.CONDITIONAL and not w._graph_on
+    monkeypatch.setattr(wp, "capture_if", real_if)
+
+
+def test_world_state_is_a_plain_snapshot():
+    import copy
+    import pickle
+
+    from murmind.cognition import Cognition
+
+    rng = np.random.default_rng(0)
+    w = World(WorldConfig(half_size=6.0, seed=0, device="cpu"), AgentSpec(pos=rng.uniform(-5, 5, (20, 2))))
+    cog = Cognition(w, [(np.arange(20), None)])
+    cog._snapshot()
+    s = cog.world_state()
+    assert type(s) is dict and set(s) == {"pos", "vel", "head", "nbr", "skill", "type"}
+    assert np.array_equal(pickle.loads(pickle.dumps(s))["pos"], s["pos"])
+    copy.deepcopy(s)
+    assert cog._full_state() is s
 
 
 class Every:
@@ -267,6 +324,28 @@ def test_validate_call_index_follows_the_registry():
     skillkit.unregister("idx_probe")
     with pytest.raises(SkillError):
         skillkit.validate_call("idx_probe_tool", {}, Ctx())
+
+
+def test_validate_call_index_follows_a_reordered_registry():
+    """Two skills with one tool name: validate_call picks the first in registration order, as tools() offers it,
+    also after the registry was reordered in place (as a restored checkpoint does)."""
+    class Ctx:
+        refs, visible, max_speed, half_size, defaults = {}, set(), 1.0, 10.0, {}
+
+    skillkit.preset("idx_a", "explore", {}, tool="idx_shared")
+    skillkit.preset("idx_b", "flock", {}, tool="idx_shared")
+    try:
+        first = lambda: next(s for s in skillkit.tools() if s.tool == "idx_shared").runs.id  # noqa: E731
+        assert skillkit.validate_call("idx_shared", {}, Ctx())[0] == first() == skillkit.get("explore").runs.id
+        reg = skillkit.REGISTRY
+        items = dict(reg)
+        keys = [k for k in items if k != "idx_a"] + ["idx_a"]
+        reg.clear()
+        reg.update({k: items[k] for k in keys})
+        assert skillkit.validate_call("idx_shared", {}, Ctx())[0] == first() == skillkit.get("flock").runs.id
+    finally:
+        skillkit.unregister("idx_a")
+        skillkit.unregister("idx_b")
 
 
 LIB = {"skills": [{"name": "fl_loop", "kind": "composite", "description": "forage again and again",
