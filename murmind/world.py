@@ -32,6 +32,7 @@ from murmind.devio import fetch
 from murmind.ecology import EcologyConfig
 from murmind.environment import Environment, repulsion_field
 from murmind.fields import Field, FieldGrid, FieldUpdater
+from murmind import grid as grid_mod
 from murmind.grid import Grid, GridView, grid_bucket, grid_coord, grid_end
 from murmind.sensors.contact import touch
 from murmind.skills import Skill
@@ -757,6 +758,10 @@ class World:
             with wp.ScopedCapture(device=self.cfg.device) as cap:
                 self._run(period * m)
         except Exception as e:  # noqa: BLE001
+            if grid_mod.CONDITIONAL:  # e.g. a driver without conditional graph nodes: grids sort at every build
+                warnings.warn(f"graph capture with conditional grid builds failed, sorting every build: {e}")
+                grid_mod.CONDITIONAL = False
+                return self._capture(sense, phys, m)
             if wp.get_device(self.cfg.device).is_cuda:
                 warnings.warn(f"CUDA graph capture failed, stepping without graphs: {e}")
             self._graph_on = False

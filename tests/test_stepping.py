@@ -26,13 +26,111 @@ def test_one_launch_grid_matches_sort(n, cell, half, alive):
     al = wp.array((rng.random(n) < 0.7).astype(np.int32), dtype=int, device="cpu") if alive else None
     a = Grid(n, cell, half, "cpu", alive=al, by_rank=False)
     b = Grid(n, cell, half, "cpu", alive=al, by_rank=True)
-    for g in (a, b):
+    c = Grid(n, cell, half, "cpu", alive=al, by_rank=False, search=True)
+    for g in (a, b, c):
         g.ranges.fill_(-7)
         g.ids.fill_(-7)
         g.build(pos)
     assert np.array_equal(a.ids.numpy()[:n], b.ids.numpy()[:n])
     assert np.array_equal(a.starts.numpy(), b.starts.numpy())
     assert np.array_equal(a.ends.numpy(), b.ends.numpy())
+    assert np.array_equal(a.ids.numpy()[:n], c.ids.numpy()[:n]) and np.array_equal(a.ranges.numpy(), c.ranges.numpy())
+
+
+def grid_reference(p, alive, g):
+    """ids and ranges of a grid as numpy: points by (bucket, index), dead ones last and in no bucket."""
+    inv, dim = np.float32(g.view.inv), g.view.dim
+    k = (np.floor(p[:, 1] * inv).astype(int) % dim) * dim + np.floor(p[:, 0] * inv).astype(int) % dim
+    if alive is not None:
+        k = np.where(alive != 0, k, dim * dim)
+    ids = np.argsort(k, kind="stable")
+    starts, ends = np.zeros(dim * dim, int), np.zeros(dim * dim, int)
+    for b in np.unique(k[k < dim * dim]):
+        w = np.flatnonzero(k[ids] == b)
+        starts[b], ends[b] = w[0], w[-1] + 1
+    return ids, starts, ends
+
+
+@pytest.mark.parametrize("graph", [False, True])
+def test_grid_skips_unchanged_builds(graph):
+    """A grid that sorts only when a point changed buckets has the ids and ranges of a full build after every step:
+    steps with no change, small moves inside cells, moves across cells, deaths and births; eager and in a graph."""
+    if graph and not _can_capture("cpu"):
+        pytest.skip("no CPU graphs")
+    rng = np.random.default_rng(4)
+    n = 300
+    p = np.zeros((n, 3), np.float32)
+    p[:, :2] = rng.uniform(-9, 9, (n, 2))
+    al = np.ones(n, np.int32)
+    pos = wp.array(p, dtype=wp.vec3, device="cpu")
+    alive = wp.array(al, dtype=int, device="cpu")
+    g = Grid(n, 0.4, 10.0, "cpu", alive=alive, by_rank=False, skip_unchanged=True, search=graph)
+    cap = None
+    if graph:
+        g.build(pos)
+        with wp.ScopedCapture(device="cpu") as c:
+            g.build(pos)
+        cap = c.graph
+    sorts = 0
+    for step in range(40):
+        kind = step % 5
+        if kind == 1:  # inside cells
+            p[:, :2] += rng.uniform(-1e-4, 1e-4, (n, 2)).astype(np.float32)
+        elif kind == 2:  # a few across cells
+            j = rng.choice(n, 3, replace=False)
+            p[j, :2] = rng.uniform(-9, 9, (3, 2))
+        elif kind == 3:
+            al[rng.choice(n, 2, replace=False)] ^= 1
+        pos.assign(p)
+        alive.assign(al)
+        before = g._last.keys.numpy().copy()
+        wp.capture_launch(cap) if graph else g.build(pos)
+        sorts += int(not np.array_equal(before, g._last.keys.numpy()))
+        ids, st, en = grid_reference(p, al, g)
+        assert np.array_equal(g.ids.numpy()[:n], ids), step
+        assert np.array_equal(g.starts.numpy(), st) and np.array_equal(g.ends.numpy(), en), step
+    assert 0 < sorts < 40
+    g.forget()  # e.g. after a checkpoint replaced the ids: the next build sorts
+    g.ids.fill_(0)
+    g.build(pos)
+    assert np.array_equal(g.ids.numpy()[:n], grid_reference(p, al, g)[0])
+
+
+def pushed_objects(lanes: bool, sectors: bool):
+    """Agents driving through a dense field of discs and boxes (many contacts each, more than a lane keeps), some
+    holding one."""
+    from murmind.sensors import Contact
+
+    rng = np.random.default_rng(7)
+    w = World(WorldConfig(half_size=1.6, seed=1, device="cpu", cuda_graph=False),
+              AgentSpec(pos=rng.uniform(-1, 1, (12, 2)), radius=0.15))
+    g = np.stack(np.meshgrid(np.arange(-1.3, 1.3, 0.04), np.arange(-1.3, 1.3, 0.04)), -1).reshape(-1, 2)
+    w.add_objects(g[::2], radius=0.018, mass=0.5)
+    w.add_objects(g[1::2], shape="box", size=(0.018, 0.012), mass=0.5)
+    if sectors:
+        w.add_sensor(Contact())
+    w.objects.lanes = lanes
+    w.set_skill(slice(None), Skill.NAVIGATE)
+    w.step(30)
+    w.objects.held.assign(np.where(np.arange(12) % 3 == 0, np.arange(12) * 7, -1).astype(np.int32))
+    seen = []
+    for _ in range(24):
+        w.step(5)
+        if lanes:
+            seen.append(w.objects._scratch.lanes.count.numpy().copy())
+    return w, np.array(seen)
+
+
+@pytest.mark.parametrize("sectors", [False, True])
+def test_object_lanes_match_one_thread_per_agent(sectors):
+    (a, _), (b, lc) = pushed_objects(False, sectors), pushed_objects(True, sectors)
+    assert lc.max() > 4 and ((lc > 0) & (lc <= 4)).sum() > 10, "the contacts should fill some lanes, overflow others"
+    for name in ("pos", "vel", "heading"):
+        assert np.array_equal(getattr(a, name).numpy(), getattr(b, name).numpy(), equal_nan=True), name
+    for name in ("pos", "vel", "angle", "omega", "held"):
+        assert np.array_equal(getattr(a.objects, name).numpy(), getattr(b.objects, name).numpy()), name
+    if sectors:
+        assert np.array_equal(a._contact_acc.numpy(), b._contact_acc.numpy())
 
 
 class Every:
@@ -202,6 +300,9 @@ def test_continuous_graph_matches_eager(tmp_path):
                 "import murmind.world as W; _i = W.World.__init__\n"  # several periods per graph, as on CUDA
                 "def _init(self, *a, **k): _i(self, *a, **k); self._max_periods = 16\n"
                 "W.World.__init__ = _init\n"
+                "import murmind.objects as O; _o = O.Objects.__init__\n"  # and the agents' object search in lanes
+                "def _oinit(self, *a, **k): _o(self, *a, **k); self.lanes = True\n"
+                "O.Objects.__init__ = _oinit\n"
                 f"import continuous; continuous.main({args!r})\n")
         run_python(["-c", code], d)
         out = {}

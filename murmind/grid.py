@@ -4,9 +4,12 @@ Points are bucketed by the square cell they fall in; cells wrap onto a dim x dim
 arena may be larger than the table. A query visits the cells that overlap a disc, row by row,
 and within a cell the points in index order (the same order as warp.HashGrid, so results are
 unchanged). The build is made of kernel launches, a sort and a memset only, so it can be
-captured in a CUDA graph and replayed. For up to a few thousand points on a CUDA device the
-sort is replaced by one launch that puts every point at its rank in the same order (the same ids
-and ranges as the sort).
+captured in a CUDA graph and replayed. For a few hundred points on a CUDA device the sort is
+replaced by one launch that puts every point at its rank in the same order (the same ids and
+ranges as the sort). A grid made with `skip_unchanged` compares each point's bucket with the one
+of its last build and sorts only when one differs (a conditional node in a graph): the ids and
+ranges depend on the buckets only, so they are then still right (for points that rarely change
+cells, such as objects lying on the ground).
 
 Queries are written out in the kernels that use them:
 
@@ -21,6 +24,8 @@ Queries are written out in the kernels that use them:
 """
 
 from __future__ import annotations
+
+from types import SimpleNamespace
 
 import numpy as np
 import warp as wp
@@ -81,6 +86,7 @@ def _bucket_live_points(pos: wp.array(dtype=wp.vec3), alive: wp.array(dtype=int)
 
 @wp.kernel
 def _bucket_ranges(keys: wp.array(dtype=int), n: int, skip: int, starts: wp.array(dtype=int), ends: wp.array(dtype=int)):
+    """The ranges from the sorted keys, one thread per point (the ranges cleared before)."""
     i = wp.tid()
     c = keys[i]
     if i == 0:
@@ -94,6 +100,58 @@ def _bucket_ranges(keys: wp.array(dtype=int), n: int, skip: int, starts: wp.arra
             ends[prev] = i
     if i == n - 1 and c != skip:
         ends[c] = n
+
+
+@wp.kernel
+def _bucket_search(keys: wp.array(dtype=int), n: int, starts: wp.array(dtype=int), ends: wp.array(dtype=int)):
+    """The range of bucket b in the sorted keys (0, 0 when empty), found by binary search: no clearing before."""
+    b = wp.tid()
+    lo = int(0)
+    hi = n
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if keys[mid] < b:
+            lo = mid + 1
+        else:
+            hi = mid
+    s = lo
+    hi = n
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if keys[mid] <= b:
+            lo = mid + 1
+        else:
+            hi = mid
+    if lo > s:
+        starts[b] = s
+        ends[b] = lo
+    else:
+        starts[b] = 0
+        ends[b] = 0
+
+
+@wp.kernel
+def _bucket_changes(pos: wp.array(dtype=wp.vec3), alive: wp.array(dtype=int), use_alive: int, inv: float, dim: int,
+                    last: wp.array(dtype=int), changed: wp.array(dtype=int)):
+    """Each point's bucket (dim * dim when not alive) into `last`; changed[0] = 1 if any differs from before."""
+    i = wp.tid()
+    k = dim * dim
+    if use_alive == 0 or alive[i] != 0:
+        p = pos[i]
+        k = grid_bucket(grid_coord(p[0] * inv), grid_coord(p[1] * inv), dim)
+    if last[i] != k:
+        last[i] = k
+        changed[0] = 1
+
+
+@wp.kernel
+def _keys_from(last: wp.array(dtype=int), keys: wp.array(dtype=int), ids: wp.array(dtype=int),
+               changed: wp.array(dtype=int)):
+    i = wp.tid()
+    keys[i] = last[i]
+    ids[i] = i
+    if i == 0:
+        changed[0] = 0
 
 
 @wp.kernel
@@ -120,15 +178,17 @@ def _rank_points(keys: wp.array(dtype=int), n: int, skip: int, ids: wp.array(dty
         ends[k] = less + same
 
 
-RANK_POINTS = 4096  # on CUDA devices, grids over at most this many points are built by rank (_rank_points)
+RANK_POINTS = 256  # on CUDA devices, grids over at most this many points are built by rank (_rank_points)
+CONDITIONAL = True  # grids with skip_unchanged skip the sort when no point changed buckets (False: always sort)
 
 
 class Grid:
     """Hash grid over `n` points with square cells of side `cell`, for an arena of half side `half_size`. With `alive`
-    (an int array over the points) only the points with alive != 0 are put in the grid."""
+    (an int array over the points) only the points with alive != 0 are put in the grid. With `skip_unchanged` a build
+    in which no point changed its bucket keeps the last ids and ranges (the same result)."""
 
     def __init__(self, n: int, cell: float, half_size: float, device, alive: wp.array | None = None,
-                 by_rank: bool | None = None):
+                 by_rank: bool | None = None, skip_unchanged: bool = False, search: bool | None = None):
         self.n = n
         self.device = device
         self.alive = alive
@@ -147,25 +207,60 @@ class Grid:
         self.view.inv = float(np.float32(1.0) / np.float32(cell))
         self.view.dim = dim
         # by_rank: the build without the sort, by each point's rank (_rank_points: the same ids and ranges; O(n) work per
-        # point, three launches and no temporary memory); by default on CUDA devices for up to RANK_POINTS points, where
-        # the sort's launches, copies and temporary allocations cost more than the work
+        # point); by default on CUDA devices for up to RANK_POINTS points, where the sort's launches cost more than that
         if by_rank is None:
             by_rank = wp.get_device(device).is_cuda and n <= RANK_POINTS
         self.by_rank = bool(by_rank)
+        # search: after the sort, every bucket finds its range by binary search (one launch, no clearing; on CUDA
+        # devices, where a memset is a node of its own) rather than the points marking where buckets change
+        self.search = wp.get_device(device).is_cuda if search is None else bool(search)
+        # buckets of the last build and whether one changed since; in a plain namespace, which checkpoints do not save
+        # (forget() after the ids are replaced from outside, e.g. by a restored checkpoint)
+        self._last = SimpleNamespace(keys=wp.full(n, -2, dtype=int, device=device),
+                                     changed=wp.ones(1, dtype=int, device=device),
+                                     alive=alive if alive is not None else wp.zeros(1, dtype=int, device=device)) \
+            if skip_unchanged else None
+
+    def forget(self) -> None:
+        """Sort at the next build whatever the buckets."""
+        if self._last is not None:
+            self._last.keys.fill_(-2)
 
     def build(self, pos: wp.array) -> None:
         v = self.view
+        if self._last is not None and CONDITIONAL:
+            la = self._last
+            wp.launch(_bucket_changes, dim=self.n, inputs=[pos, la.alive, int(self.alive is not None), v.inv, v.dim,
+                                                           la.keys, la.changed], device=self.device)
+            wp.capture_if(la.changed, on_true=self._order_last)
+            return
         if self.alive is None:
             wp.launch(_bucket_points, dim=self.n, inputs=[pos, v.inv, v.dim, self.keys, self.ids], device=self.device)
         else:
             wp.launch(_bucket_live_points, dim=self.n, inputs=[pos, self.alive, v.inv, v.dim, self.keys, self.ids],
                       device=self.device)
+        if self._last is not None:
+            self._last.keys.fill_(-2)  # built without it: the next conditional build sorts
+        self._order()
+
+    def _order_last(self) -> None:
+        la = self._last
+        wp.launch(_keys_from, dim=self.n, inputs=[la.keys, self.keys, self.ids, la.changed], device=self.device)
+        self._order()
+
+    def _order(self) -> None:
+        """ids and ranges from the bucket of every point (in keys, ids = 0..n-1)."""
+        v = self.view
         if self.by_rank:
             self.ranges.zero_()
             wp.launch(_rank_points, dim=self.n, inputs=[self.keys, self.n, -1 if self.alive is None else v.dim * v.dim,
                                                          self.ids, self.starts, self.ends], device=self.device)
             return
         wp.utils.radix_sort_pairs(self.keys, self.ids, self.n, 0, self.end_bit)
-        self.ranges.zero_()
-        wp.launch(_bucket_ranges, dim=self.n, inputs=[self.keys, self.n, -1 if self.alive is None else v.dim * v.dim,
-                                                       self.starts, self.ends], device=self.device)
+        if self.search:
+            wp.launch(_bucket_search, dim=v.dim * v.dim, inputs=[self.keys, self.n, self.starts, self.ends],
+                      device=self.device)
+        else:
+            self.ranges.zero_()
+            wp.launch(_bucket_ranges, dim=self.n, inputs=[self.keys, self.n, -1 if self.alive is None else v.dim * v.dim,
+                                                           self.starts, self.ends], device=self.device)

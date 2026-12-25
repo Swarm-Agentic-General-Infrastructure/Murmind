@@ -267,6 +267,81 @@ def grip_force(pa: wp.vec3, va: wp.vec3, ma: float, po: wp.vec3, vo: wp.vec3, an
 
 
 # ---- kernels ----------------------------------------------------------------------------------
+@wp.func
+def _contact_cells(p: wp.vec3, ri: float, ob: ObjectsView):
+    """The object-grid cells an agent at p of radius ri may touch: (x0, y0, nx, ny), visited row by row."""
+    g = ob.grid
+    rq = ri + ob.max_bound + TOUCH_MARGIN  # objects beyond ri + max_bound add exactly zero force
+    x0 = grid_coord((p[0] - rq) * g.inv)
+    x1 = grid_end(x0, grid_coord((p[0] + rq) * g.inv), g.dim)
+    y0 = grid_coord((p[1] - rq) * g.inv)
+    y1 = grid_end(y0, grid_coord((p[1] + rq) * g.inv), g.dim)
+    return wp.vec4i(x0, y0, x1 - x0 + 1, y1 - y0 + 1)
+
+
+@wp.func
+def _contact(i: int, p: wp.vec3, v: wp.vec3, ri: float, j: int, ob: ObjectsView, k_contact: float, c_contact: float,
+             touched: wp.array(dtype=int)):
+    """Contact force on agent i from object j (alive); marks j touched when the agent may be in contact with it."""
+    pj = ob.pos[j]
+    dj = pj - p
+    tr = ri + body_bound(ob.shape[j], ob.size[j]) + TOUCH_MARGIN
+    if dj[0] * dj[0] + dj[1] * dj[1] < tr * tr:
+        touched[j] = 1
+    c = pair_force(p, v, 0.0, 0.0, 0, wp.vec2(ri, ri), pj, ob.vel[j], ob.omega[j], ob.angle[j], ob.shape[j], ob.size[j],
+                   k_contact, c_contact)
+    return wp.vec3(c[0], c[1], 0.0)
+
+
+@wp.func
+def _add_contact(f: wp.vec3, fc: wp.vec3, i: int, n_sectors: int, heading: wp.array(dtype=wp.vec3),
+                 touch_acc: wp.array(dtype=float)):
+    if n_sectors > 0:
+        fl = wp.length(fc)
+        if fl > 0.0:
+            touch(touch_acc, i, n_sectors, heading[i], fc / fl, fl)
+    return f + fc
+
+
+@wp.func
+def _object_contacts(i: int, p: wp.vec3, v: wp.vec3, ri: float, ob: ObjectsView, k_contact: float, c_contact: float,
+                     heading: wp.array(dtype=wp.vec3), touch_acc: wp.array(dtype=float), n_sectors: int,
+                     touched: wp.array(dtype=int)):
+    """Sum of the contact forces of the objects on agent i, in the grid's order."""
+    f = wp.vec3(0.0, 0.0, 0.0)
+    g = ob.grid
+    b = _contact_cells(p, ri, ob)
+    for cy in range(b[1], b[1] + b[3]):
+        for cx in range(b[0], b[0] + b[2]):
+            bk = grid_bucket(cx, cy, g.dim)
+            for s in range(g.starts[bk], g.ends[bk]):
+                j = g.ids[s]
+                if ob.alive[j] != 0:
+                    f = _add_contact(f, _contact(i, p, v, ri, j, ob, k_contact, c_contact, touched), i, n_sectors,
+                                     heading, touch_acc)
+    return f
+
+
+@wp.func
+def _grip_part(i: int, p: wp.vec3, v: wp.vec3, amass: wp.array(dtype=float), f: wp.vec3, ob: ObjectsView,
+               omass: wp.array(dtype=float), inertia: wp.array(dtype=float), fixed: wp.array(dtype=int), k_grip: float,
+               c_grip: float, break_dist: float, dt: float, touched: wp.array(dtype=int)):
+    """f plus the pull of agent i's grip; lets go of a dead object or one stretched beyond break_dist."""
+    o = ob.held[i]
+    if o >= 0:
+        if ob.alive[o] == 0:
+            ob.held[i] = -1
+        else:
+            fg, r = grip_force(p, v, amass[i], ob.pos[o], ob.vel[o], ob.angle[o], ob.omega[o], ob.grip[i], omass[o],
+                               inertia[o], fixed[o], ob.held_count[o], k_grip, c_grip, dt)
+            if wp.length(ob.pos[o] + r - p) > break_dist:
+                ob.held[i] = -1
+            else:
+                f = f + fg
+                touched[o] = 1
+    return f
+
+
 @wp.kernel
 def agent_object_forces(agrid: GridView, pos: wp.array(dtype=wp.vec3), vel: wp.array(dtype=wp.vec3),
                         radius: wp.array(dtype=float), amass: wp.array(dtype=float), alive: wp.array(dtype=int),
@@ -283,46 +358,93 @@ def agent_object_forces(agrid: GridView, pos: wp.array(dtype=wp.vec3), vel: wp.a
         return
     p = pos[i]
     v = vel[i]
-    ri = radius[i]
-    sz = wp.vec2(ri, ri)
-    f = wp.vec3(0.0, 0.0, 0.0)
-    g = ob.grid
-    rq = ri + ob.max_bound + TOUCH_MARGIN  # objects beyond ri + max_bound add exactly zero force
-    x0 = grid_coord((p[0] - rq) * g.inv)
-    x1 = grid_end(x0, grid_coord((p[0] + rq) * g.inv), g.dim)
-    y0 = grid_coord((p[1] - rq) * g.inv)
-    y1 = grid_end(y0, grid_coord((p[1] + rq) * g.inv), g.dim)
-    for cy in range(y0, y1 + 1):
-        for cx in range(x0, x1 + 1):
+    f = _object_contacts(i, p, v, radius[i], ob, k_contact, c_contact, heading, touch_acc, n_sectors, touched)
+    f = _grip_part(i, p, v, amass, f, ob, omass, inertia, fixed, k_grip, c_grip, break_dist, dt, touched)
+    force[i] = force[i] + f
+
+
+AGENT_LANES = wp.constant(8)  # threads per agent searching the objects around it (agent_object_lanes)
+LANE_SLOTS = wp.constant(4)  # nonzero contacts a lane keeps; more and the agent sums them itself
+_lane_ints = wp.types.vector(length=8, dtype=int)  # one counter per lane
+SEARCH_LANES: bool | None = None  # default of Objects.lanes (None: on CUDA devices)
+
+
+@wp.kernel
+def agent_object_lanes(pos: wp.array(dtype=wp.vec3), vel: wp.array(dtype=wp.vec3), radius: wp.array(dtype=float),
+                       alive: wp.array(dtype=int), ob: ObjectsView, k_contact: float, c_contact: float,
+                       touched: wp.array(dtype=int), lane_f: wp.array(dtype=wp.vec3), lane_cell: wp.array(dtype=int),
+                       lane_count: wp.array(dtype=int)):
+    """The search of agent_object_forces spread over AGENT_LANES threads per agent, each over every AGENT_LANES-th
+    cell: a lane keeps its nonzero contact forces with the cell they came from, in visiting order. Adding a zero
+    changes no sum (a sum that starts at +0 never becomes -0), so agent_object_sum, which adds the kept forces in
+    the order of the cells, gives the same bits as agent_object_forces."""
+    tid = wp.tid()
+    i = tid // AGENT_LANES
+    lane = tid - i * AGENT_LANES
+    cnt = int(0)
+    if alive[i] != 0:
+        p = pos[i]
+        v = vel[i]
+        ri = radius[i]
+        g = ob.grid
+        b = _contact_cells(p, ri, ob)
+        for c in range(lane, b[2] * b[3], AGENT_LANES):
+            cy = b[1] + c // b[2]
+            cx = b[0] + c - (c // b[2]) * b[2]
             bk = grid_bucket(cx, cy, g.dim)
             for s in range(g.starts[bk], g.ends[bk]):
                 j = g.ids[s]
                 if ob.alive[j] != 0:
-                    pj = ob.pos[j]
-                    dj = pj - p
-                    tr = ri + body_bound(ob.shape[j], ob.size[j]) + TOUCH_MARGIN
-                    if dj[0] * dj[0] + dj[1] * dj[1] < tr * tr:
-                        touched[j] = 1
-                    c = pair_force(p, v, 0.0, 0.0, 0, sz, pj, ob.vel[j], ob.omega[j], ob.angle[j], ob.shape[j],
-                                   ob.size[j], k_contact, c_contact)
-                    fc = wp.vec3(c[0], c[1], 0.0)
-                    f = f + fc
-                    if n_sectors > 0:
-                        fl = wp.length(fc)
-                        if fl > 0.0:
-                            touch(touch_acc, i, n_sectors, heading[i], fc / fl, fl)
-    o = ob.held[i]
-    if o >= 0:
-        if ob.alive[o] == 0:
-            ob.held[i] = -1
-        else:
-            fg, r = grip_force(p, v, amass[i], ob.pos[o], ob.vel[o], ob.angle[o], ob.omega[o], ob.grip[i], omass[o],
-                               inertia[o], fixed[o], ob.held_count[o], k_grip, c_grip, dt)
-            if wp.length(ob.pos[o] + r - p) > break_dist:
-                ob.held[i] = -1
-            else:
-                f = f + fg
-                touched[o] = 1
+                    fc = _contact(i, p, v, ri, j, ob, k_contact, c_contact, touched)
+                    if fc[0] != 0.0 or fc[1] != 0.0:
+                        if cnt < LANE_SLOTS:
+                            lane_f[tid * LANE_SLOTS + cnt] = fc
+                            lane_cell[tid * LANE_SLOTS + cnt] = c
+                        cnt += 1
+    lane_count[tid] = cnt
+
+
+@wp.kernel
+def agent_object_sum(pos: wp.array(dtype=wp.vec3), vel: wp.array(dtype=wp.vec3), radius: wp.array(dtype=float),
+                     amass: wp.array(dtype=float), alive: wp.array(dtype=int), force: wp.array(dtype=wp.vec3),
+                     ob: ObjectsView, omass: wp.array(dtype=float), inertia: wp.array(dtype=float),
+                     fixed: wp.array(dtype=int), k_contact: float, c_contact: float, k_grip: float, c_grip: float,
+                     break_dist: float, dt: float, heading: wp.array(dtype=wp.vec3), touch_acc: wp.array(dtype=float),
+                     n_sectors: int, touched: wp.array(dtype=int), lane_f: wp.array(dtype=wp.vec3),
+                     lane_cell: wp.array(dtype=int), lane_count: wp.array(dtype=int)):
+    """agent_object_forces from the lanes' contacts: merged by cell (a cell belongs to one lane, whose contacts are in
+    visiting order), then the grip. An agent with a lane that kept too few slots searches again by itself."""
+    i = wp.tid()
+    if alive[i] == 0:
+        ob.held[i] = -1
+        return
+    p = pos[i]
+    v = vel[i]
+    full = int(0)
+    total = int(0)
+    for l in range(AGENT_LANES):
+        k = lane_count[i * AGENT_LANES + l]
+        total += k
+        if k > LANE_SLOTS:
+            full = 1
+    f = wp.vec3(0.0, 0.0, 0.0)
+    if full != 0:
+        f = _object_contacts(i, p, v, radius[i], ob, k_contact, c_contact, heading, touch_acc, n_sectors, touched)
+    else:
+        took = _lane_ints()
+        for _ in range(total):
+            best = int(-1)
+            cell = int(0)
+            for l in range(AGENT_LANES):
+                if took[l] < lane_count[i * AGENT_LANES + l]:
+                    c = lane_cell[(i * AGENT_LANES + l) * LANE_SLOTS + took[l]]
+                    if best < 0 or c < cell:
+                        best = l
+                        cell = c
+            f = _add_contact(f, lane_f[(i * AGENT_LANES + best) * LANE_SLOTS + took[best]], i, n_sectors, heading,
+                             touch_acc)
+            took[best] = took[best] + 1
+    f = _grip_part(i, p, v, amass, f, ob, omass, inertia, fixed, k_grip, c_grip, break_dist, dt, touched)
     force[i] = force[i] + f
 
 
@@ -602,6 +724,9 @@ class Objects:
     def __init__(self, world, cfg: ObjectConfig | None = None):
         self.world, self.cfg = world, cfg or ObjectConfig()
         self.device = d = world.cfg.device
+        # agents search the objects around them with AGENT_LANES threads each (agent_object_lanes, the same forces):
+        # None for CUDA devices only, where one thread per agent leaves the device idle
+        self.lanes: bool | None = SEARCH_LANES
         self.n = 0
         self.held = wp.full(world.n, -1, dtype=int, device=d)
         self.grip = wp.zeros(world.n, dtype=wp.vec3, device=d)
@@ -642,7 +767,8 @@ class Objects:
         if self._grid_cell is None or mb > self.max_bound:
             self.max_bound = mb
             self._grid_cell = 2.0 * mb
-            self.grid = Grid(self.n, self._grid_cell, self.world.cfg.half_size, self.device, alive=self.alive)
+            self.grid = Grid(self.n, self._grid_cell, self.world.cfg.half_size, self.device, alive=self.alive,
+                             skip_unchanged=True)
             self._make_sense_grid()
             self._view = None
         self.grid.build(self.pos)
@@ -651,7 +777,7 @@ class Objects:
     def _make_sense_grid(self) -> None:
         # in the scratch namespace: rebuilt before every use, so not saved in checkpoints
         self._scratch.sense_grid = Grid(self.n, max(self._grid_cell, self.cfg.sense_cell), self.world.cfg.half_size,
-                                        self.device, alive=self.alive)
+                                        self.device, alive=self.alive, skip_unchanged=True)
 
     @property
     def view(self) -> ObjectsView:
@@ -750,11 +876,25 @@ class Objects:
         if key != self._env_key:  # what object_changes does not see
             self._env_key = key
             self.wake()
-        return [(object_changes, self.n, [ob, sc.snap_pos, sc.snap_vel, sc.snap_rot, sc.snap_kind, sc.wake]),
-                (agent_object_forces, w.n, [w.phys_grid.view, w.pos, w.vel, w.radius, w.mass, w.alive, w.force, ob,
-                                            self.mass, self.inertia, self.fixed, c.k_contact, c.c_contact, oc.k_grip,
-                                            oc.c_grip, oc.break_dist, w.dt, w.heading, w._contact_acc,
-                                            w._contact_sectors, sc.touched]),
+        if self.lanes if self.lanes is not None else wp.get_device(self.device).is_cuda:
+            lb = getattr(sc, "lanes", None)
+            if lb is None or lb.count.shape[0] != w.n * AGENT_LANES:
+                k = w.n * AGENT_LANES
+                lb = sc.lanes = SimpleNamespace(f=wp.zeros(k * LANE_SLOTS, dtype=wp.vec3, device=self.device),
+                                                       cell=wp.zeros(k * LANE_SLOTS, dtype=int, device=self.device),
+                                                       count=wp.zeros(k, dtype=int, device=self.device))
+            agent = [(agent_object_lanes, w.n * AGENT_LANES, [w.pos, w.vel, w.radius, w.alive, ob, c.k_contact,
+                                                               c.c_contact, sc.touched, lb.f, lb.cell, lb.count]),
+                     (agent_object_sum, w.n, [w.pos, w.vel, w.radius, w.mass, w.alive, w.force, ob, self.mass,
+                                              self.inertia, self.fixed, c.k_contact, c.c_contact, oc.k_grip, oc.c_grip,
+                                              oc.break_dist, w.dt, w.heading, w._contact_acc, w._contact_sectors,
+                                              sc.touched, lb.f, lb.cell, lb.count])]
+        else:
+            agent = [(agent_object_forces, w.n, [w.phys_grid.view, w.pos, w.vel, w.radius, w.mass, w.alive, w.force, ob,
+                                                 self.mass, self.inertia, self.fixed, c.k_contact, c.c_contact,
+                                                 oc.k_grip, oc.c_grip, oc.break_dist, w.dt, w.heading, w._contact_acc,
+                                                 w._contact_sectors, sc.touched])]
+        return [(object_changes, self.n, [ob, sc.snap_pos, sc.snap_vel, sc.snap_rot, sc.snap_kind, sc.wake])] + agent + [
                 (object_agent_part, self.n * LANES, [ob, w.phys_grid.view, w.pos, w.vel, w.radius, w.mass, w.alive,
                                                      w.max_radius, self.mass, self.inertia, self.fixed, c.k_contact,
                                                      c.c_contact, oc.k_grip, oc.c_grip, oc.break_dist, w.dt,
@@ -777,9 +917,12 @@ class Objects:
             self._alloc(int(d["capacity"]))
         if self._grid_cell != d["grid_cell"]:
             self.max_bound, self._grid_cell = float(d["max_bound"]), float(d["grid_cell"])
-            self.grid = Grid(self.n, self._grid_cell, self.world.cfg.half_size, self.device, alive=self.alive)
+            self.grid = Grid(self.n, self._grid_cell, self.world.cfg.half_size, self.device, alive=self.alive,
+                             skip_unchanged=True)
             self._make_sense_grid()
         self.max_bound = float(d["max_bound"])
+        self.grid.forget()  # its ids and ranges are copied in: the next build sorts
+        self._scratch.sense_grid.forget()
         self._view = None
         self.wake()
 

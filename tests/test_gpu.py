@@ -63,12 +63,71 @@ def test_one_launch_grid_matches_sort(n, cell, half, alive):
     p[: n // 4, :2] = p[0, :2]
     pos = wp.array(p, dtype=wp.vec3, device="cuda:0")
     al = wp.array((rng.random(n) < 0.7).astype(np.int32), dtype=int, device="cuda:0") if alive else None
-    a = Grid(n, cell, half, "cuda:0", alive=al, by_rank=False)
+    a = Grid(n, cell, half, "cuda:0", alive=al, by_rank=False, search=False)
     b = Grid(n, cell, half, "cuda:0", alive=al, by_rank=True)
-    for g in (a, b):
+    c = Grid(n, cell, half, "cuda:0", alive=al, by_rank=False, search=True)
+    for g in (a, b, c):
         g.build(pos)
-    assert np.array_equal(a.ids.numpy()[:n], b.ids.numpy()[:n])
-    assert np.array_equal(a.starts.numpy(), b.starts.numpy()) and np.array_equal(a.ends.numpy(), b.ends.numpy())
+    for g in (b, c):
+        assert np.array_equal(a.ids.numpy()[:n], g.ids.numpy()[:n])
+        assert np.array_equal(a.starts.numpy(), g.starts.numpy()) and np.array_equal(a.ends.numpy(), g.ends.numpy())
+
+
+def test_grid_skip_in_a_cuda_graph():
+    """A grid that sorts only when a bucket changed (a conditional node) equals a full build at every replay."""
+    import warp as wp
+
+    from murmind.grid import Grid
+
+    rng = np.random.default_rng(2)
+    n = 1600
+    p = np.zeros((n, 3), np.float32)
+    p[:, :2] = rng.uniform(-14, 14, (n, 2))
+    al = np.ones(n, np.int32)
+    pos = wp.array(p, dtype=wp.vec3, device="cuda:0")
+    alive = wp.array(al, dtype=int, device="cuda:0")
+    g = Grid(n, 0.2, 15.0, "cuda:0", alive=alive, skip_unchanged=True)
+    ref = Grid(n, 0.2, 15.0, "cuda:0", alive=alive)
+    g.build(pos)
+    with wp.ScopedCapture(device="cuda:0") as cap:
+        g.build(pos)
+    for step in range(30):
+        if step % 3 == 1:
+            j = rng.choice(n, 4, replace=False)
+            p[j, :2] = rng.uniform(-14, 14, (4, 2))
+        if step % 7 == 2:
+            al[rng.choice(n, 3, replace=False)] ^= 1
+        pos.assign(p)
+        alive.assign(al)
+        wp.capture_launch(cap.graph)
+        ref.build(pos)
+        assert np.array_equal(g.ids.numpy()[:n], ref.ids.numpy()[:n]), step
+        assert np.array_equal(g.ranges.numpy(), ref.ranges.numpy()), step
+
+
+def test_object_lanes_match_on_cuda():
+    """Agents' object contacts searched in lanes give the same state as one thread per agent (a foraging scene)."""
+    import murmind.objects as O
+    from murmind.bench.foraging import Foraging, build_scene
+
+    out = []
+    for lanes in (False, True):
+        O.SEARCH_LANES = lanes
+        try:
+            sc = build_scene(dict(Foraging.defaults, n=160, seeds=1600, half_size=15.0), 0, "cuda:0")
+        finally:
+            O.SEARCH_LANES = None
+        w = sc.world
+        names = ["search", "pick_up", "carry_home", "explore"]
+        for k, s in enumerate(names):
+            w.set_skill(np.arange(k, w.n, len(names)), s)
+        for t in range(10):
+            w.step(250)
+            w.set_skill(np.arange(t % 4, w.n, 4), names[(t + 1) % 4])
+        w.sync()
+        out.append([w.pos.numpy(), w.vel.numpy(), w.objects.pos.numpy(), w.objects.held.numpy()])
+    for x, y in zip(*out):
+        assert np.array_equal(x, y, equal_nan=True)
 
 
 def test_foraging_graph_matches_eager():
