@@ -251,16 +251,20 @@ MAX_ALTS = 4  # alternatives of a block (its own skill included)
 MAX_CONDS = 3  # conditions per when / unless / until list
 MAX_REPEAT = 16
 MAX_LOOP_TIME = 300.0  # simulated seconds a loop runs at most: the cap of a loop without max_time, the ceiling of max_time
-LIMITS = ("MAX_BLOCKS", "MAX_ALTS", "MAX_CONDS", "MAX_REPEAT", "MAX_DEPTH", "MAX_LOOP_TIME")
+# simulated seconds a loop runs at most right now, below MAX_LOOP_TIME (a stage's loop_time_schedule); unlike
+# MAX_LOOP_TIME it does not bound the max_time of new loops, so raising it later lets the same loops run longer
+LOOP_TIME_CAP = math.inf
+LIMITS = ("MAX_BLOCKS", "MAX_ALTS", "MAX_CONDS", "MAX_REPEAT", "MAX_DEPTH", "MAX_LOOP_TIME", "LOOP_TIME_CAP")
 
 
 def set_limits(max_blocks: int | None = None, max_alts: int | None = None, max_conds: int | None = None,
                max_repeat: int | None = None, max_depth: int | None = None,
-               max_loop_time: float | None = None) -> dict:
+               max_loop_time: float | None = None, loop_time_cap: float | None = None) -> dict:
     """Change the global bounds of composites (None: keep); returns the previous ones, to restore with
     set_limits(**previous). Per-phase bounds that are lower: murmind.skilllearn.phases.PhaseRules.
     max_loop_time: simulated seconds a loop (a block with repeat "inf", or a composite's `loop`) runs at most before it
-    stops and wakes the controller; it is the cap of a loop without max_time and the ceiling of every max_time."""
+    stops and wakes the controller; it is the cap of a loop without max_time and the ceiling of every max_time.
+    loop_time_cap: a further cap on how long a loop runs (inf: none) that leaves the max_time of new loops alone."""
     g = globals()
     prev = {k.lower(): g[k] for k in LIMITS}
     for k, v in (("MAX_BLOCKS", max_blocks), ("MAX_ALTS", max_alts), ("MAX_CONDS", max_conds),
@@ -274,15 +278,19 @@ def set_limits(max_blocks: int | None = None, max_alts: int | None = None, max_c
                 or not math.isfinite(max_loop_time) or max_loop_time <= 0:
             raise SkillError(f"max_loop_time must be a positive number of seconds, got {max_loop_time!r}")
         g["MAX_LOOP_TIME"] = float(max_loop_time)
+    if loop_time_cap is not None:
+        if not isinstance(loop_time_cap, (int, float)) or isinstance(loop_time_cap, bool) or not loop_time_cap > 0:
+            raise SkillError(f"loop_time_cap must be a positive number of seconds (inf: none), got {loop_time_cap!r}")
+        g["LOOP_TIME_CAP"] = float(loop_time_cap)
     return prev
 
 
 def loop_cap(max_time: float | None, unbounded: bool) -> float:
-    """The simulated seconds a loop may run: its max_time (at most MAX_LOOP_TIME); without one, MAX_LOOP_TIME for an
-    unbounded loop and no cap (inf) for one with a count."""
+    """The simulated seconds a loop may run: its max_time (at most MAX_LOOP_TIME and LOOP_TIME_CAP); without one,
+    min(MAX_LOOP_TIME, LOOP_TIME_CAP) for an unbounded loop and no cap (inf) for one with a count."""
     if max_time is not None:
-        return min(float(max_time), MAX_LOOP_TIME)
-    return MAX_LOOP_TIME if unbounded else math.inf
+        return min(float(max_time), MAX_LOOP_TIME, LOOP_TIME_CAP)
+    return min(MAX_LOOP_TIME, LOOP_TIME_CAP) if unbounded else math.inf
 
 
 LOOP_KEYS = {"repeat": INF, "until": [], "max_time": None}

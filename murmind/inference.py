@@ -63,6 +63,7 @@ class Ticket:
         self.finish_time = np.inf  # simulated time at which the answer is available
         self.source: dict | None = None  # which controller, model and backend asked (for decision records)
         self.logprobs: list | None = None  # per output token, if the backend returned them
+        self.cached_tokens: int | None = None  # prompt tokens the server found in its prefix cache, if it says
 
 
 @dataclass
@@ -114,6 +115,7 @@ class GatewayStats:
     stall: float = 0.0  # synchronous mode: server seconds the simulation waited
     late: int = 0  # remote server: answers that arrived after the simulation had passed their landing time
     http_errors: int = 0
+    cached_tokens: int | None = None  # prompt tokens served from the prefix cache (servers that report them)
 
     def summary(self) -> dict:
         lat = np.array(self.latencies) if self.latencies else np.zeros(1)
@@ -123,7 +125,8 @@ class GatewayStats:
                 "latency_p50": round(float(np.percentile(lat, 50)), 3), "latency_p95": round(float(np.percentile(lat, 95)), 3),
                 "latency_max": round(float(lat.max()), 3), "max_queue": self.max_queue,
                 "prompt_tokens": self.prompt_tokens, "output_tokens": self.output_tokens, "stall_s": round(self.stall, 2),
-                "late": self.late, "http_errors": self.http_errors}
+                "late": self.late, "http_errors": self.http_errors,
+                **({"cached_tokens": self.cached_tokens} if self.cached_tokens is not None else {})}
 
 
 class Gateway:
@@ -393,6 +396,7 @@ class Completion:
     prompt_tokens: int | None = None
     output_tokens: int | None = None
     logprobs: list | None = None  # log probability of each output token
+    cached_tokens: int | None = None  # prompt tokens found in the server's prefix cache
 
 
 class FixedLatency:
@@ -548,6 +552,7 @@ class ThreadedBackend:
             if c.prompt_tokens is not None:
                 t.request.prompt_tokens = int(c.prompt_tokens)
             t.logprobs = c.logprobs
+            t.cached_tokens = c.cached_tokens
         except Exception:
             with self.lock:
                 self.stats.http_errors += 1
@@ -583,6 +588,8 @@ class ThreadedBackend:
         self.stats.answered += 1
         self.stats.prompt_tokens += t.request.prompt_tokens
         self.stats.output_tokens += t.output_tokens
+        if t.cached_tokens is not None:
+            self.stats.cached_tokens = (self.stats.cached_tokens or 0) + int(t.cached_tokens)
         self.stats.latencies.append(getattr(t, "wall_latency", t.latency))  # fast mode: the server's wall latency
 
     def poll(self, now: float) -> list[Ticket]:
@@ -859,8 +866,10 @@ class RemoteGateway(ThreadedBackend):
                 text = json.dumps({"content": text, "tool_calls": calls})
             u = d.get("usage", {})
             lp = (d["choices"][0].get("logprobs") or {}).get("content") if self.logprobs else None
+            cached = (u.get("prompt_tokens_details") or {}).get("cached_tokens")
             return Completion(text, u.get("prompt_tokens"), u.get("completion_tokens"),
-                              [round(float(x["logprob"]), 5) for x in lp] if lp else None)
+                              [round(float(x["logprob"]), 5) for x in lp] if lp else None,
+                              int(cached) if cached is not None else None)
         return Completion("", None, 0)
 
     def check(self, request: Request) -> None:
@@ -869,6 +878,10 @@ class RemoteGateway(ThreadedBackend):
 
     def server_summary(self) -> list[dict]:
         return [s.summary() for v in self.servers.values() for s in v]
+
+    def urls(self) -> list[str]:
+        """The distinct server base URLs (adapters share their base model's servers)."""
+        return list(dict.fromkeys(s.url for v in self.servers.values() for s in v))
 
 
 def mock_backend(respond: Callable[[str], str], server: ServerModel | None = None, time_scale: float = 1.0,

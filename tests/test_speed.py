@@ -1,0 +1,216 @@
+"""Speed: answers in fast mode block only when due, the speed numbers, prefix cache counters, the timeline of a staged
+run, worlds with clocks of their own, the loop time-cap schedule and the merge of skills made apart."""
+import json
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from murmind import skillkit
+from murmind.inference import FixedLatency, FunctionBackend, Request
+from murmind.speed import SpeedMeter, combine, prefix_cache_counters, speed_numbers
+from murmind.stages import LoopSchedule, StageError, Stages, merge_records, timeline, write_timeline
+
+EXAMPLES = Path(__file__).resolve().parents[1] / "examples" / "skill_evolution"
+
+
+def slow_answer(r):
+    time.sleep(0.3)
+    return '{"skill_calls": []}'
+
+
+def test_fast_mode_waits_only_for_due_answers():
+    b = FunctionBackend(slow_answer, latency=FixedLatency(2.0))
+    try:
+        t = b.submit(Request(0, "x", 8, submit_time=0.0))
+        t0 = time.perf_counter()
+        assert b.poll(1.9) == [] and time.perf_counter() - t0 < 0.1  # not due yet: no waiting at all
+        assert b.stats.stall < 0.1
+        assert b.poll(2.0) == [t] and t.done and t.finish_time == 2.0  # due: waits for the server, lands at 2 s
+        assert b.stats.stall > 0.1
+        t0 = time.perf_counter()
+        for k in range(100):  # nothing in flight: polling costs nothing
+            b.poll(2.0 + k)
+        assert time.perf_counter() - t0 < 0.05
+        m = SpeedMeter(b)
+        b.submit(Request(1, "y", 8, submit_time=10.0))
+        b.poll(12.0)
+        s = m.window(sim_s=10.0, robots=1, wall_s=0.5)
+        assert s["requests"] == 1 and s["seconds_per_call"] == 10.0 and s["declared_latency_s"] == 2.0
+        assert 0.25 < s["latency_p50"] < 1.0 and s["model_wait_share"] > 0.2 and s["limit"] == "latency"
+    finally:
+        b.close()
+
+
+def test_speed_numbers_and_bounds():
+    s = speed_numbers(sim_s=60.0, wall_s=6.0, decisions=200, robots=100, servers=2, server_rps=25.0,
+                      prompt_tokens=200 * 600, cached_tokens=200 * 500, wait_s=4.0, output_tokens=200 * 40,
+                      latencies=[0.2] * 150 + [0.6] * 50, declared_s=2.0)
+    assert s["seconds_per_call"] == 30.0 and s["requests_per_s"] == pytest.approx(33.333, abs=1e-3)
+    assert s["realtime_factor"] == 10.0 and s["prefix_cache_hit_rate"] == pytest.approx(0.8333, abs=1e-4)
+    assert s["robots_per_server_realtime"] == 750.0 and s["throughput_bound"] == 15.0
+    assert s["latency_p50"] == 0.2 and s["latency_p90"] == 0.6 and s["latency_bound"] == 10.0
+    assert s["stepping_bound"] == 30.0 and s["limit"] == "latency" and s["output_tokens_per_call"] == 40.0
+    o = speed_numbers(60.0, 6.0, 200, 100)
+    assert o["server_rps_source"] == "observed" and "throughput_bound" not in o and "limit" not in o
+    c = combine([s, s])
+    assert c["requests"] == 400 and c["seconds_per_call"] == 30.0 and c["realtime_factor"] == 10.0
+    assert c["latency_bound"] == 10.0 and c["server_rps_source"] == "given"
+
+
+def test_prefix_cache_counters_from_metrics():
+    body = (b"# HELP x\nvllm:prefix_cache_queries_total{engine=\"0\"} 1000.0\n"
+            b"vllm:prefix_cache_hits_total{engine=\"0\"} 750.0\nvllm:prefix_cache_hits_total{engine=\"1\"} 50.0\n")
+
+    class H(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            ok = self.path == "/metrics"
+            self.send_response(200 if ok else 404)
+            self.end_headers()
+            if ok:
+                self.wfile.write(body)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        assert prefix_cache_counters(f"http://127.0.0.1:{srv.server_port}/v1") == (1000.0, 800.0)
+    finally:
+        srv.shutdown()
+    assert prefix_cache_counters("http://127.0.0.1:9/v1", timeout=0.2) is None
+
+
+def test_loop_time_cap_and_schedule():
+    prev = skillkit.set_limits(max_loop_time=300.0, loop_time_cap=30.0)
+    try:
+        assert skillkit.loop_cap(None, True) == 30.0 and skillkit.loop_cap(100.0, True) == 30.0
+        assert skillkit.loop_cap(None, False) == np.inf
+        skillkit.set_limits(loop_time_cap=float("inf"))
+        assert skillkit.loop_cap(None, True) == 300.0
+    finally:
+        skillkit.set_limits(**prev)
+    sc = LoopSchedule({"name": "s", "loop_time_schedule": {"steps": [30, 60, 120], "tol": 0.1}})
+    rows, caps = [], []
+    for v in (1.0, 1.0, 0.5, 0.6, 0.6, 0.6):
+        caps.append(sc.cap)
+        rows.append({"score": {"mean": v}, **sc.record()})
+        sc.after(rows)
+    assert caps == [30, 60, 120, 120, 120, 120] or caps == [30.0, 60.0, 120.0, 120.0, 120.0, 120.0]
+    sc = LoopSchedule({"name": "s", "loop_time_schedule": [30, 60, 120]})
+    rows = []
+    for v in (1.0, 0.5, 0.5):  # a drop holds the cap; no drop raises it again
+        rows.append({"score": {"mean": v}})
+        sc.after(rows)
+    assert sc.caps == [30.0, 60.0, 60.0] and sc.cap == 120.0 and rows[1]["loop_time_raised"] is False
+    for bad in ([], [60, 30], {"steps": [30], "every": 2}):
+        with pytest.raises(StageError):
+            LoopSchedule({"name": "s", "loop_time_schedule": bad})
+    with pytest.raises(StageError):
+        Stages({"runner": {"call": "x.py:f"}, "stages": [{"name": "a", "agents": 2, "duration": 10, "max_loop_time": 60,
+                                                         "loop_time_schedule": [30, 120]}]})
+
+
+def test_worlds_checks():
+    with pytest.raises(StageError):  # worlds need a runner
+        Stages({"scenario": "x.yaml", "stages": [{"name": "a", "agents": 4, "isolated": True, "worlds": 2}]})
+    with pytest.raises(StageError):
+        Stages({"runner": {"call": "x.py:f"}, "stages": [{"name": "a", "agents": 4, "duration": 10, "worlds": 2,
+                                                         "join": {"every_s": 5}}]})
+
+
+def test_merge_records_renames_clashes():
+    a = {"name": "zz_a_then_b", "kind": "composite", "description": "",
+         "definition": {"steps": [{"skill": "stop", "args": {}}, {"skill": "stop", "args": {}}], "params": {}}}
+    b = {"name": "zz_a_then_b", "kind": "composite", "description": "",
+         "definition": {"steps": [{"skill": "stop", "args": {}}], "params": {}}}
+    c = {"name": "zz_top", "kind": "composite", "description": "",
+         "definition": {"steps": [{"skill": "zz_a_then_b", "args": {}}, {"skill": "stop", "args": {}}], "params": {}}}
+    pool: dict = {}
+    try:
+        assert merge_records(pool, [a]) == {"zz_a_then_b": "zz_a_then_b"}
+        assert merge_records(pool, [a]) == {"zz_a_then_b": "zz_a_then_b"}  # the same definition: the same skill
+        names = merge_records(pool, [b, c], tag="w")
+        assert names["zz_a_then_b"] == "zz_a_then_b_w1" and "zz_a_then_b_w1" in skillkit.REGISTRY
+        top = pool[names["zz_top"]]["definition"]["steps"][0]["skill"]
+        assert top == "zz_a_then_b_w1"  # references follow the rename
+    finally:
+        for n in reversed(list(pool)):
+            skillkit.unregister(n, force=True)
+
+
+def _write(p: Path, rows: list) -> None:
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text("".join(json.dumps(r) + "\n" for r in rows))
+
+
+def test_timeline_from_records(tmp_path):
+    t = 1_000_000.0
+    _write(tmp_path / "0_individual" / "generations.jsonl",
+           [{"stage": "individual", "round": 0, "stage_index": 0, "sim_s": 60.0, "wall_t0": t, "wall_t1": t + 10}])
+    _write(tmp_path / "0_individual" / "r000" / "generations.jsonl",
+           [{"window": 0, "t0": 0.0, "t": 30.0, "wall_t0": t, "wall_t1": t + 5, "population": 3, "decisions": 9,
+             "speed": {"requests": 9, "requests_per_s": 1.8, "latency_p50": 0.3}, "joins": []},
+            {"window": 1, "t0": 30.0, "t": 60.0, "wall_t0": t + 5, "wall_t1": t + 8, "population": 3,
+             "speed": {"requests": 6}, "joins": []}])
+    _write(tmp_path / "1_group" / "generations.jsonl",  # a round without window records: one row
+           [{"stage": "group", "round": 0, "stage_index": 1, "sim_s": 40.0, "wall_t0": t + 12, "wall_t1": t + 16,
+             "members": 4, "join_times": [10.0], "speed": {"requests": 20}}])
+    tl = write_timeline(tmp_path)
+    w = tl["windows"]
+    assert [x["stage"] for x in w] == ["individual", "individual", "group"]
+    assert [x["wall_start"] for x in w] == [0.0, 5.0, 12.0] and [x["sim_start"] for x in w] == [0.0, 30.0, 60.0]
+    assert w[0]["speed"] == 6.0 and w[1]["speed"] == 10.0 and w[2]["speed"] == 10.0 and w[0]["calls"] == 9
+    assert tl["joins"] == [{"stage": "group", "stage_index": 1, "round": 0, "world": None, "robot": None, "sim": 70.0,
+                            "wall": None}]
+    assert [s["stage"] for s in tl["stages"]] == ["individual", "group"]
+    assert (tmp_path / "timeline.csv").read_text().splitlines()[0].startswith("stage,stage_index,round,world,window")
+    assert timeline(tmp_path)["windows"] == w
+
+
+RUNNER_ARGS = ["--controller", "primitive", "--alone", "--seeds", "40", "--clusters", "2", "--half-size", "5.4",
+               "--lifespan", "300", "--regrow", "0.12", "--window", "30", "--heartbeat", "30", "--replace",
+               "--latency", "fixed:2", "--p-summarize", "0.3", "--p-chain", "0.3"]
+
+
+@pytest.mark.slow
+def test_worlds_and_timeline_with_the_mock_model(tmp_path, monkeypatch):
+    """An individual stage in two worlds of their own (per-world clocks), then a group joined one at a time; the same
+    world seeds give the same worlds when run alone; one timeline holds every window and join."""
+    spec = {"seed": 1, "runner": {"call": f"{EXAMPLES / 'continuous.py'}:stage_round", "args": RUNNER_ARGS},
+            "stages": [{"name": "individual", "agents": 4, "isolated": True, "duration": 60, "max_rounds": 1,
+                        "worlds": 2, "loop_time_schedule": [30, 60]},
+                       {"name": "group", "agents": 3, "allowed": ["environment", "social"], "duration": 90,
+                        "max_rounds": 1, "join": {"start": 1, "every_s": 30}}]}
+    import os
+
+    root = str(Path(__file__).resolve().parents[1])  # the runs in subprocesses import this murmind
+    monkeypatch.setenv("PYTHONPATH", root + os.pathsep + os.environ.get("PYTHONPATH", ""))
+    r = Stages(spec, out=tmp_path, device="cpu").run()
+    ind = r["stages"][0]
+    assert ind["worlds"] == 2 and ind["loop_time_caps"] == [30.0] and ind["speed"]["requests"] > 0
+    row = json.loads((tmp_path / "0_individual" / "generations.jsonl").read_text().splitlines()[0])
+    assert row["clock"] == "per_world" and len(row["worlds"]) == 2 and row["world_speed"] > 0
+    assert json.loads((tmp_path / "0_individual" / "r000" / "w00" / "stage.json").read_text())["loop_time_cap"] == 30.0
+    # world 1 alone, with its seed, gives the same deliveries
+    import subprocess
+    import sys
+
+    w1 = tmp_path / "0_individual" / "r000" / "w01"
+    alone = tmp_path / "alone"
+    subprocess.run([sys.executable, str(EXAMPLES / "continuous.py"), *RUNNER_ARGS, "--n", "2", "--seed",
+                    str(json.loads(json.dumps(row["worlds"][1]["seed"]))), "--hours", repr(60 / 3600.0), "--device", "cpu",
+                    "--out", str(alone), "--stage", str(w1 / "stage.json"), "--checkpoint-every", "0"],
+                   check=True, capture_output=True)
+    assert (alone / "deliveries.jsonl").read_text() == (w1 / "deliveries.jsonl").read_text()
+    tl = write_timeline(tmp_path)
+    worlds = {x["world"] for x in tl["windows"] if x["stage"] == "individual"}
+    assert worlds == {0, 1} and all(x["speed"] and x["speed"] > 0 for x in tl["windows"])
+    grp = [x for x in tl["windows"] if x["stage"] == "group"]
+    assert len(grp) == 3 and grp[0]["sim_start"] == 60.0 and min(x["wall_start"] for x in grp) >= \
+        max(x["wall_end"] for x in tl["windows"] if x["stage"] == "individual")
+    assert [j["robot"] for j in tl["joins"]] == [1, 2] and [j["sim"] for j in tl["joins"]] == [90.0, 120.0]

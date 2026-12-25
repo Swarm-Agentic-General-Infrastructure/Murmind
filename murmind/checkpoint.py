@@ -546,7 +546,7 @@ class _Tickets:
         for t in self.rows:
             d = {"request": asdict(t.request), "done": t.done, "text": t.text, "output_tokens": t.output_tokens,
                  "latency": t.latency, "finish_time": t.finish_time, "source": t.source}
-            for k in ("bound", "wall_latency", "logprobs"):  # fast mode: least latency, the server's wall time
+            for k in ("bound", "wall_latency", "logprobs", "cached_tokens"):  # fast mode: least latency, the server's wall time
                 if getattr(t, k, None) is not None:
                     d[k] = getattr(t, k)
             out.append(d)
@@ -561,7 +561,7 @@ class _Tickets:
             t = Ticket(Request(**d["request"]))
             t.done, t.text, t.output_tokens = d["done"], d["text"], d["output_tokens"]
             t.latency, t.finish_time, t.source = d["latency"], d["finish_time"], d["source"]
-            for k in ("bound", "wall_latency", "logprobs"):
+            for k in ("bound", "wall_latency", "logprobs", "cached_tokens"):
                 if k in d:
                     setattr(t, k, d[k])
             out.append(t)

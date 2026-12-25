@@ -33,7 +33,8 @@ toward_carrier, follow and spread.
     python examples/skill_evolution/continuous.py --urls $(cat urls.txt) --model Qwen/Qwen3-8B --control --out runs/ctl
 
 Outputs in --out: generations.jsonl (one line per window: deliveries, population, births, deaths,
-lineage generations, decisions, library frequencies, skills that spread, appeared or died out),
+lineage generations, decisions, library frequencies, skills that spread, appeared or died out, the
+speed numbers of murmind.speed under "speed", wall_t0 / wall_t1, t0 / t and the joins of the window),
 skills.jsonl (the skill tree), births.jsonl (child, parent, time, generation), deliveries.jsonl (time,
 robot, seeds), run.json, summary.json, decisions_w<k>.jsonl.gz every --keep-logs windows,
 checkpoint.mckpt every --checkpoint-every wall seconds (--resume continues from it) and with
@@ -287,6 +288,9 @@ def main(argv=None) -> None:
     ap.add_argument("--routing", choices=["least_busy", "sticky"], default="least_busy",
                     help="sticky: each robot's requests go to the same server, which keeps its prompt prefix cached")
     ap.add_argument("--heartbeat", type=float, default=60.0)
+    ap.add_argument("--server-rps", type=float, default=None,
+                    help="measured requests per second one server answers (murmind loadtest), for the speed numbers' "
+                         "robots_per_server_realtime (default: the observed rate, a lower bound)")
     ap.add_argument("--max-skills", type=int, default=8)
     ap.add_argument("--p-summarize", type=float, default=0.5)
     ap.add_argument("--p-chain", type=float, default=0.5)
@@ -519,6 +523,12 @@ def main(argv=None) -> None:
             libs._tree.write(json.dumps(r, default=str) + "\n")
         libs._tree.flush()
 
+    from murmind.speed import SpeedMeter
+
+    demo.meter = SpeedMeter(backend, server_rps=a.server_rps)
+    demo.label = stage["label"] if stage is not None else {}
+    demo.robot_s = getattr(demo, "robot_s", 0.0)
+    t_sim0 = w.time
     tps = w.ticks_per_skill
     every = max(1, int(round(p["decide_every"] * w.cfg.physics_hz / tps))) * tps
     end_t = a.hours * 3600.0
@@ -564,6 +574,8 @@ def main(argv=None) -> None:
                "tradeoff": _tradeoff(demo.trade), "skill_time": skill_time(demo),
                "loops": {"call_share": round(demo.loop_calls / demo.call_rows, 4) if demo.call_rows else 0.0,
                          **loop_cycles(ctrl.cog, None)}}
+    ran = w.time - t_sim0
+    summary["speed"] = demo.meter.total(ran, demo.robot_s / ran if ran > 0 else 0.0, summary["wall_s"])
     (out / "summary.json").write_text(json.dumps(summary, indent=1, default=float))
     if stage is not None:
         write_members(out, w, scene, libs)
@@ -593,7 +605,9 @@ def load_stage(a, libs) -> dict:
     if rules is not None:
         start_phase(libs, PhaseRules(allowed=rules.get("allowed"), forbidden=set(rules.get("forbidden") or []),
                                      keep=rules.get("keep", True), max_loop_time=rules.get("max_loop_time")))
-    return {"present": len(slots), "joins": joins, "skills": recs}
+    if st.get("loop_time_cap") is not None:  # a stage's loop_time_schedule: how long loops run in this round
+        skillkit.set_limits(loop_time_cap=float(st["loop_time_cap"]))
+    return {"present": len(slots), "joins": joins, "skills": recs, "label": st.get("label") or {}}
 
 
 def set_library(libs, k: int, m: dict) -> None:
@@ -637,6 +651,8 @@ def join(m: dict, w, scene, libs, life, demo, a) -> None:
     demo.death[k] = w.time + a.lifespan
     demo.ctrl.memory["site"].pop(k, None)
     demo.joined = getattr(demo, "joined", 0) + 1
+    demo.joins_window = getattr(demo, "joins_window", []) + [{"t": round(float(w.time), 3), "robot": k,
+                                                               "wall": round(time.time(), 3)}]
     if life._log:
         life._log.write(json.dumps({"t": round(w.time, 2), "child": k, "parent": -1, "gen": 0, "join": True}) + "\n")
 
@@ -681,19 +697,69 @@ def write_members(out: Path, w, scene, libs) -> None:
 
 
 def stage_round(stage: dict, round: int, members: list, present: int, joins: list, rules, seed: int, out, device: str,
-                pool: dict, args: list | None = None, urls: list | None = None, python: str | None = None, **_) -> dict:
+                pool: dict, args: list | None = None, urls: list | None = None, python: str | None = None, worlds: int = 1,
+                parallel: int | None = None, loop_time_cap: float | None = None, **_) -> dict:
     """A round of a murmind stages stage run by this script (runner: {call: "continuous.py:stage_round", args: [...]}):
     members[:present] are there from the start, members[present:] join at the times `joins`; `args` are the flags of
     the run (world, model, operators), followed by --urls (`urls`, none: the mock model), --n, --seed, --hours (the
     stage's duration), --device, --out, --stage.
-    Returns the round's row (means over its windows, the last window's libraries and diversity), the members'
-    libraries at the end and the skills they hold."""
-    import subprocess
 
-    from murmind import skillkit
+    worlds > 1 (the stage's `worlds`): the members are split into that many worlds, each a run of this script with its
+    own clock (out/w<k>, seed seed * 1000 + k), `parallel` of them at once (default all). A world steps at full speed
+    until a robot waits for an answer; the worlds share the model servers, so their requests are batched together.
+    Every world runs the stage's duration in its own simulated time.
+
+    Returns the round's row (means over its windows, the last window's libraries and diversity; with worlds, the
+    robots' means over the worlds and one entry per world in "worlds"), the members' libraries at the end and the
+    skills they hold."""
+    import subprocess
 
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
+    worlds = max(1, int(worlds))
+    if worlds > 1 and joins:
+        raise ValueError("worlds > 1: members run in worlds of their own, without joins")
+    parts = [members] if worlds == 1 else [list(x) for x in np.array_split(np.array(members, dtype=object), worlds)
+                                         if len(x)]
+    runs = []
+    for k, part in enumerate(parts):
+        o = out if worlds == 1 else out / f"w{k:02d}"
+        o.mkdir(parents=True, exist_ok=True)
+        here = present if worlds == 1 else len(part)
+        label = {"stage": stage.get("name"), "stage_index": stage.get("index"), "round": round,
+                 **({"world": k} if worlds > 1 else {})}
+        _stage_file(o, part, here, joins if worlds == 1 else [], rules, pool, loop_time_cap, label)
+        s = seed if worlds == 1 else seed * 1000 + k
+        cmd = [python or sys.executable, str(Path(__file__).resolve()), *[str(x) for x in (args or [])],
+               *(["--urls", *[str(u) for u in urls]] if urls else []), "--n", str(len(part)), "--seed", str(s),
+               "--hours", repr(float(stage["duration"]) / 3600.0), "--device", device, "--out", str(o),
+               "--stage", str(o / "stage.json"), "--checkpoint-every", "0"]
+        runs.append((o, cmd, len(part), s))
+    t0 = time.perf_counter()
+    width = len(runs) if parallel is None else max(1, int(parallel))
+    procs: list = []
+    for o, cmd, _, _ in runs:
+        while len([p for p in procs if p.poll() is None]) >= width:
+            time.sleep(0.05)
+        procs.append(subprocess.Popen(cmd, stdout=open(o / "run.out", "w"), stderr=subprocess.STDOUT))
+    for p, (o, cmd, _, _) in zip(procs, runs):
+        if p.wait() != 0:
+            raise subprocess.CalledProcessError(p.returncode, cmd)
+    wall = time.perf_counter() - t0
+    rows, new = [], []
+    for k, (o, _, n, s) in enumerate(runs):
+        row, got = _collect(o, pool, tag=f"r{round}w{k}")
+        rows.append((row, n, s))
+        new += got
+    if worlds == 1:
+        return {"row": rows[0][0], "members": new}
+    return {"row": _merge_rows(rows, float(stage["duration"]), wall, new), "members": new}
+
+
+def _stage_file(o: Path, members: list, present: int, joins: list, rules, pool: dict,
+                loop_time_cap: float | None = None, label: dict | None = None) -> None:
+    """stage.json of one run: the pool records its members hold (dependencies first), its slots and joins, the rules
+    and the run-time cap of loops (a stage's loop_time_schedule)."""
     held = {s for m in members for s in m.get("library") or []}
     need, order = set(), []
 
@@ -715,21 +781,22 @@ def stage_round(stage: dict, round: int, members: list, present: int, joins: lis
                                                  "forbidden": sorted(rules.forbidden), "keep": rules.keep,
                                                  **({"max_loop_time": rules.max_loop_time}
                                                     if getattr(rules, "max_loop_time", None) is not None else {})}}
-    (out / "stage.json").write_text(json.dumps(spec, default=float))
-    hours = float(stage["duration"]) / 3600.0
-    cmd = [python or sys.executable, str(Path(__file__).resolve()), *[str(x) for x in (args or [])],
-           *(["--urls", *[str(u) for u in urls]] if urls else []), "--n", str(len(members)), "--seed", str(seed), "--hours", repr(hours), "--device", device, "--out", str(out),
-           "--stage", str(out / "stage.json"), "--checkpoint-every", "0"]
-    with open(out / "run.out", "w") as f:
-        subprocess.run(cmd, check=True, stdout=f, stderr=subprocess.STDOUT)
-    got = json.loads((out / "members.json").read_text())
-    for r in got["skills"]:
-        if r["name"] not in skillkit.REGISTRY:
-            skillkit.from_dict({"kind": r["kind"], "name": r["name"], "description": r.get("description", ""),
-                                **r["definition"]})
-        pool.setdefault(r["name"], dict(r))
-    rows = [json.loads(x) for x in open(out / "generations.jsonl") if x.strip()]
-    summ = json.loads((out / "summary.json").read_text())
+    if loop_time_cap is not None:
+        spec["loop_time_cap"] = float(loop_time_cap)
+    if label:  # stage, stage_index, round (and world): copied into every window record, for timelines
+        spec["label"] = {k: v for k, v in label.items() if v is not None}
+    (o / "stage.json").write_text(json.dumps(spec, default=float))
+
+
+def _collect(o: Path, pool: dict, tag: str = "w") -> tuple[dict, list]:
+    """The row of one run (means over its windows) and its members; the skills it made join the pool (a definition
+    new to the pool under a name the pool holds is renamed, murmind.stages.merge_records)."""
+    from murmind.stages import merge_records
+
+    got = json.loads((o / "members.json").read_text())
+    names = merge_records(pool, got["skills"], tag=tag)
+    rows = [json.loads(x) for x in open(o / "generations.jsonl") if x.strip()]
+    summ = json.loads((o / "summary.json").read_text())
 
     def mean(k, rs=rows):
         v = [r[k] for r in rs if r.get(k) is not None]
@@ -744,9 +811,56 @@ def stage_round(stage: dict, round: int, members: list, present: int, joins: lis
            "loop_call_share": mean("loop_call_share", half), "loop_cycles": mean("loop_cycles", half),
            "kept_social": last.get("kept_social"), "learned_call_share": mean("learned_call_share", half),
            "library": last.get("library"), "diversity": last.get("diversity"),
-           "score": {"mean": mean("per_robot_per_min", half)}, "wall_s": summ.get("wall_s")}
-    new = [{"library": m["library"], "alleles": m["alleles"], "score": float(m["delivered"])} for m in got["members"]]
-    return {"row": row, "members": new}
+           "score": {"mean": mean("per_robot_per_min", half)}, "wall_s": summ.get("wall_s"),
+           **({"speed": summ["speed"]} if "speed" in summ else {})}
+    new = [{"library": [names.get(s, s) for s in m["library"]],
+            "alleles": {names.get(g, g): v for g, v in (m.get("alleles") or {}).items()}, "score": float(m["delivered"])}
+           for m in got["members"]]
+    return row, new
+
+
+def _merge_rows(rows: list, duration: float, wall: float, members: list) -> dict:
+    """The row of a round run in worlds of their own: robot-weighted means of the worlds' numbers, deliveries summed,
+    diversity over all members, the worlds' simulated seconds per wall second summed (world_speed, robot_speed), and
+    one entry per world."""
+    from murmind.skilllearn.diversity import diversity
+
+    n = sum(k for _, k, _ in rows)
+
+    def wmean(key, sub=None):
+        v = [((r.get(key) or {}).get(sub) if sub else r.get(key), k) for r, k, _ in rows]
+        v = [(x, k) for x, k in v if x is not None]
+        return round(float(sum(x * k for x, k in v) / sum(k for _, k in v)), 4) if v else None
+
+    out = {"clock": "per_world", "windows": sum(r["windows"] for r, _, _ in rows),
+           "delivered": sum(r["delivered"] for r, _, _ in rows)}
+    for key in ("per_robot_per_min", "second_half", "calls_per_min", "call_interval_s", "realtime_factor", "bad_share",
+                "loop_call_share", "loop_cycles", "learned_call_share"):
+        out[key] = wmean(key)
+    out["kept_social"] = max((r.get("kept_social") or 0 for r, _, _ in rows), default=0)
+    out["diversity"] = diversity([m["library"] for m in members])
+    out["library"] = {"mean_size": round(float(np.mean([len(m["library"]) for m in members])), 3) if members else 0.0}
+    out["score"] = {"mean": wmean("score", "mean")}
+    out["wall_s"] = round(wall, 2)
+    out["world_speed"] = round(len(rows) * duration / wall, 3) if wall > 0 else None  # world-seconds per wall second
+    out["robot_speed"] = round(n * duration / wall, 3) if wall > 0 else None  # robot-seconds per wall second
+    sp = [r.get("speed") or {} for r, _, _ in rows]
+    req = [x.get("requests") for x in sp if x.get("requests") is not None]
+    if req:
+        from murmind.speed import speed_numbers
+
+        out["speed"] = speed_numbers(sim_s=duration, wall_s=wall, decisions=sum(req), robots=n,
+                                     servers=max((x.get("servers") or 1) for x in sp),
+                                     server_rps=next((x.get("server_rps_given") for x in sp
+                                                      if x.get("server_rps_given") is not None), None),
+                                     prompt_tokens=sum(x.get("prompt_tokens") or 0 for x in sp),
+                                     cached_tokens=sum(x.get("cached_tokens") or 0 for x in sp)
+                                     if any(x.get("cached_tokens") is not None for x in sp) else None)
+    out["worlds"] = [{"world": k, "robots": m, "seed": s, "sim_s": duration, "wall_s": r.get("wall_s"),
+                      "delivered": r["delivered"], "per_robot_per_min": r["per_robot_per_min"],
+                      "call_interval_s": r["call_interval_s"], "realtime_factor": r["realtime_factor"]}
+                     for k, (r, m, s) in enumerate(rows)]
+    return out
 
 
 def _from(r: dict) -> list:
@@ -945,7 +1059,12 @@ def window_end(a, w, scene, ctrl, libs, life, log, demo, backend, out, wall) -> 
                       calls_per_min=round(60.0 * dlt["decisions"] / max(n_alive, 1) / span, 4) if span > 0 else None,
                       call_interval_s=round(span * n_alive / dlt["decisions"], 3) if dlt["decisions"] else None,
                       realtime_factor=round(span / wall, 3) if wall > 0 else None,
+                      speed=demo.meter.window(span, n_alive, wall),
+                      t0=round(demo.t_window, 3), wall_t0=round(time.time() - wall, 3), wall_t1=round(time.time(), 3),
+                      joins=getattr(demo, "joins_window", []), **getattr(demo, "label", {}),
                       **(stage_measures(libs, alive) if a.stage else {}))
+    demo.robot_s += n_alive * span
+    demo.joins_window = []
     demo.trade.append({k: row[k] for k in ("per_robot_per_min", "calls_per_min", "call_interval_s", "realtime_factor",
                                            "loop_call_share", "loop_cycles")}
                       | {"bad_share": row.get("bad_share"),
@@ -954,7 +1073,8 @@ def window_end(a, w, scene, ctrl, libs, life, log, demo, backend, out, wall) -> 
                       "gen": row["lineage"]["mean"], "decisions": dlt["decisions"], "idle": row["idle_share"],
                       "learned": row["learned_call_share"], "seeds_left": len(demo.pile), "invalid": dlt["invalid"],
                       "http": dlt["http"], "lib": row["library"]["mean_size"], "distinct": row["library"]["distinct"],
-                      "top": list(row["library"]["frequency"].items())[:3], "wall_s": round(wall, 1)}), flush=True)
+                      "top": list(row["library"]["frequency"].items())[:3], "wall_s": round(wall, 1),
+                      "rps": row["speed"]["requests_per_s"]}), flush=True)
     demo.window += 1
     demo.t_window = w.time
     demo.delivered_window = 0

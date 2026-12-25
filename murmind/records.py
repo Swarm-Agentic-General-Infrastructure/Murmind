@@ -180,6 +180,8 @@ class DecisionLog:
             r = ticket.request
             row["latency"] = round(float(ticket.latency), 4)
             row["tokens"] = [int(r.prompt_tokens), int(ticket.output_tokens)]
+            if getattr(ticket, "cached_tokens", None) is not None:
+                row["cached_tokens"] = int(ticket.cached_tokens)
             if r.messages is not None:
                 row["messages"] = r.messages
             if r.images:

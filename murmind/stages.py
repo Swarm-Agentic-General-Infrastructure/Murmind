@@ -25,6 +25,11 @@ A stage file names a scenario (with `libraries` and model-controlled agents) and
                                        # min_length, max_length, length); never below an earlier stage's
         max_loop_time: 120             # simulated seconds a loop runs at most in this stage (skillkit.MAX_LOOP_TIME)
         selection: {type: tournament, k: 2, lexicographic: 0.1}   # with evolve: select
+        loop_time_schedule: {steps: [30, 60, 120, 300], key: score.mean, tol: 0.0}
+                                       # how long loops run: from 30 s, one step up after each round whose key did not
+                                       # drop by more than tol (relative); each round row has loop_time_cap
+        worlds: 5                      # runner stages: the members split into worlds with clocks of their own
+        parallel: 5                    # worlds run at once (default all)
       - name: group_20
         agents: 20
         join: {every_s: 10}            # from the individual pool by default; sample: copy takes the previous stage's
@@ -50,6 +55,16 @@ first `present` members from the start and one more at each join time, and retur
 [{library, alleles, score}, ...]}; it adds the records of new skills to `pool` and registers them
 (examples/skill_evolution/continuous.py:stage_round runs the continuing foraging world with them).
 
+Worlds (`worlds: K`, a runner stage without join.every_s): each round runs K worlds side by side, each a run of the
+runner with its own members, seed and clock. A world steps at full speed until one of its robots waits for an answer
+that is due; requests of all worlds go to the same servers. The round row has clock: per_world, the robots' means,
+world_speed and robot_speed (simulated world- and robot-seconds per wall second) and one entry per world.
+
+Speed numbers (murmind.speed) are in every round row and stage record as `speed`: seconds_per_call, requests_per_s,
+realtime_factor, latency p50 / p90, tokens per call, prefix_cache_hit_rate (when the servers report it), the stall,
+robots_per_server_realtime and the bound that limited the speed; `server_rps` (file or stage) gives a measured server
+throughput for them.
+
 A bound given as a stage name (call_interval_s: individual) is that stage's last value. Each stage also reports its
 trade-off: calls_per_min, call_interval_s (simulated seconds per model call, T_call), realtime_factor, bad_share,
 score, effective_genotypes, and its loops: loop_call_share (decisions whose skill runs a loop) and loop_cycles
@@ -58,6 +73,11 @@ score, effective_genotypes, and its loops: loop_call_share (decisions whose skil
 
     murmind stages <file> --out runs/staged [--set key=value ...] [--device cpu]
     murmind stages <file> --grid-file sweep.yaml --out runs/sweep            # one row per run and stage
+    murmind stages timeline runs/staged      # timeline.csv / timeline.json: every window on one wall clock
+
+Timeline records: every round row has wall_t0 / wall_t1 (epoch seconds), sim_s, stage_index and join_times; a
+runner's window records (continuous.py) carry wall_t0 / wall_t1, t0 / t (simulated), the joins of the window
+({t, robot, wall}), the speed numbers (murmind.speed) and the stage, stage_index, round (and world) they belong to.
 """
 
 from __future__ import annotations
@@ -194,6 +214,15 @@ class Stages:
             if not s.get("isolated") and j.get("sample", "diverse") != "copy" and j.get("from") is None \
                     and not any(x.get("isolated") for x in self.spec["stages"][:i]) and s.get("inherit") is None and i > 0:
                 raise StageError(f"stage {s['name']}: no isolated stage before it to take newcomers from (join.from)")
+        for s in self.spec["stages"]:
+            w = s.get("worlds", 1)
+            if not isinstance(w, int) or isinstance(w, bool) or w < 1:
+                raise StageError(f"stage {s['name']}: worlds must be a positive integer")
+            if w > 1 and not (self.spec.get("runner") or s.get("runner")):
+                raise StageError(f"stage {s['name']}: worlds > 1 needs a runner (each world is a run of its own)")
+            if w > 1 and float((s.get("join") or {}).get("every_s", 0.0)) > 0:
+                raise StageError(f"stage {s['name']}: worlds > 1 runs every member from the start (no join.every_s)")
+            _schedule(s)
         # a group phase leaves its members' skills room to grow: its bounds are not below an earlier stage's
         for key in ("max_blocks", "max_length", "max_alts", "max_conds", "max_repeat", "max_depth"):
             top = None
@@ -253,12 +282,11 @@ class Stages:
     def run_stage(self, k: int) -> dict:
         """Stage k (see the module text); a stage's max_loop_time holds while it runs."""
         mlt = self.spec["stages"][k].get("max_loop_time")
-        prev = skillkit.set_limits(max_loop_time=mlt) if mlt is not None else None
+        prev = skillkit.set_limits(max_loop_time=mlt)
         try:
             return self._run_stage(k)
         finally:
-            if prev is not None:
-                skillkit.set_limits(**prev)
+            skillkit.set_limits(**prev)
 
     def _members(self, k: int, st: dict) -> tuple[list[dict], int]:
         """The members of stage k at its start (carried ones first, then newcomers), and how many are there at t=0."""
@@ -400,7 +428,11 @@ class Stages:
         shared = {"libraries": libs, "backends": self.backends, "seed": self.seed}
         rows, t0, sim, end = [], time.perf_counter(), 0.0, None
         groups = _as_list(st.get("until"))
+        sched = LoopSchedule(st)
+        meter = None
         for rnd in range(int(st.get("max_rounds", 10))):
+            if sched.on:
+                skillkit.set_limits(loop_time_cap=sched.cap)
             joins = [every * (i + 1) for i in range(queue) if every * (i + 1) < sc.spec.duration] if every > 0 else []
             if every <= 0:
                 queue = 0  # no interval: everyone is there from the start
@@ -408,7 +440,7 @@ class Stages:
             shared["generation"] = rnd
             task = ScenarioTask(sc, (), out=(o / f"r{rnd:03d}") if o is not None and st.get("keep_rounds") else None,
                                 shared=shared)
-            tr = time.perf_counter()
+            tr, w0 = time.perf_counter(), time.time()
             r = bench.run(task, {}, seed=self.seed * 100000 + k * 1000 + rnd, device=self.device,
                           sample_every=sc.spec.metrics.every)
             queue -= len(joins)
@@ -419,12 +451,21 @@ class Stages:
             if run.decision_log is not None and run.decision_log.rows is not None:
                 libs.observe(run.decision_log.rows)
             sim += sc.spec.duration
+            wall_r = time.perf_counter() - tr
             live = np.asarray(slots)[alive[slots]]
+            if meter is None and self.backends:
+                from murmind.speed import SpeedMeter
+
+                meter = SpeedMeter(list(self.backends.values()), server_rps=self._server_rps(st), zero=True)
+            speed = {"speed": meter.window(sc.spec.duration, len(live), wall_r)} if meter is not None else {}
             row = libs.record(alive=alive, metric=r["result"], stage=name, round=rnd, decisions=stats.get("decisions"),
                               score={"mean": round(float(scores[live].mean()), 4) if len(live) else 0.0},
                               wall_s=round(time.perf_counter() - tr, 2),
-                              **self._measures(libs, alive, run, sc, slots, time.perf_counter() - tr))
+                              **self._measures(libs, alive, run, sc, slots, time.perf_counter() - tr), **speed,
+                              **sched.record(), stage_index=k, wall_t0=round(w0, 3), wall_t1=round(time.time(), 3),
+                              sim_s=sc.spec.duration, **({"join_times": [float(t) for t in joins]} if joins else {}))
             rows.append({**r["result"], **{kk: v for kk, v in row.items() if kk != "metric"}})
+            sched.after(rows)
             if self.verbose:
                 print(json.dumps({"stage": name, "round": rnd, **r["result"], "call_interval_s": row["call_interval_s"],
                                   "kept_social": row["kept_social"], "bad_share": row["bad_share"]}), flush=True)
@@ -451,7 +492,7 @@ class Stages:
         self.pool.update(libs.pool)
         rec = {"stage": name, "index": k, "agents": st["agents"], "rounds": len(rows), "end": end,
                "wall_s": round(time.perf_counter() - t0, 2), "sim_s": sim, "members": members, "rules": rules,
-               "last": rows[-1] if rows else None, **self._totals(rows, sim, time.perf_counter() - t0)}
+               "last": rows[-1] if rows else None, **self._totals(rows, sim, time.perf_counter() - t0), **sched.summary()}
         ft = st.get("finetune")
         if ft is not None:
             fn = _call(ft, self.base)
@@ -489,23 +530,33 @@ class Stages:
         rules = self._rules(st)
         rows, t0, sim, end = [], time.perf_counter(), 0.0, None
         groups = _as_list(st.get("until"))
+        sched = LoopSchedule(st)
+        worlds = int(st.get("worlds", 1))
+        extra = {"worlds": worlds, **({"parallel": int(st["parallel"])} if st.get("parallel") is not None else {})} \
+            if worlds > 1 else {}
         for rnd in range(int(st.get("max_rounds", 10))):
+            if sched.on:
+                extra["loop_time_cap"] = sched.cap
             if every <= 0:
                 queue = 0  # no interval: everyone is there from the start
             joins = [every * (i + 1) for i in range(queue) if every * (i + 1) < dur] if every > 0 else []
             here = len(members) - queue
             took = members[: here + len(joins)]
-            res = fn(stage={**st, "duration": dur}, round=rnd, members=took, present=here, joins=joins, rules=rules,
+            w0 = time.time()
+            res = fn(stage={**st, "duration": dur, "index": k}, round=rnd, members=took, present=here, joins=joins, rules=rules,
                      seed=self.seed * 100000 + k * 1000 + rnd, out=(o / f"r{rnd:03d}") if o is not None else None,
-                     device=self.device, pool=self.pool, **opts)
+                     device=self.device, pool=self.pool, **opts, **extra)
             queue -= len(joins)
             for m, got in zip(took, res["members"]):
                 m["library"] = list(got.get("library") or [])
                 m["alleles"] = copy.deepcopy(got.get("alleles") or {})
                 m["score"] = 0.5 * m.get("score", 0.0) + float(got.get("score", 0.0))
             sim += dur
-            row = {"stage": name, "round": rnd, "members": len(took), **res["row"]}
+            row = {"stage": name, "round": rnd, "members": len(took), **res["row"], **sched.record(),
+                   "stage_index": k, "wall_t0": round(w0, 3), "wall_t1": round(time.time(), 3), "sim_s": dur,
+                   **({"join_times": [float(t) for t in joins]} if joins else {})}
             rows.append(row)
+            sched.after(rows)
             if o is not None:
                 o.mkdir(parents=True, exist_ok=True)
                 with open(o / "generations.jsonl", "a") as f:
@@ -527,7 +578,8 @@ class Stages:
             m.setdefault("origin", f"{name}:{i}")
         rec = {"stage": name, "index": k, "agents": st["agents"], "rounds": len(rows), "end": end,
                "wall_s": round(time.perf_counter() - t0, 2), "sim_s": sim, "members": members, "rules": rules,
-               "last": rows[-1] if rows else None, **self._totals(rows, sim, time.perf_counter() - t0)}
+               "last": rows[-1] if rows else None, **self._totals(rows, sim, time.perf_counter() - t0), **sched.summary(),
+               **({"worlds": worlds} if worlds > 1 else {})}
         self.done[name] = rec
         if o is not None:
             o.mkdir(parents=True, exist_ok=True)
@@ -539,6 +591,11 @@ class Stages:
                                                        "forbidden": sorted(rules.forbidden), "keep": rules.keep}
             (o / "stage.json").write_text(json.dumps(out, indent=1, default=_jsonable))
         return rec
+
+    def _server_rps(self, st: dict):
+        """A measured throughput of one server (req/s) for the speed numbers: the stage's or the file's server_rps."""
+        v = st.get("server_rps", self.spec.get("server_rps"))
+        return None if v is None else float(v)
 
     def _ref(self, stage: str, key: str):
         last = (self.done.get(stage) or {}).get("last")
@@ -589,7 +646,11 @@ class Stages:
             return round(float(np.mean(v)), 4) if v else None
 
         last = rows[-1] if rows else {}
-        return {"calls_per_min": mean("calls_per_min"), "call_interval_s": mean("call_interval_s"),
+        from murmind.speed import combine
+
+        speed = combine([r.get("speed") for r in rows])
+        return {**({"speed": speed} if speed else {}),
+                "calls_per_min": mean("calls_per_min"), "call_interval_s": mean("call_interval_s"),
                 "loop_call_share": mean("loop_call_share"), "loop_cycles": mean("loop_cycles"),
                 "realtime_factor": round(sim / wall, 3) if wall > 0 else None, "bad_share": last.get("bad_share"),
                 "score": (last.get("score") or {}).get("mean"),
@@ -612,6 +673,59 @@ class Stages:
         return summary
 
 
+def _schedule(st: dict):
+    """A stage's loop_time_schedule as (steps, key, tol), or None; a list is the steps."""
+    v = st.get("loop_time_schedule")
+    if v is None:
+        return None
+    d = {"steps": v} if isinstance(v, list) else dict(v)
+    steps = d.get("steps")
+    if not isinstance(steps, list) or not steps or any(isinstance(x, bool) or not isinstance(x, (int, float)) or x <= 0
+                                                       for x in steps):
+        raise StageError(f"stage {st.get('name')}: loop_time_schedule.steps must be positive seconds, e.g. [30, 60, 120]")
+    if any(b < a for a, b in zip(steps, steps[1:])):
+        raise StageError(f"stage {st.get('name')}: loop_time_schedule.steps must not decrease")
+    if st.get("max_loop_time") is not None and steps[-1] > st["max_loop_time"]:
+        raise StageError(f"stage {st.get('name')}: loop_time_schedule goes above the stage's max_loop_time")
+    unknown = set(d) - {"steps", "key", "tol"}
+    if unknown:
+        raise StageError(f"stage {st.get('name')}: loop_time_schedule takes steps, key, tol, not {sorted(unknown)}")
+    return [float(x) for x in steps], str(d.get("key", "score.mean")), float(d.get("tol", 0.0))
+
+
+class LoopSchedule:
+    """A stage's loop_time_schedule: the run-time cap of loops (skillkit.LOOP_TIME_CAP) starts at the first step and
+    moves to the next step after a round whose `key` (default score.mean) is not below the round before by more than
+    tol (relative); otherwise it stays. Each round row records the cap it ran with (loop_time_cap)."""
+
+    def __init__(self, st: dict):
+        sc = _schedule(st)
+        self.on = sc is not None
+        self.steps, self.key, self.tol = sc if sc is not None else ([], "", 0.0)
+        self.i, self.caps = 0, []
+
+    @property
+    def cap(self) -> float:
+        return self.steps[self.i]
+
+    def record(self) -> dict:
+        return {"loop_time_cap": self.cap} if self.on else {}
+
+    def after(self, rows: list) -> None:
+        if not self.on:
+            return
+        self.caps.append(self.cap)
+        vals = [_value(r, self.key) for r in rows]
+        now, before = vals[-1], (vals[-2] if len(vals) > 1 else None)
+        raise_ = now is not None and (before is None or now >= before - self.tol * abs(before))
+        rows[-1]["loop_time_raised"] = bool(raise_ and self.i + 1 < len(self.steps))
+        if raise_:
+            self.i = min(self.i + 1, len(self.steps) - 1)
+
+    def summary(self) -> dict:
+        return {"loop_time_caps": self.caps, "loop_time_cap": self.cap} if self.on else {}
+
+
 def _jsonable(o):
     if isinstance(o, (np.integer, np.floating)):
         return o.item()
@@ -620,6 +734,69 @@ def _jsonable(o):
     if isinstance(o, set):
         return sorted(o)
     return str(o)
+
+
+def _refs(kind: str, d: dict) -> list:
+    """The skill names a record's definition runs (blocks and their alternatives, a preset's base, a playbook's uses)."""
+    if kind == "composite":
+        return [o["skill"] for st in d.get("steps", []) for o in [st] + list(st.get("alts") or [])]
+    return [d.get("base")] if kind == "preset" else list(d.get("uses", []))
+
+
+def _renamed(kind: str, d: dict, names: dict) -> dict:
+    d = copy.deepcopy(d)
+    if kind == "composite":
+        for st in d.get("steps", []):
+            for o in [st] + list(st.get("alts") or []):
+                o["skill"] = names.get(o["skill"], o["skill"])
+    elif kind == "preset":
+        d["base"] = names.get(d.get("base"), d.get("base"))
+    elif "uses" in d:
+        d["uses"] = [names.get(x, x) for x in d["uses"]]
+    return d
+
+
+def merge_records(pool: dict, records: list[dict], tag: str = "w") -> dict:
+    """Merge skill records made apart (e.g. in worlds run side by side, each with its own registry) into `pool` and the
+    registry: records in dependency order {name, kind, description, definition}. A record whose definition (its
+    references renamed) is that of a pool skill takes that skill's name; a new definition under a name the pool holds
+    gets the first free name <name>_<tag><k>. Returns {name in the records: name in the pool}."""
+    def key(kind, d):
+        return json.dumps([kind, d], sort_keys=True, default=str)
+
+    have = {key(r["kind"], r["definition"]): n for n, r in pool.items() if "definition" in r and "kind" in r}
+    names: dict = {}
+    for r in records:
+        d = _renamed(r["kind"], r["definition"], names)
+        k = key(r["kind"], d)
+        if k in have:
+            names[r["name"]] = have[k]
+            continue
+        name, i = r["name"], 1
+        while name in pool or (name in skillkit.REGISTRY and not _same(name, k, key)):
+            name, i = f"{r['name']}_{tag}{i}", i + 1
+        rec = {**r, "name": name, "definition": d}
+        if name not in skillkit.REGISTRY:
+            skillkit.from_dict({"kind": r["kind"], "name": name, "description": r.get("description", ""), **d})
+        pool[name] = rec
+        have[k] = name
+        names[r["name"]] = name
+    return names
+
+
+def _same(name: str, k: str, key) -> bool:
+    """A registered skill outside the pool has this definition (key k)."""
+    try:
+        r = skillkit.to_dict(name)
+        if r["kind"] == "composite":
+            d = {"steps": r["steps"], "params": r["params"], **({"loop": r["loop"]} if r.get("loop") is not None else {})}
+        elif r["kind"] == "preset":
+            d = {"base": r["base"], "values": r["values"]}
+        else:
+            return False
+        return key(r["kind"], d) == k
+    except Exception:  # noqa: BLE001  (a base skill or a playbook)
+        return False
 
 
 def _call(spec: dict, base: Path):
@@ -631,9 +808,117 @@ def _call(spec: dict, base: Path):
     return _import(target, "finetune.call", base)
 
 
+# ---- one timeline of a staged run -------------------------------------------------------------------------------
+TIMELINE_KEYS = ("stage", "stage_index", "round", "world", "window", "wall_start", "wall_end", "wall_s", "sim_start",
+                 "sim_end", "sim_s", "speed", "robots", "calls", "requests_per_s", "seconds_per_call", "latency_p50",
+                 "latency_p90", "model_wait_share", "limit", "joins", "per_robot_per_min")
+
+
+def _jsonl(path: Path) -> list[dict]:
+    return [json.loads(x) for x in open(path) if x.strip()] if path.exists() else []
+
+
+def timeline(out: str | Path) -> dict:
+    """One timeline of a `murmind stages` run in `out`: every window of every round of every stage in wall-clock order
+    (a round run by a runner that writes window records with wall_t0 / wall_t1, e.g. continuous.py; otherwise one
+    row per round), with wall seconds since the run started (wall_start, wall_end: one clock across stages and
+    rounds), simulated seconds counted on across rounds (sim_start, sim_end; worlds run side by side share them),
+    speed (simulated seconds per wall second), robots, calls (model requests), requests_per_s, latency p50 / p90,
+    and the joins. Returns {"windows": [...], "joins": [...], "stages": [{stage, stage_index, wall_start, wall_end}]}."""
+    out = Path(out)
+    dirs = sorted((d for d in out.iterdir() if d.is_dir() and d.name.split("_", 1)[0].isdigit()),
+                  key=lambda d: int(d.name.split("_", 1)[0]))
+    wins, joins, sim0 = [], [], 0.0
+    for d in dirs:
+        k, name = int(d.name.split("_", 1)[0]), d.name.split("_", 1)[1]
+        for r in _jsonl(d / "generations.jsonl"):
+            rnd = r.get("round", r.get("generation"))
+            rdir = d / f"r{int(rnd):03d}" if rnd is not None else None
+            parts = sorted(rdir.glob("w*/generations.jsonl")) if rdir is not None and rdir.exists() else []
+            if rdir is not None and (rdir / "generations.jsonl").exists():
+                parts = [rdir / "generations.jsonl"]
+            rows = [(p, x) for p in parts for x in _jsonl(p) if x.get("wall_t0") is not None]
+            dur = float(r.get("sim_s") or 0.0)
+            if rows:
+                for p, x in rows:
+                    sp = x.get("speed") or {}
+                    t1 = float(x.get("t", 0.0))
+                    t0 = float(x.get("t0", t1 - float(sp.get("realtime_factor") or 0.0) * float(sp.get("wall_s") or 0.0)))
+                    wins.append({"stage": name, "stage_index": k, "round": rnd, "world": x.get("world"),
+                                 "window": x.get("window"), "abs0": x["wall_t0"], "abs1": x["wall_t1"],
+                                 "sim_start": sim0 + t0, "sim_end": sim0 + t1, "sim_s": t1 - t0,
+                                 "robots": x.get("population"), "calls": sp.get("requests", x.get("decisions")),
+                                 "requests_per_s": sp.get("requests_per_s"), "seconds_per_call": x.get("call_interval_s"),
+                                 "latency_p50": sp.get("latency_p50"), "latency_p90": sp.get("latency_p90"),
+                                 "model_wait_share": sp.get("model_wait_share"), "limit": sp.get("limit"),
+                                 "joins": len(x.get("joins") or []), "per_robot_per_min": x.get("per_robot_per_min")})
+                    for j in x.get("joins") or []:
+                        joins.append({"stage": name, "stage_index": k, "round": rnd, "world": x.get("world"),
+                                      "robot": j.get("robot"), "sim": sim0 + float(j["t"]), "abs": j.get("wall")})
+            elif r.get("wall_t0") is not None:
+                sp = r.get("speed") or {}
+                wins.append({"stage": name, "stage_index": k, "round": rnd, "world": None, "window": None,
+                             "abs0": r["wall_t0"], "abs1": r["wall_t1"], "sim_start": sim0, "sim_end": sim0 + dur,
+                             "sim_s": dur, "robots": r.get("members"), "calls": sp.get("requests", r.get("decisions")),
+                             "requests_per_s": sp.get("requests_per_s"), "seconds_per_call": r.get("call_interval_s"),
+                             "latency_p50": sp.get("latency_p50"), "latency_p90": sp.get("latency_p90"),
+                             "model_wait_share": sp.get("model_wait_share"), "limit": sp.get("limit"),
+                             "joins": len(r.get("join_times") or []), "per_robot_per_min": r.get("per_robot_per_min")})
+                for t in r.get("join_times") or []:
+                    joins.append({"stage": name, "stage_index": k, "round": rnd, "world": None, "robot": None,
+                                  "sim": sim0 + float(t), "abs": None})
+            sim0 += dur
+    if not wins:
+        return {"windows": [], "joins": [], "stages": []}
+    start = min(w["abs0"] for w in wins)
+    for w in wins:
+        w["wall_start"], w["wall_end"] = round(w.pop("abs0") - start, 3), round(w.pop("abs1") - start, 3)
+        w["wall_s"] = round(w["wall_end"] - w["wall_start"], 3)
+        w["speed"] = round(w["sim_s"] / w["wall_s"], 3) if w["wall_s"] > 0 else None
+        w["sim_start"], w["sim_end"], w["sim_s"] = round(w["sim_start"], 3), round(w["sim_end"], 3), round(w["sim_s"], 3)
+    for j in joins:
+        a = j.pop("abs")
+        j["wall"] = round(a - start, 3) if a is not None else None
+        j["sim"] = round(j["sim"], 3)
+    wins.sort(key=lambda w: (w["wall_start"], w["stage_index"], w["world"] or 0))
+    stages = []
+    for w in wins:
+        if not stages or stages[-1]["stage_index"] != w["stage_index"]:
+            stages.append({"stage": w["stage"], "stage_index": w["stage_index"], "wall_start": w["wall_start"],
+                           "sim_start": w["sim_start"]})
+        stages[-1]["wall_end"], stages[-1]["sim_end"] = w["wall_end"], w["sim_end"]
+    return {"windows": [{k: w.get(k) for k in TIMELINE_KEYS} for w in wins], "joins": joins, "stages": stages}
+
+
+def write_timeline(out: str | Path, csv_path: str | Path | None = None, json_path: str | Path | None = None) -> dict:
+    """timeline(out) as JSON (default <out>/timeline.json) and its windows as CSV (default <out>/timeline.csv)."""
+    import csv
+
+    tl = timeline(out)
+    out = Path(out)
+    Path(json_path or out / "timeline.json").write_text(json.dumps(tl, indent=1))
+    with open(csv_path or out / "timeline.csv", "w", newline="") as f:
+        wr = csv.DictWriter(f, fieldnames=list(TIMELINE_KEYS))
+        wr.writeheader()
+        wr.writerows(tl["windows"])
+    return tl
+
+
 def main(argv=None) -> int:
     import argparse
     import sys
+
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv and argv[0] == "timeline":
+        tp = argparse.ArgumentParser(prog="murmind stages timeline",
+                                     description="one timeline (CSV and JSON) of the windows of a staged run")
+        tp.add_argument("out", help="the --out directory of a murmind stages run")
+        tp.add_argument("--csv", default=None, help="default <out>/timeline.csv")
+        tp.add_argument("--json", default=None, help="default <out>/timeline.json")
+        t = tp.parse_args(argv[1:])
+        tl = write_timeline(t.out, t.csv, t.json)
+        print(json.dumps({"windows": len(tl["windows"]), "joins": len(tl["joins"]), "stages": tl["stages"]}))
+        return 0
 
     from murmind.cli import _pairs
 

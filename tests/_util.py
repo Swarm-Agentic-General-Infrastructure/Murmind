@@ -33,7 +33,8 @@ def run_python(args: list, cwd, timeout: float = 600.0) -> str:
 
 # Keys that hold wall-clock values: left out when two runs are compared.
 WALL_KEYS = {"wall_s", "wall", "realtime_factor", "latency_p50", "latency_p95", "latency_max", "stall_s", "stall",
-             "latencies", "wall_latency", "max_queue", "resumed_from", "time_s", "elapsed"}
+             "latencies", "wall_latency", "max_queue", "resumed_from", "time_s", "elapsed",
+             "speed", "rps", "wall_t0", "wall_t1", "world_speed", "robot_speed"}  # speed: murmind.speed's numbers
 
 
 def strip_wall(x, extra=()):
