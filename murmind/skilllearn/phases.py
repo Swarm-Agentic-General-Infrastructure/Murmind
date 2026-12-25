@@ -24,7 +24,9 @@ A phase (`PhaseRules`) limits what may enter the libraries:
 
 Loops (a gene's whole backbone repeated, skillkit.composite's `loop`): wrap_loop may add only until conditions of
 allowed categories; unwrap_loop takes the loop's conditions away, so each must be of an allowed category and not kept;
-the blocks stay as they are either way. max_loop_time bounds the max_time of new loops and, while the phase is set
+the blocks stay as they are either way. A loop's handlers (add_handler, remove_handler) are content like
+alternatives: a handler may enter or leave only if its skill and its condition are of allowed categories, and the
+handlers a loop brought into the phase are kept. max_loop_time bounds the max_time of new loops and, while the phase is set
 (start_phase), the time cap of every loop (skillkit.MAX_LOOP_TIME).
 
     start_phase(libs, PhaseRules(forbidden={"social"}, allowed={"core", "environment"}))   # individual phase
@@ -77,6 +79,10 @@ def categories_of(defn: dict, depth: int = 0, own: str | None = None) -> set:
             out |= {condition_category(c) for c in list(o.get("when") or []) + list(o.get("unless") or [])}
         out |= {condition_category(c) for c in st.get("until") or []}
     out |= {condition_category(c) for c in (defn.get("loop") or {}).get("until") or []}
+    for h in (defn.get("loop") or {}).get("handle") or []:
+        out |= skill_categories(h["skill"], depth + 1)
+        if h.get("on") != "fail":
+            out.add(condition_category(h["on"]))
     return out
 
 
@@ -261,8 +267,9 @@ class PhaseRules:
             return isinstance(u, list) and all(isinstance(c, str) and self.may(condition_category(c)) for c in u)
         if op == "unwrap_loop":
             u = (defn.get("loop") or {}).get("until") or []
+            hs = (defn.get("loop") or {}).get("handle") or []
             return all(self.may(condition_category(c)) and not (self.keep and c in self.frozen.get(LOOP_KEY, ()))
-                       for c in u)
+                       for c in u) and all(self.permits(defn, {"op": "remove_handler", "index": k}) for k in range(len(hs)))
         if op in ("add_cond", "remove_cond"):
             c = e.get("cond")
             if not isinstance(c, str) or not self.may(condition_category(c)):
@@ -270,6 +277,19 @@ class PhaseRules:
             if op == "remove_cond" and self.keep and blk is not None and c in self.frozen.get(_key(blk), ()):
                 return False
             return True
+        if op in ("add_handler", "remove_handler"):
+            if op == "add_handler":
+                h = e
+            else:
+                hs = (defn.get("loop") or {}).get("handle") or []
+                k = e.get("index")
+                if not isinstance(k, int) or not 0 <= k < len(hs):
+                    return False
+                h = hs[k]
+                if self.keep and handler_key(h) in self.frozen.get(HANDLE_KEY, ()):
+                    return False
+            on = h.get("on")
+            return ok(h.get("skill")) and isinstance(on, str) and (on == "fail" or self.may(condition_category(on)))
         if op == "set_arg" and blk is not None:
             k = e.get("alt", 0)
             tgt = blk if not k else ((blk.get("alts") or [None] * k)[k - 1] or {})
@@ -278,6 +298,11 @@ class PhaseRules:
 
 
 LOOP_KEY = "loop"  # PhaseRules.frozen: the until conditions of the loops brought into the phase
+HANDLE_KEY = "handle"  # PhaseRules.frozen: the handlers of the loops brought into the phase
+
+
+def handler_key(h: dict) -> str:
+    return f"{h.get('on')}|{h.get('skill')}"
 
 
 def _key(block: dict) -> str:
@@ -305,6 +330,7 @@ def start_phase(libs, rules: PhaseRules | None) -> PhaseRules | None:
             for b in d["steps"]:
                 frozen.setdefault(_key(b), set()).update(_conds(b))
             frozen.setdefault(LOOP_KEY, set()).update((d.get("loop") or {}).get("until") or [])
+            frozen.setdefault(HANDLE_KEY, set()).update(handler_key(h) for h in (d.get("loop") or {}).get("handle") or [])
         rules.frozen = {k: sorted(v) for k, v in frozen.items() if v}
     old = getattr(libs, "rules", None)
     if rules is not None and old is not None:  # bounds the phase leaves open stay those of the libraries

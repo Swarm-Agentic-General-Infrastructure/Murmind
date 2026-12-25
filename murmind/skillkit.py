@@ -293,16 +293,23 @@ def loop_cap(max_time: float | None, unbounded: bool) -> float:
     return min(MAX_LOOP_TIME, LOOP_TIME_CAP) if unbounded else math.inf
 
 
-LOOP_KEYS = {"repeat": INF, "until": [], "max_time": None}
+LOOP_KEYS = {"repeat": INF, "until": [], "max_time": None, "handle": []}
+MAX_HANDLERS = 4  # handlers of a loop
 
 
 def loop_dict(loop) -> dict | None:
-    """A composite's loop in its full form {"repeat", "until", "max_time"} (None: no loop)."""
+    """A composite's loop in its full form {"repeat", "until", "max_time", "handle"} (None: no loop)."""
     if loop is None:
         return None
     if not isinstance(loop, dict) or set(loop) - set(LOOP_KEYS):
-        raise SkillError(f"a loop is {{repeat, until, max_time}}, got {loop!r}")
-    return {"repeat": loop.get("repeat", INF), "until": list(loop.get("until") or []), "max_time": loop.get("max_time")}
+        raise SkillError(f"a loop is {{repeat, until, max_time, handle}}, got {loop!r}")
+    return {"repeat": loop.get("repeat", INF), "until": list(loop.get("until") or []), "max_time": loop.get("max_time"),
+            "handle": [dict(h) for h in loop.get("handle") or []]}
+
+
+def handler_skills(loop: dict | None) -> list[str]:
+    """The skills a loop's handlers run."""
+    return [h["skill"] for h in (loop or {}).get("handle") or [] if isinstance(h, dict) and "skill" in h]
 
 
 def loop_short(loop: dict | None) -> dict | None:
@@ -323,7 +330,7 @@ class Composite:
     description: str = ""
     tool: str | None = None
     meta: dict = field(default_factory=dict)
-    loop: dict | None = None  # the whole body repeated: {"repeat", "until", "max_time"} (see composite)
+    loop: dict | None = None  # the whole body repeated: {"repeat", "until", "max_time", "handle"} (see composite)
     kind = "composite"
 
 
@@ -440,7 +447,9 @@ def composite(name: str, steps: list[Step | dict], params: dict | None = None, d
     loop: the whole sequence runs again and again as one cycle, {"repeat": "inf" (default) | n | "$param", "until":
     [conditions as a block's until, checked at the start and while it runs], "max_time": simulated seconds, after which
     it stops and wakes the controller}. An unbounded loop needs an until condition or max_time, and MAX_LOOP_TIME
-    bounds it in any case. A failed cycle fails the composite (a block's on_fail decides otherwise)."""
+    bounds it in any case. A failed cycle fails the composite (a block's on_fail decides otherwise). "handle": [{"on":
+    condition | "fail", "skill", "args"}] (at most MAX_HANDLERS) runs a skill when the condition holds or a block
+    fails, and the cycle goes on (murmind.genes)."""
     st = [s if isinstance(s, Step) else Step(**s) for s in steps]
     for s in st:
         assert s.on_timeout in ("wake", "next"), f"on_timeout must be 'wake' or 'next', got {s.on_timeout!r}"
@@ -454,7 +463,7 @@ def composite(name: str, steps: list[Step | dict], params: dict | None = None, d
         check_blocks(st, ps)
         if lp is not None:
             check_loop(lp, ps)
-    _check_nesting(name, st)
+    _check_nesting(name, st + [Step(k) for k in handler_skills(lp)])
     c = Composite(name, st, ps, description, name if tool is True else (tool or None), dict(meta or {}),
                   loop_short(lp))
     _add(c)
@@ -496,7 +505,7 @@ def dependents(name: str) -> list[str]:
         grew = False
         for c in REGISTRY.values():
             if isinstance(c, Composite) and c.name not in out and c.name != name \
-                    and any(k in keys for st in c.steps for k in st.skills()):
+                    and any(k in keys for k in [k for st in c.steps for k in st.skills()] + handler_skills(c.loop)):
                 out.append(c.name)
                 keys |= {c.name} | ({c.tool} if c.tool else set())
                 grew = True
