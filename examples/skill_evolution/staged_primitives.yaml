@@ -7,6 +7,14 @@
 #    hold them, decay 0.97, at least 10 calls) and forgotten when worse.
 # 2. group stages: the robots see each other (social primitives), transfer by value; new skills and edits must bring
 #    environment or social content, the core blocks each robot brought stay.
+#    Handling instead of ending (off here): loops learned alone end when the group brings new situations (crowding, a
+#    seed taken by another robot), and each end wakes the model. With the flags below a group stage turns such ends into
+#    handlers of the loop: the condition, or the failed block, runs an environment or social skill and the loop goes on.
+#      --p-handle 0.2        Handle: the end a robot's lineage saw most often becomes a handler, running the skill the
+#                            model chose most often right after it
+#      --handle-ratio 3      Edit (--p-edit): odds 3 to 1 of a handler over a new until condition on a loop
+#      --max-handlers 2      handlers per loop
+#      --loop-ends           loop ends by cause in every record (on with the two above): abort, time_cap, handled, cut
 # The numbers are small defaults for the mock model.
 seed: 0
 # every group stage trains for a number of rounds that grows with the group: 4 + 3 per doubling over the first group
@@ -36,6 +44,7 @@ stages:
     join: {from: individual, sample: diverse, start: 2, every_s: 60}
     runner: {args: [--social, --transfer, periodic, --transfer-pick, value, --transfer-accept, value,
                     --create-needs, environment, social, --p-edit, 0.1]}
+    # runner: {args: [..., --p-edit, 0.1, --p-handle, 0.2, --handle-ratio, 3, --max-handlers, 2]}
   - name: group_6
     agents: 6
     allowed: [environment, social]

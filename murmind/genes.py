@@ -30,6 +30,17 @@ until condition or max_time, and stops and wakes the controller when its time ca
 skillkit.MAX_LOOP_TIME, which is also the cap of an unbounded loop without max_time. Cycles that take no
 time end at the interpreter's bound (MAX_ADVANCE).
 
+Handlers: a loop may also carry `handle`, [{"on": c | "fail", "skill", "args"}], in order. A handler on a condition
+c runs its skill as soon as c holds while the loop runs (before the loop's and its blocks' until conditions are
+looked at), then the block it interrupted starts again. A handler on "fail" runs when a block of the cycle fails
+(after its alternatives), then the cycle starts over from its first block. Either way the loop goes on instead of
+ending. A handler runs once per occurrence: again only after its condition has stopped holding or a block of the
+loop has ended done. When a condition's handler ended done, the occurrence is handled: until conditions on that same
+condition (the loop's and its blocks') do not fire while it lasts. When it failed, they fire as before, so a situation
+the handler could not change ends the loop as it would without one. While a handler runs, the loop's until conditions
+wait; its time cap does not. A skill that cannot run when its turn comes (not offered now) fails its block when a
+handler on "fail" is ready or a handler runs (without one it stops the gene as an invalid call).
+
 A composite without any of these fields runs as before (skillkit.expand_calls), unchanged. One that uses
 them (directly or through the genes it references) is structured and runs in the block interpreter
 (murmind.cognition).
@@ -47,6 +58,7 @@ from murmind.conditions import PREDICATES, parse_cond, parse_until
 from murmind.skillkit import ON_FAIL, Composite, SkillError, Step
 
 ALT_KEYS = {"skill", "args", "when", "unless"}
+HANDLER_KEYS = {"on", "skill", "args"}
 
 
 def check_blocks(steps: list[Step], params: dict) -> None:
@@ -101,6 +113,22 @@ def check_loop(loop: dict, params: dict) -> None:
     _check_max_time(lp["max_time"], "loop")
     if lp["repeat"] == skillkit.INF and not lp["until"] and lp["max_time"] is None:
         raise SkillError("loop: a loop without a count needs an until condition or max_time")
+    hs = lp["handle"]
+    if len(hs) > skillkit.MAX_HANDLERS:
+        raise SkillError(f"loop: at most {skillkit.MAX_HANDLERS} handlers")
+    seen = set()
+    for h in hs:
+        if not isinstance(h, dict) or set(h) - HANDLER_KEYS or "skill" not in h or not isinstance(h.get("on"), str):
+            raise SkillError(f"loop: a handler is {{on, skill, args}}, got {h!r}")
+        if h["on"] != "fail":
+            _check_conds([h["on"]], params, "loop handler", parse_cond)
+        if h["on"] in seen:
+            raise SkillError(f"loop: two handlers on {h['on']}")
+        seen.add(h["on"])
+        skillkit.get(h["skill"])
+        if looped(h["skill"]):
+            raise SkillError(f"loop: a handler runs a skill without a loop, '{h['skill']}' has one")
+        _check_args(h.get("args") or {}, params, "loop handler")
 
 
 def _check_args(args: dict, params: dict, where: str) -> None:
@@ -156,6 +184,7 @@ def conditions_of(name: str, depth: int = 0) -> list[str]:
     if c is None or depth > skillkit.MAX_DEPTH:
         return out
     out += [parse_until(u)[0].name for u in (c.loop or {}).get("until") or []]
+    out += [parse_cond(h["on"]).name for h in (c.loop or {}).get("handle") or [] if h["on"] != "fail"]
     for st in c.steps:
         for o in st.options():
             out += [parse_cond(t).name for t in o["when"] + o["unless"]]
@@ -216,9 +245,11 @@ def _until_text(until) -> list[str]:
 
 
 def loop_text(loop: dict) -> str:
-    """The loop part of a gene's text: ` ×∞ [until c; at most 120s then wake]`."""
+    """The loop part of a gene's text: ` ×∞ [until c; on c2: spread; at most 120s then wake]`."""
     lp = skillkit.loop_dict(loop)
     tail = _until_text(lp["until"])
+    tail += [f"on {'fail' if h['on'] == 'fail' else parse_cond(h['on']).text()}: {_call(h['skill'], h.get('args') or {})}"
+             for h in lp["handle"]]
     if lp["max_time"] is not None:
         tail.append(f"at most {_num(lp['max_time'])}s then wake")
     return f" ×{_rep(lp['repeat'])}" + (f" [{'; '.join(tail)}]" if tail else "")
@@ -250,6 +281,9 @@ def vocabulary(names=None) -> list[str]:
 # ---- the block interpreter ------------------------------------------------------------------------
 MAX_ADVANCE = 64  # interpreter steps in one advance of one agent (beyond it: stop and wake)
 FORCE = False  # run every plan in the interpreter (tests: plain composites must run there as they do in plans)
+# Runners made from now on keep a record of every loop end and every handler run in `Runner.ends` (records only; a
+# reader takes the list away, e.g. murmind.skilllearn.handlers.LoopEnds)
+RECORD_ENDS = False
 
 _ABORTED = None
 
@@ -275,12 +309,15 @@ class _Root:
 class Frame:
     """One gene running on one agent: where it is and the values of its parameters."""
 
-    __slots__ = ("gene", "vals", "i", "k", "runs", "deadline", "scope", "cap", "lcap", "it")
+    __slots__ = ("gene", "vals", "i", "k", "runs", "deadline", "scope", "cap", "lcap", "it", "h", "fired", "held")
 
     def __init__(self, gene, vals: dict):
         self.gene, self.vals = gene, vals
         self.i, self.k, self.runs, self.deadline = 0, -1, 0, np.inf
         self.cap, self.lcap, self.it = np.inf, np.inf, 0  # time caps of the block's and the gene's loop, cycles done
+        # the loop's handler running (-1: none); handlers that ran for the current occurrence, and conditions handled
+        # (bits, by handler)
+        self.h, self.fired, self.held = -1, 0, 0
         self.scope = gene.name
 
     def block(self) -> Step:
@@ -297,7 +334,12 @@ class Frame:
         if np.isfinite(self.cap) or np.isfinite(self.lcap) or self.it:
             d.update(cap=None if not np.isfinite(self.cap) else float(self.cap),
                      lcap=None if not np.isfinite(self.lcap) else float(self.lcap), it=self.it)
+        if self.h >= 0 or self.fired or self.held:
+            d.update(h=self.h, fired=self.fired, held=self.held)
         return d
+
+    def handlers(self) -> list:
+        return (self.gene.loop or {}).get("handle") or []
 
 
 class Runner:
@@ -315,6 +357,13 @@ class Runner:
         self.watch = np.zeros((n, 0), bool)
         self.until_at = np.full(n, np.inf)  # earliest block deadline per agent
         self.stats = {"started": 0, "done": 0, "failed": 0, "aborted": 0, "skipped": 0, "leaves": 0}
+        # with RECORD_ENDS: one entry per end of an outermost loop ({t, agent, loop, block, cause: until | failed |
+        # time_cap | done | cut | other, on: the condition or the failed skill}) and per handler run (cause handled)
+        self.record = RECORD_ENDS
+        self.ends: list[dict] = []
+        self._why: dict[int, tuple] = {}  # agent -> (cause, on) of what last happened that may end a loop
+        self._cond = None  # the until condition _until found last
+        self._wait: set[int] = set()  # agents whose loop handlers wait for their condition to stop holding
 
     # ---- conditions ---------------------------------------------------------------------------------
     def _col(self, f: Frame, text: str, a: int):
@@ -330,8 +379,12 @@ class Runner:
         return self.cond.value(a, self._col(f, text, a))
 
     def _until(self, f: Frame, a: int, conds=None) -> str | None:
+        held = self._handled_conds(a) if a in self._wait else ()
         for u in f.block().until if conds is None else conds:
+            if held and u.partition("->")[0].strip() in held:
+                continue
             if self._holds(f, u.partition("->")[0].strip(), a):
+                self._cond = u.partition("->")[0].strip()
                 return parse_until(u)[1]
         return None
 
@@ -343,8 +396,12 @@ class Runner:
     def _rewatch(self, a: int) -> None:
         cols, dl = [], np.inf
         for f in self.stack.get(a, []):
-            for u in list((f.gene.loop or {}).get("until") or []) + list(f.block().until):
-                cols.append(self._col(f, u.partition("->")[0].strip(), a))
+            if f.h < 0:  # while a handler runs, the loop's and the interrupted block's until conditions wait
+                for u in list((f.gene.loop or {}).get("until") or []) + list(f.block().until):
+                    cols.append(self._col(f, u.partition("->")[0].strip(), a))
+                for j, h in enumerate(f.handlers()):
+                    if h["on"] != "fail" and not f.fired >> j & 1:
+                        cols.append(self._col(f, h["on"], a))
             dl = min(dl, f.due())
         if self.watch.shape[1] < len(self.cond.conds):
             w = np.zeros((self.watch.shape[0], len(self.cond.conds)), bool)
@@ -359,15 +416,18 @@ class Runner:
     def start(self, a: int, calls, refs: dict) -> None:
         """Run a decision's calls (some of them structured genes) on agent a."""
         self.forget([a])
+        self._why.pop(a, None)
         self.stack[a] = [Frame(_Root(calls), {})]
         self.stats["started"] += 1
         self._n = 0
         self._enter(a, self.stack[a][-1])
         self._settle(a)
 
-    def forget(self, ids) -> None:
+    def forget(self, ids, cut: bool = True) -> None:
         for a in np.atleast_1d(np.asarray(ids, int)).tolist():
-            self.stack.pop(a, None)
+            st = self.stack.pop(a, None)
+            if cut and self.record and st:  # a new decision (or the agent's end) cuts a running loop
+                self._log_end(a, st, "cut", None)
             self.leaf.pop(a, None)
             if a < self.watch.shape[0]:
                 self.watch[a] = False
@@ -379,16 +439,95 @@ class Runner:
         if a in self.stack:
             self._rewatch(a)
 
-    def _stop(self, a: int, kind, info: dict) -> None:
-        self.forget([a])
+    def _stop(self, a: int, kind, info: dict, cause: tuple | None = None) -> None:
+        if self.record and self.stack.get(a):
+            c = cause or self._why.get(a) or ("other", info.get("reason"))
+            self._log_end(a, self.stack[a], *c)
+        self._why.pop(a, None)
+        self.forget([a], cut=False)
         self.cog._raise(np.array([a]), kind, info)
+
+    # ---- records of loop ends -----------------------------------------------------------------------------
+    @staticmethod
+    def _outer_loop(stack) -> int | None:
+        return next((d for d, f in enumerate(stack) if f.gene.loop is not None), None)
+
+    def _log_end(self, a: int, stack, cause: str, on, **extra) -> None:
+        """A loop ended (the outermost on the stack, if any) or a handler ran: one entry of `ends`."""
+        d = self._outer_loop(stack)
+        if d is None:
+            return
+        f = stack[d]
+        self.ends.append({"t": round(float(self.cog.world.time), 3), "agent": int(a), "loop": f.gene.name,
+                          "block": int(f.i), "cause": cause, **({"on": on} if on is not None else {}), **extra})
+
+    # ---- handlers -------------------------------------------------------------------------------------------
+    def _pick(self, f: Frame, a: int, fail: bool = False) -> int | None:
+        """The first handler of f's loop that may run now: on a failure (fail) or on a condition that holds."""
+        if f.h >= 0:
+            return None
+        for j, h in enumerate(f.handlers()):
+            if f.fired >> j & 1 or fail != (h["on"] == "fail"):
+                continue
+            if fail or self._holds(f, h["on"], a):
+                return j
+        return None
+
+    def _handle(self, a: int, f: Frame, j: int) -> None:
+        """Run handler j of f's loop; the loop goes on when it ends (_result)."""
+        h = f.handlers()[j]
+        f.h, f.fired = j, f.fired | (1 << j)
+        f.deadline = f.cap = np.inf
+        if h["on"] != "fail":
+            self._wait.add(a)
+        self.stats["handled"] = self.stats.get("handled", 0) + 1
+        if self.record:
+            self._log_end(a, [f], "handled", h["on"], skill=h["skill"])
+        self._run(a, f, {"skill": h["skill"], "args": h.get("args") or {}})
+
+    def _handled_conds(self, a: int) -> set:
+        """The conditions whose current occurrence a handler of a's loops has handled."""
+        return {h["on"] for f in self.stack.get(a, []) if f.held for j, h in enumerate(f.handlers()) if f.held >> j & 1}
+
+    def _occurrences(self, a: int) -> None:
+        """Handlers whose condition stopped holding may run again (and their condition is no longer handled)."""
+        left = False
+        for f in self.stack.get(a, []):
+            for j, h in enumerate(f.handlers()):
+                bit = 1 << j
+                if h["on"] != "fail" and (f.fired | f.held) & bit:
+                    if f.h != j and not self._holds(f, h["on"], a):
+                        f.fired &= ~bit
+                        f.held &= ~bit
+                    else:
+                        left = True
+        if not left:
+            self._wait.discard(a)
+        self._rewatch(a)
+
+    def _handled(self, a: int, f: Frame, outcome: str) -> None:
+        """f's handler ended (done or failed): a condition's handler starts the interrupted block again, a failure's
+        handler starts the cycle over."""
+        h = f.handlers()[f.h]
+        if h["on"] != "fail":  # done: this occurrence of the condition is handled; failed: it is not
+            f.held = f.held | (1 << f.h) if outcome == "done" else f.held & ~(1 << f.h)
+        f.h = -1
+        self._why.pop(a, None)
+        if not self._guard(a):
+            return
+        if h["on"] == "fail":
+            f.i = 0
+            out = self._loop_until(f, a)
+            if out is not None:
+                return self._end_loop(a, f, out)
+        self._enter(a, f)
 
     # ---- the semantics ----------------------------------------------------------------------------------
     def _guard(self, a: int) -> bool:
         self._n += 1
         if self._n > MAX_ADVANCE:
             self.stats["aborted"] += 1
-            self._stop(a, aborted_kind(), {"reason": "bound", "steps": MAX_ADVANCE})
+            self._stop(a, aborted_kind(), {"reason": "bound", "steps": MAX_ADVANCE}, ("other", "bound"))
             return False
         return True
 
@@ -407,6 +546,9 @@ class Runner:
         if lp is not None:
             f.lcap = self.cog.world.time + skillkit.loop_cap(lp.get("max_time"), lp.get("repeat", skillkit.INF) == skillkit.INF)
             self.stats["loops"] = self.stats.get("loops", 0) + 1
+            j = self._pick(f, a) if f.handlers() else None
+            if j is not None:
+                return self._handle(a, f, j)
             out = self._loop_until(f, a)
             if out is not None:
                 return self._end_loop(a, f, out)
@@ -414,14 +556,19 @@ class Runner:
 
     def _end_loop(self, a: int, f: Frame, outcome: str, reason: str = "until") -> None:
         """f's gene loop ends (f is the top frame): done or fail end the gene, wake stops and wakes the controller."""
+        why = ("time_cap", None) if reason == "max_time" else ("done", None) if reason == "count" else ("until", self._cond)
         if outcome == "wake":
             self.stats["aborted"] += 1
-            return self._stop(a, aborted_kind(), {"reason": reason, "skill": f.gene.name, "cycles": f.it})
+            return self._stop(a, aborted_kind(), {"reason": reason, "skill": f.gene.name, "cycles": f.it}, why)
+        self._why[a] = why
         self._end_frame(a, "fail" if outcome == "fail" else "done")
 
     def _round(self, a: int, f: Frame) -> None:
         if not self._guard(a):
             return
+        j = self._pick(f, a) if f.handlers() else None
+        if j is not None:
+            return self._handle(a, f, j)
         out = self._until(f, a)
         if out is not None:
             return self._end_block(a, f, out, until=True)
@@ -451,7 +598,7 @@ class Runner:
         sub = composite_of(o["skill"])
         if sub is not None:
             if len(self.stack[a]) > skillkit.MAX_DEPTH + 1:
-                return self._stop(a, aborted_kind(), {"reason": "depth"})
+                return self._stop(a, aborted_kind(), {"reason": "depth"}, ("other", "depth"))
             al = self.cog.alleles(a, sub.name) if self.cog.alleles is not None else None
             try:
                 vals = skillkit._composite_values(sub, {**(al or {}), **args})
@@ -468,8 +615,12 @@ class Runner:
         refs = self.refs_of(a)
         try:
             checked = self.cog._validate(a, call, refs)
-        except SkillError as e:
-            return self._invalid(a, str(e))
+        except SkillError as e:  # the skill cannot run now (e.g. not offered)
+            self._why[a] = ("failed", call.skill)
+            if any(x.h >= 0 for x in self.stack[a]) or any(self._pick(x, a, fail=True) is not None
+                                                           for x in self.stack[a] if x.handlers()):
+                return self._result(a, f, "fail")  # a handler runs, or one is ready for a failure: the block fails
+            return self._invalid(a, str(e), self._why[a])
         self.leaf[a] = (call, f.gene.name, f.i)
         self.stats["leaves"] += 1
         self.cog._apply_call(a, call, refs, checked)
@@ -477,20 +628,25 @@ class Runner:
     def refs_of(self, a: int) -> dict:
         return self.cog.refs.get(a, {})
 
-    def _invalid(self, a: int, err: str) -> None:
+    def _invalid(self, a: int, err: str, cause: tuple = ("other", "invalid")) -> None:
         from murmind.agents import EventKind
 
         self.cog.errors[a] = err
-        self._stop(a, EventKind.INVALID, {})
+        self._stop(a, EventKind.INVALID, {}, cause)
 
     def _end_block(self, a: int, f: Frame, outcome: str, until: bool = False) -> None:
         """f's current block ended: done (or skipped), fail or wake."""
         st = f.block()
         f.deadline = f.cap = np.inf
+        if until:
+            self._why[a] = ("until", self._cond)
         if outcome == "wake":
             self.stats["aborted"] += 1
             return self._stop(a, aborted_kind(), {"reason": "until", "skill": f.gene.name, "block": f.i})
         if outcome == "fail":
+            j = self._pick(f, a, fail=True) if st.on_fail != "next" and f.handlers() else None
+            if j is not None:
+                return self._handle(a, f, j)
             if st.on_fail == "next":
                 outcome = "done"
             elif st.on_fail == "wake":
@@ -498,6 +654,8 @@ class Runner:
                 return self._stop(a, aborted_kind(), {"reason": "failed", "skill": f.gene.name, "block": f.i})
             else:
                 return self._end_frame(a, "fail")
+        if f.k >= 0:  # the block ran (not skipped, not ended at entry) and ended done: the handlers may run again
+            f.fired = 0
         f.i += 1
         if f.i >= len(f.gene.steps):
             lp = f.gene.loop
@@ -508,20 +666,25 @@ class Runner:
             r = lp.get("repeat", skillkit.INF)
             n = np.inf if r == skillkit.INF else int(f.vals[r[1:]]) if isinstance(r, str) else int(r)
             if f.it >= n:
-                return self._end_loop(a, f, "done")
+                return self._end_loop(a, f, "done", "count")
             if not self._guard(a):
                 return
+            f.i = 0
+            j = self._pick(f, a) if f.handlers() else None
+            if j is not None:
+                return self._handle(a, f, j)
             out = self._loop_until(f, a)
             if out is not None:
                 return self._end_loop(a, f, out)
-            f.i = 0
         self._enter(a, f)
 
     def _end_frame(self, a: int, outcome: str) -> None:
         from murmind.agents import EventKind
 
         stack = self.stack[a]
-        stack.pop()
+        g = stack.pop()
+        if self.record and g.gene.loop is not None and self._outer_loop(stack) is None:
+            self._log_end(a, [g], *(self._why.pop(a, None) or (("done" if outcome == "done" else "failed"), None)))
         if not stack:
             self.stats["done" if outcome == "done" else "failed"] += 1
             return self._stop(a, EventKind.SKILL_DONE if outcome == "done" else EventKind.SKILL_FAILED, {})
@@ -529,6 +692,8 @@ class Runner:
 
     def _result(self, a: int, f: Frame, outcome: str) -> None:
         """The running alternative of f's current block ended (a skill or a sub-gene)."""
+        if f.h >= 0:
+            return self._handled(a, f, outcome)
         if outcome == "fail":
             if not self._guard(a):
                 return
@@ -549,11 +714,18 @@ class Runner:
         mine[list(self.stack)] = True
         if self.cond.conds:
             self.cond.evaluate(np.array(list(self.stack), int))
+        for a in sorted(self._wait):
+            if a in self.stack:
+                self._occurrences(a)
+            else:
+                self._wait.discard(a)
         for kind, ids in (("done", done[mine[done]]), ("fail", failed[mine[failed]])):
             for a in ids.tolist():
                 if a in self.stack:
                     self._n = 0
-                    self.leaf.pop(a, None)
+                    lf = self.leaf.pop(a, None)
+                    if kind == "fail" and lf is not None:
+                        self._why[a] = ("failed", lf[0].skill)
                     self._result(a, self.stack[a][-1], kind)
                     self._settle(a)
         act = np.array(sorted(self.stack), int)
@@ -583,7 +755,8 @@ class Runner:
             if gene:
                 return self._end_loop(a, f, "wake", "max_time")
             self.stats["aborted"] += 1
-            return self._stop(a, aborted_kind(), {"reason": "max_time", "skill": f.gene.name, "block": f.i})
+            return self._stop(a, aborted_kind(), {"reason": "max_time", "skill": f.gene.name, "block": f.i},
+                              ("time_cap", None))
         if f.block().on_timeout == "next":
             del stack[d + 1:]
             self.leaf.pop(a, None)
@@ -598,7 +771,17 @@ class Runner:
         stack = self.stack.get(a)
         if not stack:
             return
-        for d, f in enumerate(stack):  # the outermost loop or block whose until holds
+        for d, f in enumerate(stack):  # the outermost loop handler, loop or block whose condition holds
+            if f.h >= 0:  # a handler of this loop runs: its conditions wait
+                continue
+            j = self._pick(f, a) if f.handlers() else None
+            if j is not None:
+                del stack[d + 1:]
+                self.leaf.pop(a, None)
+                self._n = 0
+                self._handle(a, f, j)
+                self._settle(a)
+                return
             out = self._loop_until(f, a)
             if out is not None:
                 del stack[d + 1:]
@@ -644,6 +827,7 @@ class Runner:
                 f.cap = np.inf if fd.get("cap") is None else fd["cap"]
                 f.lcap = np.inf if fd.get("lcap") is None else fd["lcap"]
                 f.it = int(fd.get("it", 0))
+                f.h, f.fired, f.held = int(fd.get("h", -1)), int(fd.get("fired", 0)), int(fd.get("held", 0))
                 st.append(f)
             self.stack[int(a)] = st
         for a, (skill, args, gene, blk) in d["leaf"].items():
@@ -651,5 +835,6 @@ class Runner:
             c.block = blk
             self.leaf[int(a)] = (c, gene, blk)
         self.stats = dict(d["stats"])
+        self._wait = {a for a, st in self.stack.items() if any(f.fired or f.held for f in st)}
         for a in self.stack:
             self._rewatch(a)

@@ -34,7 +34,8 @@ toward_carrier, follow and spread.
 
 Outputs in --out: generations.jsonl (one line per window: deliveries, population, births, deaths,
 lineage generations, decisions, library frequencies, skills that spread, appeared or died out, the
-speed numbers of murmind.speed under "speed", wall_t0 / wall_t1, t0 / t and the joins of the window),
+speed numbers of murmind.speed under "speed", wall_t0 / wall_t1, t0 / t and the joins of the window; with
+--loop-ends, --p-handle or --handle-ratio also loop_ends: loop ends by cause and handlers added and kept),
 skills.jsonl (the skill tree), births.jsonl (child, parent, time, generation), deliveries.jsonl (time,
 robot, seeds), run.json, summary.json, decisions_w<k>.jsonl.gz every --keep-logs windows,
 checkpoint.mckpt every --checkpoint-every wall seconds (--resume continues from it) and with
@@ -65,6 +66,7 @@ from murmind.records import DecisionLog  # noqa: E402
 from murmind.skilllearn import (Chain, Forget, LeastRecentlyUsed, Periodic, SkillLibraries, SkillTransfer,  # noqa: E402
                                 Summarize)
 from murmind.skilllearn.edits import Edit  # noqa: E402
+from murmind.skilllearn.handlers import Handle, LoopEnds, take_ends  # noqa: E402
 from murmind.skilllearn.value import SkillValue, ValueAtLeast  # noqa: E402
 from murmind.skilllearn.libraries import _depth  # noqa: E402
 
@@ -386,6 +388,19 @@ def main(argv=None) -> None:
     ap.add_argument("--p-edit", type=float, default=0.0,
                     help="Edit operator (murmind.skilllearn.edits) after the others, with this probability (0: none); it "
                          "follows the phase of --stage")
+    ap.add_argument("--p-handle", type=float, default=0.0,
+                    help="Handle operator (murmind.skilllearn.handlers) after the others, with this probability (0: none): "
+                         "the end of a loop the robot's lineage saw most often (a condition, or a failed block) becomes a "
+                         "handler of that loop, running the skill the model chose most often right after such an end; the "
+                         "loop goes on instead of waking the model. Follows the phase of --stage")
+    ap.add_argument("--handle-ratio", type=float, default=0.0,
+                    help="Edit (--p-edit): odds of a handler over an until condition. An edit that would add an until "
+                         "condition to a looped skill adds a handler on it instead with probability r / (1 + r) (0: never)")
+    ap.add_argument("--max-handlers", type=int, default=2, help="--p-handle and --handle-ratio: most handlers per loop")
+    ap.add_argument("--handle-min-ends", type=int, default=2,
+                    help="--p-handle: ends of one cause a lineage must have seen before it becomes a handler")
+    ap.add_argument("--loop-ends", action="store_true",
+                    help="record loop ends by cause in generations.jsonl (on with --p-handle or --handle-ratio)")
     ap.add_argument("--create-needs", nargs="*", default=None, metavar="CATEGORY",
                     help="Summarize and Chain: a new skill must use content of one of these categories (e.g. environment "
                          "social)")
@@ -433,7 +448,10 @@ def main(argv=None) -> None:
             Summarize(p=a.p_summarize, min_steps=a.min_steps, max_steps=a.max_steps, needs=a.create_needs,
                       p_loop=a.p_loop, loop_until=a.loop_until, loop_time=a.loop_time),
             Chain(p=a.p_chain, max_length=a.chain_max_length, length=a.length, needs=a.create_needs)]
-            + ([Edit(p=a.p_edit, compress_on_full=True, loops=a.edit_loops, loop_time=a.loop_time)] if a.p_edit > 0 else []))
+            + ([Edit(p=a.p_edit, compress_on_full=True, loops=a.edit_loops, loop_time=a.loop_time,
+                     **({"prefer_handle": a.handle_ratio, "max_handlers": a.max_handlers} if a.handle_ratio > 0 else {}))]
+               if a.p_edit > 0 else [])
+            + ([Handle(p=a.p_handle, max_handlers=a.max_handlers, min_ends=a.handle_min_ends)] if a.p_handle > 0 else []))
     limits = {"max_blocks": a.max_blocks, "max_repeat": a.max_repeat, "max_alts": a.max_alts, "max_conds": a.max_conds,
               "max_depth": a.max_depth, "min_length": a.min_length, "max_length": a.max_length,
               "max_loop_time": a.max_loop_time}
@@ -455,6 +473,8 @@ def main(argv=None) -> None:
             libs.libs[k] = list(spec["library"])
             libs.idle[k] = dict.fromkeys(spec["library"], 0)
     stage = load_stage(a, libs) if a.stage else None
+    if a.loop_ends or a.p_handle > 0 or a.handle_ratio > 0:  # loop ends by cause, mined by Handle, in the records
+        LoopEnds(libs)
     value = None  # --value shared: built once the world exists (its clock)
     transfer = None
     if a.transfer == "periodic":
@@ -849,7 +869,9 @@ def _collect(o: Path, pool: dict, tag: str = "w", values: dict | None = None) ->
            "kept_social": last.get("kept_social"), "learned_call_share": mean("learned_call_share", half),
            "library": last.get("library"), "diversity": last.get("diversity"),
            "score": {"mean": mean("per_robot_per_min", half)}, "wall_s": summ.get("wall_s"),
-           **({"speed": summ["speed"]} if "speed" in summ else {})}
+           **({"speed": summ["speed"]} if "speed" in summ else {}),
+           **({"loop_ends": sum_ends([r["loop_ends"] for r in rows if r.get("loop_ends")])}
+              if any(r.get("loop_ends") for r in rows) else {})}
     new = [{"library": [names.get(s, s) for s in m["library"]],
             "alleles": {names.get(g, g): v for g, v in (m.get("alleles") or {}).items()}, "score": float(m["delivered"])}
            for m in got["members"]]
@@ -893,6 +915,8 @@ def _merge_rows(rows: list, duration: float, wall: float, members: list) -> dict
                                      prompt_tokens=sum(x.get("prompt_tokens") or 0 for x in sp),
                                      cached_tokens=sum(x.get("cached_tokens") or 0 for x in sp)
                                      if any(x.get("cached_tokens") is not None for x in sp) else None)
+    if any(r.get("loop_ends") for r, _, _ in rows):
+        out["loop_ends"] = sum_ends([r["loop_ends"] for r, _, _ in rows if r.get("loop_ends")], windows=False)
     out["worlds"] = [{"world": k, "robots": m, "seed": s, "sim_s": duration, "wall_s": r.get("wall_s"),
                       "delivered": r["delivered"], "per_robot_per_min": r["per_robot_per_min"],
                       "call_interval_s": r["call_interval_s"], "realtime_factor": r["realtime_factor"]}
@@ -900,11 +924,30 @@ def _merge_rows(rows: list, duration: float, wall: float, members: list) -> dict
     return out
 
 
+def sum_ends(recs: list, windows: bool = True) -> dict:
+    """Loop ends of several windows (or of several worlds' rounds, windows=False) together: counts and causes summed,
+    handlers added summed, handlers kept those of the last window (summed over worlds)."""
+    out = {k: sum(r.get(k, 0) for r in recs) for k in ("abort", "time_cap", "handled", "done", "cut")}
+    causes: Counter = Counter()
+    for r in recs:
+        causes.update(r.get("causes") or {})
+    out["causes"] = dict(sorted(causes.items(), key=lambda x: (-x[1], x[0]))[:8])
+    v = [r["abort_per_robot_min"] for r in recs if r.get("abort_per_robot_min") is not None]
+    out["abort_per_robot_min"] = round(float(np.mean(v)), 4) if v else None
+    hs = [r.get("handlers") or {} for r in recs]
+    last = hs[-1:] if windows else hs
+    out["handlers"] = {"added": sum(h.get("added", 0) for h in hs), "skills": sum(h.get("skills", 0) for h in last),
+                       "kept": sum(h.get("kept", 0) for h in last)}
+    return out
+
+
 def _from(r: dict) -> list:
-    """The skills a pool record's definition runs (blocks and their alternatives; a preset's base; a playbook's uses)."""
+    """The skills a pool record's definition runs (blocks and their alternatives, loop handlers; a preset's base; a
+    playbook's uses)."""
     d = r["definition"]
     if r["kind"] == "composite":
-        return [o["skill"] for st in d.get("steps", []) for o in [st] + list(st.get("alts") or [])]
+        return [o["skill"] for st in d.get("steps", []) for o in [st] + list(st.get("alts") or [])] + \
+            [h["skill"] for h in (d.get("loop") or {}).get("handle") or []]
     return [d["base"]] if r["kind"] == "preset" else list(d.get("uses", []))
 
 
@@ -1073,6 +1116,12 @@ def window_end(a, w, scene, ctrl, libs, life, log, demo, backend, out, wall) -> 
     gen = life.generation[alive] if alive.any() else np.zeros(1)
     n_alive = int(alive.sum())
     span = w.time - demo.t_window
+    ends = {}
+    if libs.loop_ends is not None:  # loop ends by cause and handler runs of the window, handlers added and kept
+        libs.loop_ends.observe(take_ends(ctrl.cog), rows, alive)
+        ends = libs.loop_ends.record(alive)
+        ends["abort_per_robot_min"] = round(60.0 * ends["abort"] / max(n_alive, 1) / span, 4) if span > 0 else None
+        ends = {"loop_ends": ends}
     lat = sorted(gs.latencies[-max(dlt["decisions"], 1):])
     row = libs.record(alive=alive, window=demo.window, t=round(w.time, 2), population=n_alive,
                       delivered=demo.delivered_window, per_robot_per_min=round(60.0 * demo.delivered_window / span / max(n_alive, 1), 5),
@@ -1098,7 +1147,7 @@ def window_end(a, w, scene, ctrl, libs, life, log, demo, backend, out, wall) -> 
                       realtime_factor=round(span / wall, 3) if wall > 0 else None,
                       speed=demo.meter.window(span, n_alive, wall),
                       t0=round(demo.t_window, 3), wall_t0=round(time.time() - wall, 3), wall_t1=round(time.time(), 3),
-                      joins=getattr(demo, "joins_window", []), **getattr(demo, "label", {}),
+                      joins=getattr(demo, "joins_window", []), **getattr(demo, "label", {}), **ends,
                       **(stage_measures(libs, alive) if a.stage else {}))
     demo.robot_s += n_alive * span
     demo.joins_window = []
@@ -1111,7 +1160,9 @@ def window_end(a, w, scene, ctrl, libs, life, log, demo, backend, out, wall) -> 
                       "learned": row["learned_call_share"], "seeds_left": len(demo.pile), "invalid": dlt["invalid"],
                       "http": dlt["http"], "lib": row["library"]["mean_size"], "distinct": row["library"]["distinct"],
                       "top": list(row["library"]["frequency"].items())[:3], "wall_s": round(wall, 1),
-                      "rps": row["speed"]["requests_per_s"]}), flush=True)
+                      "rps": row["speed"]["requests_per_s"],
+                      **({"ends": {k: ends["loop_ends"][k] for k in ("abort", "time_cap", "handled")}} if ends else {})}),
+          flush=True)
     demo.window += 1
     demo.t_window = w.time
     demo.delivered_window = 0

@@ -394,6 +394,7 @@ class SkillLibraries:
         self._pruned: list[str] = []
         self.transfers: list | None = None  # transfer events since the last record() (a SkillTransfer sets it to [])
         self.value = None  # a murmind.skilllearn.value.SkillValue sets itself here
+        self.loop_ends = None  # a murmind.skilllearn.handlers.LoopEnds sets itself here
         # diversity maintenance (murmind.skilllearn.maintain), all off by default
         self.mutation_scale: np.ndarray | None = None  # per-agent factor of mutation rates (SelfAdapt)
         self.protect = 0  # records (generations or windows) a new skill is kept from forgetting and eviction
@@ -592,6 +593,7 @@ class SkillLibraries:
             c = skillkit.REGISTRY.get(s)
             if isinstance(c, skillkit.Composite):
                 stack += [k for st in c.steps for k in st.skills() if k in self.pool]
+                stack += [k for k in skillkit.handler_skills(c.loop) if k in self.pool]
         return out
 
     def prune(self) -> list[str]:
@@ -625,6 +627,8 @@ class SkillLibraries:
             self.mutation_scale[children] = self.mutation_scale[parents]
         if self.value is not None:
             self.value.inherit(children, parents)
+        if self.loop_ends is not None:
+            self.loop_ends.inherit(children, parents)
 
     def vary(self, agents) -> None:
         """Apply the operators, in order, to each agent's library."""
@@ -756,6 +760,7 @@ class SkillLibraries:
                 **({"alleles": self.alleles} if any(self.alleles) else {}),
                 **({"genes": {"inno": self.inno, "edits": self.edits}} if self.inno or self.edits else {}),
                 **({"value": self.value.state_dict()} if self.value is not None else {}),
+                **({"loop_ends": self.loop_ends.state_dict()} if self.loop_ends is not None else {}),
                 **({"maintain": self._maintain_state()} if self._maintained() else {}),
                 **({"rules": {"allowed": None if self.rules.allowed is None else sorted(self.rules.allowed),
                               "forbidden": sorted(self.rules.forbidden), "keep": self.rules.keep,
@@ -799,6 +804,8 @@ class SkillLibraries:
                 op.load_state_dict(s)
         if "value" in d and self.value is not None:
             self.value.load_state_dict(d["value"])
+        if "loop_ends" in d and self.loop_ends is not None:
+            self.loop_ends.load_state_dict(d["loop_ends"])
         if "rules" in d:
             from murmind.skilllearn.phases import PhaseRules
 

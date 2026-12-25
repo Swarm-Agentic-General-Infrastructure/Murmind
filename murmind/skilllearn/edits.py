@@ -18,6 +18,9 @@ operation (a looped gene also has "loop": {"repeat", "until", "max_time"}, see s
     {"op": "unwrap_loop"}                                  the backbone runs once again
     {"op": "set_max_time", "max_time": s}                  the loop's time cap (with "at": i, block i's)
     {"op": "add_cond", "slot": "loop", "cond": c}          a loop until condition (remove_cond: take one away)
+    {"op": "add_handler", "on": c | "fail", "skill": s, "args": {}}   a handler of the loop: on condition c (or a
+                                                         failed block) skill s runs and the loop goes on (murmind.genes)
+    {"op": "remove_handler", "index": k}                   take handler k (from 0) away
 
 New blocks (insert, replace) get a fresh innovation number (`inno`); edits of a block's regulation keep
 its number, so the edited block stays homologous to its ancestor. A block without a number is known by
@@ -53,6 +56,8 @@ from murmind.skilllearn.proposals import SkillProposal
 EDIT_OPS = ("insert", "delete", "replace", "set_arg", "add_cond", "remove_cond", "set_repeat", "add_alt", "remove_alt",
             "set_on_fail", "wrap_loop", "unwrap_loop", "set_max_time")
 LOOP_OPS = ("wrap_loop", "unwrap_loop", "set_max_time", "loop_until")  # Edit kinds of loops (weight `loops`)
+HANDLER_OPS = ("add_handler", "remove_handler")  # handlers of loops (murmind.skilllearn.handlers)
+ABORT_KINDS = ("until", "loop_until")  # Edit kinds that add a condition ending a block or a loop
 
 
 class EditError(ValueError):
@@ -200,8 +205,27 @@ def apply_edit(defn: dict, e: dict, new_inno: Callable[[], int] | None = None) -
     elif op == "set_on_fail":
         i = _at(st, e)
         st[i]["on_fail"] = e.get("on_fail")
+    elif op in HANDLER_OPS:
+        if d.get("loop") is None:
+            raise EditError(f"{op} needs a looped gene")
+        lp = skillkit.loop_dict(d["loop"])
+        if op == "add_handler":
+            on, sk = e.get("on"), e.get("skill")
+            if not isinstance(on, str) or not isinstance(sk, str):
+                raise EditError("add_handler needs on (a condition or \"fail\") and skill")
+            if any(h["on"] == on for h in lp["handle"]):
+                raise EditError(f"the loop has a handler on {on} already")
+            if len(lp["handle"]) >= skillkit.MAX_HANDLERS:
+                raise EditError(f"the loop has {skillkit.MAX_HANDLERS} handlers")
+            lp["handle"].append({"on": on, "skill": sk, **({"args": dict(e["args"])} if e.get("args") else {})})
+        else:
+            k = e.get("index")
+            if not isinstance(k, int) or isinstance(k, bool) or not 0 <= k < len(lp["handle"]):
+                raise EditError(f"the loop has no handler {k!r}")
+            del lp["handle"][k]
+        d["loop"] = skillkit.loop_short(lp)
     else:
-        raise EditError(f"unknown edit {op!r}; edits: {', '.join(EDIT_OPS)}")
+        raise EditError(f"unknown edit {op!r}; edits: {', '.join(EDIT_OPS + HANDLER_OPS)}")
     d["steps"] = [skillkit.Step(**s).to_dict() for s in st]  # defaults dropped again
     return d
 
@@ -283,7 +307,11 @@ class Edit:
     `keep`: the parent stays (duplication, then divergence of the copy). `tries`: attempts before giving up.
     `loops`: weight of each loop edit (wrap_loop, unwrap_loop, set_max_time, a loop until condition; 0, the default,
     none). A wrapped loop repeats without a count, with a condition drawn from `conditions` (half of the time) and
-    the time cap `loop_time` (default skillkit.MAX_LOOP_TIME); set_max_time halves or doubles the cap."""
+    the time cap `loop_time` (default skillkit.MAX_LOOP_TIME); set_max_time halves or doubles the cap.
+    `prefer_handle`: the odds of handling over ending. An edit that would add an until condition to a looped gene (of a
+    block or of the loop) adds, with probability prefer_handle / (1 + prefer_handle), a handler on that condition
+    instead: a skill drawn from `skills` runs when it holds and the loop goes on. 0, the default, never (no random
+    draw). `max_handlers`: the most handlers such an edit leaves a loop with."""
 
     name = "edit"
     WEIGHTS = {"insert": 1.0, "delete": 1.0, "add_cond": 2.0, "remove_cond": 1.0, "set_repeat": 1.0, "add_alt": 1.0,
@@ -292,8 +320,9 @@ class Edit:
     def __init__(self, p: float = 0.1, weights: dict | None = None, skills: Callable | None = None,
                  conditions: list[str] | None = None, keep: bool = False, tries: int = 5, name: str | None = None,
                  max_repeat: int = 8, allowed=None, compress_on_full: bool = False, loops: float = 0.0,
-                 loop_time: float | None = None):
+                 loop_time: float | None = None, prefer_handle: float = 0.0, max_handlers: int = 2):
         self.allowed = None if allowed is None else set(allowed)  # categories it may add or remove (phases)
+        self.prefer_handle, self.max_handlers = float(prefer_handle), int(max_handlers)
         self.compress_on_full = compress_on_full  # a full gene makes room by moving a repeated part into a sub-gene
         self.p, self.weights = p, dict(weights or self.WEIGHTS)
         self.skills, self.conditions, self.keep, self.tries = skills, conditions, keep, tries
@@ -341,6 +370,10 @@ class Edit:
         kind = kinds[int(rng.choice(len(kinds), p=w / w.sum()))]
         i = int(rng.integers(len(st)))
         skills, conds = self._skills(libs, agent), self._conditions(libs)
+        lp = defn.get("loop")
+        if kind in ABORT_KINDS and self.prefer_handle > 0 and lp is not None and conds \
+                and rng.random() < self.prefer_handle / (1.0 + self.prefer_handle):
+            return self._handler(defn, skills, conds, rng)
         if kind == "insert" and skills:
             return {"op": "insert", "at": int(rng.integers(len(st) + 1)), "block": {"skill": skills[int(rng.integers(len(skills)))]}}
         if kind == "delete" and len(st) > 1:
@@ -364,7 +397,6 @@ class Edit:
             return {"op": "add_alt", "at": i, "alt": {"skill": skills[int(rng.integers(len(skills)))]}}
         if kind == "remove_alt" and st[i].get("alts"):
             return {"op": "remove_alt", "at": i, "index": int(rng.integers(len(st[i]["alts"]))) + 1}
-        lp = defn.get("loop")
         if kind == "wrap_loop" and lp is None:
             until = [conds[int(rng.integers(len(conds)))]] if conds and rng.random() < 0.5 else []
             return {"op": "wrap_loop", "until": until, "max_time": self._loop_time(libs)}
@@ -383,6 +415,19 @@ class Edit:
             if len(have) < skillkit.MAX_CONDS:
                 return {"op": "add_cond", "slot": "loop", "cond": c}
         return None
+
+    def _handler(self, defn: dict, skills: list, conds: list, rng) -> dict | None:
+        """A handler on a random condition the loop has none on yet, running a random skill without a loop."""
+        from murmind.genes import looped
+
+        have = skillkit.loop_dict(defn["loop"])["handle"]
+        if len(have) >= min(self.max_handlers, skillkit.MAX_HANDLERS):
+            return None
+        free = [c for c in conds if all(h["on"] != c for h in have)]
+        hs = [s for s in skills if not looped(s)]
+        if not free or not hs:
+            return None
+        return {"op": "add_handler", "on": free[int(rng.integers(len(free)))], "skill": hs[int(rng.integers(len(hs)))]}
 
     def __call__(self, libs, agent: int, rng) -> list[dict]:
         scale = getattr(libs, "mutation_scale", None)  # per-agent factors, if the libraries keep them

@@ -86,6 +86,7 @@ from murmind.skilllearn.edits import (Crossover, Edit, EditError, Extract, Mutat
                                      definition, homology)
 from murmind.skilllearn.evaluation import (ABResult, Arm, BetterThanBaseline, UsedAtLeast, ab_test, evaluate, from_task,
                                            hidden, registered, run_arm)
+from murmind.skilllearn.handlers import Handle, LoopEnds
 from murmind.skilllearn.evidence import (Evidence, GenomeSet, Step, Trace, Usage, collect, default_situation,
                                          default_success, from_genomes, from_log, from_population, from_rows)
 from murmind.skilllearn.libraries import (Chain, Forget, SkillLibraries, Summarize, Tournament, Truncation, leaf_skills,
@@ -102,7 +103,7 @@ from murmind.skilllearn.transfer import (HigherScore, LeastRecentlyUsed, ModelSh
                                          SkillTransfer)
 from murmind.skilllearn.value import SkillValue, ValueAtLeast, ValueForget, first_skill
 
-__all__ = ["Archive", "FromArchive", "Rare", "SelfAdapt", "SharedFitness", "species", "Crossover", "Edit", "EditError", "Extract", "Mutate", "Revise", "apply_edit", "crossover", "definition",
+__all__ = ["Handle", "LoopEnds", "Archive", "FromArchive", "Rare", "SelfAdapt", "SharedFitness", "species", "Crossover", "Edit", "EditError", "Extract", "Mutate", "Revise", "apply_edit", "crossover", "definition",
            "homology", "ABResult", "Arm", "BetterThanBaseline", "Chain", "Check", "Fingerprints", "content_fingerprint", "diversity",
            "division_of_labour", "Entry", "Evidence", "Forget", "GenomeSet",
            "HigherScore", "KINDS", "LeastRecentlyUsed", "LibraryAdapters", "ModelShares", "Periodic", "Probability", "SkillTransfer", "SkillValue", "ValueAtLeast", "ValueForget",
