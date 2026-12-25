@@ -32,7 +32,8 @@ Three bounds of the wall-clock speed, each in simulated seconds per wall second:
 
     stepping_bound    realtime_factor / (1 - model_wait_share): the speed without any waiting
     latency_bound     declared_latency_s / latency_p50: with a shared clock an answer due d simulated seconds after
-                      its request holds the clock until it is back, so the clock runs at most d / L
+                      its request holds the clock until it is back, so a clock that always has an answer in flight
+                      (many robots) runs at most d / L; a few robots calling now and then run faster
     throughput_bound  server_rps x servers x seconds_per_call / robots (with a given server_rps)
 
 and `limit`, the one that held the window: stepping (the simulation waited less than half of the time), throughput
