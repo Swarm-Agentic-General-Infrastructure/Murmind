@@ -266,3 +266,93 @@ def test_skill_length_gate(tmp_path):
         Stages({"runner": {"call": call}, "stages": [{"name": "s", "agents": 1, "duration": 1,
                                                       "target_call_interval_s": -1}]})
     assert sys.modules  # the runner module was loaded from this file
+
+
+def table_round(stage, round, members, **_):
+    """A runner that plays the stage's `mock` rows: (call_interval_s, score, realtime_factor) per round."""
+    ci, sc, rf = stage["mock"][min(round, len(stage["mock"]) - 1)]
+    return {"row": {"call_interval_s": ci, "score": {"mean": sc}, "realtime_factor": rf},
+            "members": [{"library": [], "alleles": {}, "score": 0.0} for _ in members]}
+
+
+def test_gate_floors_against_the_previous_stage(tmp_path):
+    call = f"{Path(__file__).resolve()}:table_round"
+
+    def spec(dflt, **group):
+        return {"runner": {"call": call}, "defaults": {"group": {"gate": dflt}},
+                "stages": [{"name": "solo", "agents": 2, "isolated": True, "duration": 10, "max_rounds": 1,
+                            "mock": [(10.0, 1.0, 5.0)]},
+                           {"name": "g", "agents": 2, "duration": 10, "max_rounds": 1, **group,
+                            "mock": [(8.0, 1.0, 4.0), (12.0, 0.9, 4.0), (12.0, 1.0, 4.0)]}]}
+
+    both = {"score_floor": "previous_stage", "target_call_interval_s": "previous_stage", "max_rounds": 6}
+    r = Stages(spec({**both, "min_rounds": 3}), out=tmp_path / "a").run()
+    g = r["stages"][1]["gate"]
+    assert r["stages"][1]["rounds"] == 3 and r["stages"][1]["end"] == "gate" and g["ended_by"] == "gate"
+    assert g["min_rounds"] == 3 and g["held"] == [False, False, True] and g["status"] == "gate_reached"
+    score, ci = g["floors"]
+    assert score["reference"] == 1.0 and score["values"] == [1.0, 0.9, 1.0] and score["held"] == [True, False, True]
+    assert ci["reference"] == 10.0 and ci["values"] == [8.0, 12.0, 12.0] and ci["held"] == [False, True, True]
+    # a tolerance lets the score fall 15% below the previous stage
+    r = Stages(spec({**both, "score_tol": 0.15}), out=tmp_path / "b").run()
+    assert r["stages"][1]["rounds"] == 2 and r["stages"][1]["gate"]["floors"][0]["threshold"] == 0.85
+    # the stage's own min_rounds holds without a gate key, and the defaults fill only what the stage leaves out
+    r = Stages(spec({**both, "score_tol": 0.15}, min_rounds=4, gate={"max_rounds": 4}), out=tmp_path / "c").run()
+    assert r["stages"][1]["rounds"] == 4 and r["stages"][1]["end"] == "gate"
+    # speed floor: 4 sim s per wall s is below the solo stage's 5; with 25% tolerance it holds
+    r = Stages(spec({**both, "speed_floor": "previous_stage"}), out=tmp_path / "d").run()
+    g = r["stages"][1]["gate"]
+    assert g["status"] == "gate_not_reached" and g["ended_by"] == "cap" and r["stages"][1]["rounds"] == 6
+    assert "stopped" not in r  # the last stage: nothing after it to stop
+    r = Stages(spec({**both, "speed_floor": "previous_stage", "speed_tol": 0.25}), out=tmp_path / "e").run()
+    assert r["stages"][1]["rounds"] == 3 and r["stages"][1]["gate"]["floors"][2]["held"] == [True, True, True]
+    tl = timeline(tmp_path / "e")  # the timeline export reads gated runs
+    assert tl is not None
+    # a number and a stage name as floors; on_gate_fail inside the gate
+    s = spec({"speed_floor": 4.5, "max_rounds": 2, "on_gate_fail": "stop"})
+    s["stages"].append({"name": "h", "agents": 2, "duration": 10, "max_rounds": 1, "mock": [(1.0, 1.0, 1.0)]})
+    r = Stages(s, out=tmp_path / "f").run()
+    assert r["stopped"] == {"after": "g", "reason": "gate_not_reached"} and len(r["stages"]) == 2
+    s["stages"][2]["gate"] = {"target_call_interval_s": "solo"}
+    s["defaults"]["group"]["gate"]["speed_floor"] = 3.0
+    assert Stages(s, out=tmp_path / "g").run()["stages"][2]["gate"]["floors"][0]["reference"] == 10.0
+
+
+def test_gate_defaults_off_and_errors():
+    call = f"{Path(__file__).resolve()}:table_round"
+    one = {"name": "s", "agents": 1, "isolated": True, "duration": 1, "mock": [(1.0, 1.0, 1.0)]}
+    r = Stages({"runner": {"call": call}, "stages": [dict(one, max_rounds=2)]}).run()
+    assert "gate" not in r["stages"][0] and r["stages"][0]["rounds"] == 2
+    for bad in ({"stages": [dict(one, gate={"score_floor": "previous_stage"})]},
+                {"stages": [dict(one, gate={"score_flor": 1.0})]},
+                {"stages": [dict(one, gate={"speed_floor": 0})]},
+                {"stages": [dict(one, gate={"score_floor": 1.0, "score_tol": -0.1})]},
+                {"stages": [dict(one, min_rounds=0, gate={"score_floor": 1.0})]},
+                {"stages": [dict(one, gate={"on_gate_fail": "maybe", "score_floor": 1.0})]},
+                {"stages": [one], "defaults": {"groups": {}}}):
+        with pytest.raises(StageError):
+            Stages({"runner": {"call": call}, **bad})
+
+
+def test_rounds_fixed_and_scaled_with_the_robots(tmp_path):
+    from murmind.stages import _rounds
+
+    call = f"{Path(__file__).resolve()}:table_round"
+    stages = [{"name": "solo", "agents": 2, "isolated": True, "duration": 1, "rounds": 2, "mock": [(1.0, 1.0, 1.0)]}] + \
+        [{"name": f"g{n}", "agents": n, "duration": 1, "mock": [(1.0, 1.0, 1.0)]} for n in (2, 4, 8)]
+    stages[2]["rounds"] = 3  # a stage's own number wins over the defaults
+    r = Stages({"runner": {"call": call}, "defaults": {"group": {"rounds": {"log2": 2, "min": 1}}}, "stages": stages},
+               out=tmp_path / "a").run()
+    assert [s["rounds"] for s in r["stages"]] == [2, 1, 3, 5]
+    assert [s["rounds_set"] for s in r["stages"]] == [2, 1, 3, 5] and r["stages"][3]["rounds_rule"] == {"log2": 2, "min": 1}
+    # a ladder: 10 robots 4 rounds, 20: 7, 40: 10, 80: 13, 160: 16
+    assert [_rounds({"agents": n, "rounds": {"log2": 3, "min": 4}}, 10) for n in (10, 20, 40, 80, 160)] == [4, 7, 10, 13, 16]
+    assert [_rounds({"agents": n, "rounds": {"per_robots": 0.1, "min": 4, "max": 40}}, 10)
+            for n in (10, 80, 160, 1000)] == [4, 8, 16, 40]
+    # rounds with an until or a gate: the gate may not end the stage before its rounds
+    s = {"runner": {"call": call}, "stages": [dict(stages[0], rounds=3, gate={"score_floor": 0.5})]}
+    assert Stages(s).run()["stages"][0]["rounds"] == 3
+    for bad in ({"rounds": 0}, {"rounds": 2, "max_rounds": 3}, {"rounds": {"log2": 1, "per_robots": 1}},
+                {"rounds": {"step": 1}}):
+        with pytest.raises(StageError):
+            Stages({"runner": {"call": call}, "stages": [dict(stages[0], **bad)]})

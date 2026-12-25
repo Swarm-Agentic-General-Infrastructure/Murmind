@@ -6,6 +6,8 @@ A stage file names a scenario (with `libraries` and model-controlled agents) and
     set: {...}                         # overrides of the scenario for every stage
     group: robots                      # the agent group whose size the stages set (default the first)
     seed: 0
+    defaults: {group: {rounds: {log2: 3, min: 4}}}   # stage keys for every group stage (isolated: for the
+                                                     # isolated ones); a stage's own keys win
     stages:
       - name: individual
         agents: 20                     # the individual pool: trained side by side, isolated
@@ -31,11 +33,19 @@ A stage file names a scenario (with `libraries` and model-controlled agents) and
         target_call_interval_s: 30     # skill-length gate: rounds go on until a round's call_interval_s reaches 30 s
         score_floor: first_round       # ... and its score.mean is not below the first round's (none | <number>)
         on_gate_fail: stop             # a cap (max_rounds, max_wall_s, max_sim_s) came first: stop here | continue
+        min_rounds: 8                  # rounds trained before the gate or until is checked (default 1)
+        gate: {score_floor: previous_stage, score_tol: 0.05, target_call_interval_s: previous_stage,
+               speed_floor: previous_stage, max_rounds: 20}
+                                       # optional floors that must all hold in one round (see Gate); its caps are
+                                       # the stage's
         worlds: 5                      # runner stages: the members split into worlds with clocks of their own
         parallel: 5                    # worlds run at once (default all)
       - name: group_20
         agents: 20
         join: {every_s: 10}            # from the individual pool by default; sample: copy takes the previous stage's
+        rounds: 8                      # exactly 8 rounds (min_rounds = max_rounds = 8); or scaled with the robots:
+                                       # {per_robots: 0.1, min: 4, max: 40}: round(0.1 * agents), clamped
+                                       # {log2: 3, min: 4}: 4 + 3 per doubling over the first group stage's agents
 
 Every stage runs rounds (episodes of the scenario) with the agents' libraries carried from round to round,
 until one group of its `until` conditions holds (or max_rounds, max_wall_s, max_sim_s). A round row holds the
@@ -201,9 +211,11 @@ class Stages:
         self.done: dict[str, dict] = {}  # stage name -> its record (members, rounds, rules)
         self.backends: dict = {}
         self.pool: dict = {}  # every pool record of the learned skills so far
+        _apply_defaults(self.spec)
         names = [s.get("name") or f"stage{i}" for i, s in enumerate(self.spec["stages"])]
         if len(set(names)) != len(names):
             raise StageError("stage names must differ")
+        self.names = names
         for i, s in enumerate(self.spec["stages"]):
             s.setdefault("name", names[i])
             j = s.get("join") or {}
@@ -226,7 +238,21 @@ class Stages:
             if w > 1 and float((s.get("join") or {}).get("every_s", 0.0)) > 0:
                 raise StageError(f"stage {s['name']}: worlds > 1 runs every member from the start (no join.every_s)")
             _schedule(s)
-            Gate(s)
+        for i, s in enumerate(self.spec["stages"]):
+            Gate(s, names[:i])
+            for key in GATE_CAPS:  # the gate's caps are the stage's
+                if key in (s.get("gate") or {}):
+                    s[key] = s["gate"][key]
+        first = next((x["agents"] for x in self.spec["stages"] if not x.get("isolated")), None)
+        for s in self.spec["stages"]:
+            if s.get("rounds") is None:
+                continue
+            if isinstance(s["rounds"], dict):
+                s["rounds_rule"] = s["rounds"]
+            n = s["rounds"] = _rounds(s, first)  # exactly n rounds: min_rounds = max_rounds = n
+            if any(s.get(key, n) != n for key in ("min_rounds", "max_rounds")):
+                raise StageError(f"stage {s['name']}: rounds {n} and min_rounds / max_rounds differ")
+            s["min_rounds"] = s["max_rounds"] = n
         # a group phase leaves its members' skills room to grow: its bounds are not below an earlier stage's
         for key in ("max_blocks", "max_length", "max_alts", "max_conds", "max_repeat", "max_depth"):
             top = None
@@ -433,8 +459,7 @@ class Stages:
         rows, t0, sim, end = [], time.perf_counter(), 0.0, None
         groups = _as_list(st.get("until"))
         sched = LoopSchedule(st)
-        gate = Gate(st)
-        gate.ref = self._ref
+        gate = self._gate(k)
         meter = None
         for rnd in range(int(st.get("max_rounds", 10))):
             if sched.on:
@@ -493,7 +518,7 @@ class Stages:
         rec = {"stage": name, "index": k, "agents": st["agents"], "rounds": len(rows), "end": end,
                "wall_s": round(time.perf_counter() - t0, 2), "sim_s": sim, "members": members, "rules": rules,
                "last": rows[-1] if rows else None, **self._totals(rows, sim, time.perf_counter() - t0), **sched.summary(),
-               **gate.summary(rows, end)}
+               **gate.summary(rows, end), **_rounds_record(st)}
         ft = st.get("finetune")
         if ft is not None:
             fn = _call(ft, self.base)
@@ -532,8 +557,7 @@ class Stages:
         rows, t0, sim, end = [], time.perf_counter(), 0.0, None
         groups = _as_list(st.get("until"))
         sched = LoopSchedule(st)
-        gate = Gate(st)
-        gate.ref = self._ref
+        gate = self._gate(k)
         worlds = int(st.get("worlds", 1))
         extra = {"worlds": worlds, **({"parallel": int(st["parallel"])} if st.get("parallel") is not None else {})} \
             if worlds > 1 else {}
@@ -576,7 +600,7 @@ class Stages:
         rec = {"stage": name, "index": k, "agents": st["agents"], "rounds": len(rows), "end": end,
                "wall_s": round(time.perf_counter() - t0, 2), "sim_s": sim, "members": members, "rules": rules,
                "last": rows[-1] if rows else None, **self._totals(rows, sim, time.perf_counter() - t0), **sched.summary(),
-               **gate.summary(rows, end), **({"worlds": worlds} if worlds > 1 else {})}
+               **gate.summary(rows, end), **_rounds_record(st), **({"worlds": worlds} if worlds > 1 else {})}
         self.done[name] = rec
         if o is not None:
             o.mkdir(parents=True, exist_ok=True)
@@ -600,6 +624,10 @@ class Stages:
         if st.get("max_sim_s") is not None and sim >= st["max_sim_s"]:
             return "max_sim_s"
         return None
+
+    def _gate(self, k: int) -> "Gate":
+        """Stage k's gate, its references taken from the records of the stages before it."""
+        return Gate(self.spec["stages"][k], self.names[:k], self.done)
 
     def _server_rps(self, st: dict):
         """A measured throughput of one server (req/s) for the speed numbers: the stage's or the file's server_rps."""
@@ -689,6 +717,48 @@ class Stages:
         return summary
 
 
+def _rounds(st: dict, first: int | None) -> int:
+    """A stage's `rounds`: a number, {per_robots: a, min, max} (round(a * agents)) or {log2: b, min, max}
+    (min + b * log2(agents / agents of the first group stage)), clamped to [min, max]."""
+    v, name = st["rounds"], st.get("name")
+    if isinstance(v, dict):
+        if set(v) - {"per_robots", "log2", "min", "max"} or ("per_robots" in v) == ("log2" in v):
+            raise StageError(f"stage {name}: rounds is a number, {{per_robots, min, max}} or {{log2, min, max}}")
+        lo, hi = int(v.get("min", 1)), v.get("max")
+        n = st["agents"]
+        if "per_robots" in v:
+            x = round(float(v["per_robots"]) * n)
+        else:
+            x = lo + round(float(v["log2"]) * float(np.log2(n / (first or n))))
+        v = max(lo, x if hi is None else min(int(hi), x))
+    if isinstance(v, bool) or not isinstance(v, int) or v < 1:
+        raise StageError(f"stage {name}: rounds is a positive integer")
+    return v
+
+
+def _rounds_record(st: dict) -> dict:
+    """A stage record's rounds_set (the resolved `rounds`) and rounds_rule (the scaling rule it came from)."""
+    if st.get("rounds") is None:
+        return {}
+    return {"rounds_set": st["rounds"], **({"rounds_rule": st["rounds_rule"]} if "rounds_rule" in st else {})}
+
+
+def _apply_defaults(spec: dict) -> None:
+    """The file's `defaults: {group: {...}, isolated: {...}}`: stage keys for every group (not isolated) or isolated
+    stage that does not set them itself; a `gate` merges key by key, the stage's own keys winning."""
+    d = spec.get("defaults")
+    if d is None:
+        return
+    if not isinstance(d, dict) or set(d) - {"group", "isolated"}:
+        raise StageError("defaults has the keys group and isolated (stage keys for those stages)")
+    for s in spec["stages"]:
+        for key, v in (d.get("isolated" if s.get("isolated") else "group") or {}).items():
+            if key == "gate" and isinstance(v, dict) and isinstance(s.get("gate"), dict):
+                s["gate"] = {**copy.deepcopy(v), **s["gate"]}
+            elif key not in s:
+                s[key] = copy.deepcopy(v)
+
+
 def _schedule(st: dict):
     """A stage's loop_time_schedule as (steps, key, tol), or None; a list is the steps."""
     v = st.get("loop_time_schedule")
@@ -709,48 +779,116 @@ def _schedule(st: dict):
     return [float(x) for x in steps], str(d.get("key", "score.mean")), float(d.get("tol", 0.0))
 
 
+def _speed(row: dict):
+    """A round's speed: simulated seconds per wall second (realtime_factor, else sim_s over wall_t1 - wall_t0)."""
+    v = row.get("realtime_factor")
+    if v is not None:
+        return v
+    w = (row.get("wall_t1") or 0.0) - (row.get("wall_t0") or 0.0)
+    return round(row["sim_s"] / w, 3) if row.get("sim_s") is not None and w > 0 else None
+
+
+GATE_CAPS = ("max_rounds", "min_rounds", "max_wall_s", "max_sim_s", "on_gate_fail")
+
+
 class Gate:
-    """A stage's skill-length gate: target_call_interval_s (simulated seconds per model call a round must reach; a
-    stage name: that stage's last value) and score_floor (none | first_round | a number: the round's score.mean may not
-    be below it). With a gate the stage runs rounds until the gate (and its until conditions, if any) hold; ended by a
-    cap first, its record has status gate_not_reached and the later stages do not run (on_gate_fail: stop | continue)."""
+    """A stage's gate: floors that must all hold in the same round before the stage ends (and the next one starts).
 
-    def __init__(self, st: dict):
-        self.target = st.get("target_call_interval_s")
-        self.floor = st.get("score_floor", "none")
-        self.on = self.target is not None
-        if self.on and not isinstance(self.target, str) and (isinstance(self.target, bool) or
-                                                             not isinstance(self.target, (int, float)) or self.target <= 0):
-            raise StageError(f"stage {st.get('name')}: target_call_interval_s must be positive seconds or a stage name")
-        if self.floor not in ("none", "first_round", None) and (isinstance(self.floor, bool) or
-                                                                not isinstance(self.floor, (int, float))):
-            raise StageError(f"stage {st.get('name')}: score_floor is none, first_round or a number")
-        if st.get("on_gate_fail", "stop") not in ("stop", "continue"):
-            raise StageError(f"stage {st.get('name')}: on_gate_fail is stop or continue")
-        self.ref = None  # set by the Stages that runs it, for a target given as a stage name
+        gate: {score_floor: previous_stage, score_tol: 0.05,              # score.mean
+               target_call_interval_s: previous_stage, call_interval_tol: 0,   # simulated seconds per model call
+               speed_floor: previous_stage, speed_tol: 0.1,               # realtime_factor (simulated / wall seconds)
+               max_rounds: 5, on_gate_fail: stop}
 
-    def _target(self):
-        return self.ref(self.target, "call_interval_s") if isinstance(self.target, str) and self.ref else self.target
+    A floor is a number, first_round (this stage's first round), previous_stage (the previous stage's final round) or
+    an earlier stage's name (its final round); none or absent is off. A round holds a floor when its value is at least
+    reference - tol * |reference|. target_call_interval_s and score_floor may also be stage keys; the gate's keys win.
+    With a gate the stage runs rounds until every floor (and its until conditions, if any) hold; ended by a cap first,
+    its record has status gate_not_reached and the later stages do not run (on_gate_fail: stop | continue)."""
+
+    FLOORS = (("score", "score_floor", "score_tol", "score.mean"),
+              ("call_interval", "target_call_interval_s", "call_interval_tol", "call_interval_s"),
+              ("speed", "speed_floor", "speed_tol", "realtime_factor"))
+
+    def __init__(self, st: dict, earlier: list | None = None, done: dict | None = None):
+        name = st.get("name")
+        g = st.get("gate") or {}
+        if not isinstance(g, dict):
+            raise StageError(f"stage {name}: gate is a mapping of floors and caps")
+        spec = {**{k: st[k] for k in ("score_floor", "target_call_interval_s") if k in st}, **g}
+        known = {k for f in self.FLOORS for k in f[1:3]} | set(GATE_CAPS)
+        if set(spec) - known:
+            raise StageError(f"stage {name}: gate keys are {sorted(known)}, not {sorted(set(spec) - known)}")
+        self.done = done if done is not None else {}
+        self.prev = earlier[-1] if earlier else None
+        self.floors = []
+        for kind, key, tkey, measured in self.FLOORS:
+            v, tol = spec.get(key), spec.get(tkey, 0.0)
+            if v is None or v == "none":
+                continue
+            if isinstance(v, bool) or not isinstance(v, (int, float, str)) or \
+                    (not isinstance(v, str) and kind != "score" and v <= 0):
+                raise StageError(f"stage {name}: {key} is none, first_round, previous_stage, a stage name or a "
+                                 f"{'number' if kind == 'score' else 'positive number'}")
+            if isinstance(v, str) and v != "first_round" and earlier is not None and \
+                    (v not in earlier if v != "previous_stage" else not earlier):
+                raise StageError(f"stage {name}: {key} {v!r} needs an earlier stage")
+            if isinstance(tol, bool) or not isinstance(tol, (int, float)) or tol < 0:
+                raise StageError(f"stage {name}: {tkey} is a fraction >= 0")
+            self.floors.append({"floor": kind, "key": key, "spec": v, "tol": float(tol), "measure": measured})
+        self.on = bool(self.floors)
+        mr = spec.get("min_rounds", st.get("min_rounds", 1))
+        if isinstance(mr, bool) or not isinstance(mr, int) or mr < 1:
+            raise StageError(f"stage {name}: min_rounds is a positive integer")
+        self.min_rounds = mr
+        if spec.get("on_gate_fail", st.get("on_gate_fail", "stop")) not in ("stop", "continue"):
+            raise StageError(f"stage {name}: on_gate_fail is stop or continue")
+
+    @staticmethod
+    def _measure(f: dict, row: dict | None):
+        if row is None:
+            return None
+        return _speed(row) if f["floor"] == "speed" else _value(row, f["measure"])
+
+    def _reference(self, f: dict, rows: list):
+        v = f["spec"]
+        if not isinstance(v, str):
+            return float(v)
+        if v == "first_round":
+            return self._measure(f, rows[0]) if rows else None
+        stage = self.prev if v == "previous_stage" else v
+        if stage not in self.done:
+            raise StageError(f"a gate refers to stage {stage!r}, which has not run")
+        return self._measure(f, self.done[stage].get("last"))
+
+    def _threshold(self, f: dict, rows: list):
+        ref = self._reference(f, rows)
+        return ref, None if ref is None else ref - f["tol"] * abs(ref)
+
+    def _held(self, f: dict, rows: list, row: dict) -> bool:
+        _, t = self._threshold(f, rows)
+        x = self._measure(f, row)
+        return x is not None and (t is None or x >= t)
 
     def holds(self, rows: list) -> bool:
-        if not self.on:
-            return True
-        r = rows[-1]
-        t, x = self._target(), r.get("call_interval_s")
-        if t is None or x is None or x < t:
-            return False
-        if self.floor in ("none", None):
-            return True
-        f = _value(rows[0], "score.mean") if self.floor == "first_round" else float(self.floor)
-        s = _value(r, "score.mean")
-        return f is None or (s is not None and s >= f)
+        return not self.on or all(self._held(f, rows, rows[-1]) for f in self.floors)
 
     def summary(self, rows: list, end: str | None) -> dict:
         if not self.on:
             return {}
-        reached = bool(rows) and self.holds(rows)
-        return {"gate": {"target_call_interval_s": self._target(), "score_floor": self.floor, "reached": reached,
-                         "rounds": len(rows), "call_interval_s": rows[-1].get("call_interval_s") if rows else None,
+        floors = []
+        for f in self.floors:
+            ref, t = self._threshold(f, rows) if rows else (None, None)
+            floors.append({"floor": f["floor"], "key": f["key"], "spec": f["spec"], "tol": f["tol"], "reference": ref,
+                           "threshold": t, "values": [self._measure(f, r) for r in rows],
+                           "held": [self._held(f, rows, r) for r in rows]})
+        each = [all(x["held"][i] for x in floors) for i in range(len(rows))]
+        reached = len(rows) >= self.min_rounds and bool(rows) and each[-1]
+        ci = next((x for x in floors if x["floor"] == "call_interval"), None)
+        sf = next((x["spec"] for x in floors if x["floor"] == "score"), "none")
+        return {"gate": {"target_call_interval_s": ci["threshold"] if ci else None, "score_floor": sf,
+                         "reached": reached, "rounds": len(rows), "min_rounds": self.min_rounds,
+                         "ended_by": "gate" if end in ("gate", "until") else "cap", "floors": floors, "held": each,
+                         "call_interval_s": rows[-1].get("call_interval_s") if rows else None,
                          "status": "gate_reached" if reached else "gate_not_reached"}}
 
 
