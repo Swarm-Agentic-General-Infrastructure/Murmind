@@ -279,6 +279,9 @@ def main(argv=None) -> None:
                     help="parent of a refill: uniform | fitness | tournament[:k] | local[:radius] (scores: own deliveries)")
     ap.add_argument("--window", type=float, default=60.0, help="simulated seconds between evidence updates and records")
     ap.add_argument("--hours", type=float, default=10.0, help="simulated hours to run")
+    ap.add_argument("--target-call-interval", type=float, default=None,
+                    help="skill-length gate: end the run after the first window whose call_interval_s (simulated seconds "
+                         "per model call) reaches this; summary.json gate says whether it did")
     ap.add_argument("--wall-limit", type=float, default=0.0, help="stop after this many wall seconds (0: no limit)")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--urls", nargs="*", default=[])
@@ -568,6 +571,10 @@ def main(argv=None) -> None:
                 t_ckpt = time.perf_counter()
             if a.wall_limit and time.perf_counter() - t_wall0 > a.wall_limit:
                 break
+            ci = demo.trade[-1].get("call_interval_s") if demo.trade else None
+            if a.target_call_interval is not None and ci is not None and ci >= a.target_call_interval:
+                demo.gate_window = demo.window - 1
+                break
     if rec:
         rec.close()
     life.close()
@@ -580,6 +587,10 @@ def main(argv=None) -> None:
                "tradeoff": _tradeoff(demo.trade), "skill_time": skill_time(demo),
                "loops": {"call_share": round(demo.loop_calls / demo.call_rows, 4) if demo.call_rows else 0.0,
                          **loop_cycles(ctrl.cog, None)}}
+    if a.target_call_interval is not None:
+        g = getattr(demo, "gate_window", None)
+        summary["gate"] = {"target_call_interval_s": a.target_call_interval, "reached": g is not None, "window": g,
+                           "status": "gate_reached" if g is not None else "gate_not_reached"}
     ran = w.time - t_sim0
     summary["speed"] = demo.meter.total(ran, demo.robot_s / ran if ran > 0 else 0.0, summary["wall_s"])
     (out / "summary.json").write_text(json.dumps(summary, indent=1, default=float))

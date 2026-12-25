@@ -19,6 +19,11 @@ stages:
   - name: individual
     agents: 6
     isolated: true
+    # skill-length gate (off here): rounds go on until a round's call_interval_s reaches the target; a cap first ends
+    # the stage as gate_not_reached and the group stages do not start (on_gate_fail: continue runs them anyway)
+    # target_call_interval_s: 30
+    # score_floor: first_round
+    # on_gate_fail: stop
     duration: 180
     runner: {args: [--alone]}
     max_rounds: 1

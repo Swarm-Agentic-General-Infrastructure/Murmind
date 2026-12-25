@@ -112,6 +112,8 @@ A stage with `worlds: K` runs its members in K worlds side by side, each with it
 
 `murmind stages timeline <out>` writes `timeline.csv` and `timeline.json`: every window of every round of a staged run on one wall clock (seconds since the run started) and one simulated clock counted on across rounds, with speed, robots, model calls, requests per second, latency, the bound that held, and every join (stage, robot, simulated and wall time).
 
+A stage's `target_call_interval_s` is a skill-length gate: the stage runs rounds until a round's `call_interval_s` reaches it (with `score_floor: first_round` or a number, also without the score falling below that). A cap reached first (`max_rounds`, `max_wall_s`, `max_sim_s`) ends the stage with `gate.status: gate_not_reached`, and with `on_gate_fail: stop` (the default) the later stages do not start. `continuous.py --target-call-interval` ends a single run at the first window that reaches it.
+
 A stage's `loop_time_schedule: {steps: [30, 60, 120, 300], key: score.mean, tol: 0.0}` starts loops short and lets them run one step longer after each round whose score did not drop (by more than tol); each round row records its `loop_time_cap`. The cap only shortens how long a loop runs; new loops keep their own max_time, so the same loops run longer once the cap rises.
 
 ## Outputs

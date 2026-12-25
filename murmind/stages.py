@@ -28,6 +28,9 @@ A stage file names a scenario (with `libraries` and model-controlled agents) and
         loop_time_schedule: {steps: [30, 60, 120, 300], key: score.mean, tol: 0.0}
                                        # how long loops run: from 30 s, one step up after each round whose key did not
                                        # drop by more than tol (relative); each round row has loop_time_cap
+        target_call_interval_s: 30     # skill-length gate: rounds go on until a round's call_interval_s reaches 30 s
+        score_floor: first_round       # ... and its score.mean is not below the first round's (none | <number>)
+        on_gate_fail: stop             # a cap (max_rounds, max_wall_s, max_sim_s) came first: stop here | continue
         worlds: 5                      # runner stages: the members split into worlds with clocks of their own
         parallel: 5                    # worlds run at once (default all)
       - name: group_20
@@ -223,6 +226,7 @@ class Stages:
             if w > 1 and float((s.get("join") or {}).get("every_s", 0.0)) > 0:
                 raise StageError(f"stage {s['name']}: worlds > 1 runs every member from the start (no join.every_s)")
             _schedule(s)
+            Gate(s)
         # a group phase leaves its members' skills room to grow: its bounds are not below an earlier stage's
         for key in ("max_blocks", "max_length", "max_alts", "max_conds", "max_repeat", "max_depth"):
             top = None
@@ -429,6 +433,8 @@ class Stages:
         rows, t0, sim, end = [], time.perf_counter(), 0.0, None
         groups = _as_list(st.get("until"))
         sched = LoopSchedule(st)
+        gate = Gate(st)
+        gate.ref = self._ref
         meter = None
         for rnd in range(int(st.get("max_rounds", 10))):
             if sched.on:
@@ -471,13 +477,7 @@ class Stages:
                                   "kept_social": row["kept_social"], "bad_share": row["bad_share"]}), flush=True)
             for i, m in enumerate(members):
                 m["score"] = 0.5 * m.get("score", 0.0) + float(scores[slots[i]])
-            if rnd + 1 >= int(st.get("min_rounds", 1)) and not queue and \
-                    any(group_holds(g, rows, self._ref) for g in groups):
-                end = "until"
-            elif st.get("max_wall_s") is not None and time.perf_counter() - t0 >= st["max_wall_s"]:
-                end = "max_wall_s"
-            elif st.get("max_sim_s") is not None and sim >= st["max_sim_s"]:
-                end = "max_sim_s"
+            end = self._end(st, rows, rnd, queue, groups, t0, sim, gate)
             if end is not None:
                 break
             if evolve == "vary":
@@ -492,7 +492,8 @@ class Stages:
         self.pool.update(libs.pool)
         rec = {"stage": name, "index": k, "agents": st["agents"], "rounds": len(rows), "end": end,
                "wall_s": round(time.perf_counter() - t0, 2), "sim_s": sim, "members": members, "rules": rules,
-               "last": rows[-1] if rows else None, **self._totals(rows, sim, time.perf_counter() - t0), **sched.summary()}
+               "last": rows[-1] if rows else None, **self._totals(rows, sim, time.perf_counter() - t0), **sched.summary(),
+               **gate.summary(rows, end)}
         ft = st.get("finetune")
         if ft is not None:
             fn = _call(ft, self.base)
@@ -531,6 +532,8 @@ class Stages:
         rows, t0, sim, end = [], time.perf_counter(), 0.0, None
         groups = _as_list(st.get("until"))
         sched = LoopSchedule(st)
+        gate = Gate(st)
+        gate.ref = self._ref
         worlds = int(st.get("worlds", 1))
         extra = {"worlds": worlds, **({"parallel": int(st["parallel"])} if st.get("parallel") is not None else {})} \
             if worlds > 1 else {}
@@ -564,13 +567,7 @@ class Stages:
             if self.verbose:
                 print(json.dumps({kk: row.get(kk) for kk in ("stage", "round", "members", "per_robot_per_min",
                                                              "call_interval_s", "kept_social", "bad_share")}), flush=True)
-            if rnd + 1 >= int(st.get("min_rounds", 1)) and not queue and \
-                    any(group_holds(g, rows, self._ref) for g in groups):
-                end = "until"
-            elif st.get("max_wall_s") is not None and time.perf_counter() - t0 >= st["max_wall_s"]:
-                end = "max_wall_s"
-            elif st.get("max_sim_s") is not None and sim >= st["max_sim_s"]:
-                end = "max_sim_s"
+            end = self._end(st, rows, rnd, queue, groups, t0, sim, gate)
             if end is not None:
                 break
         end = end or "max_rounds"
@@ -579,7 +576,7 @@ class Stages:
         rec = {"stage": name, "index": k, "agents": st["agents"], "rounds": len(rows), "end": end,
                "wall_s": round(time.perf_counter() - t0, 2), "sim_s": sim, "members": members, "rules": rules,
                "last": rows[-1] if rows else None, **self._totals(rows, sim, time.perf_counter() - t0), **sched.summary(),
-               **({"worlds": worlds} if worlds > 1 else {})}
+               **gate.summary(rows, end), **({"worlds": worlds} if worlds > 1 else {})}
         self.done[name] = rec
         if o is not None:
             o.mkdir(parents=True, exist_ok=True)
@@ -591,6 +588,18 @@ class Stages:
                                                        "forbidden": sorted(rules.forbidden), "keep": rules.keep}
             (o / "stage.json").write_text(json.dumps(out, indent=1, default=_jsonable))
         return rec
+
+    def _end(self, st: dict, rows: list, rnd: int, queue: int, groups: list, t0: float, sim: float, gate) -> str | None:
+        """Why the stage ends after this round, or None: its until conditions (and the gate, when set) hold, or a cap
+        is reached (max_wall_s, max_sim_s)."""
+        if (gate.on or groups) and rnd + 1 >= int(st.get("min_rounds", 1)) and not queue and gate.holds(rows) and \
+                (not groups or any(group_holds(g, rows, self._ref) for g in groups)):
+            return "until" if groups or not gate.on else "gate"
+        if st.get("max_wall_s") is not None and time.perf_counter() - t0 >= st["max_wall_s"]:
+            return "max_wall_s"
+        if st.get("max_sim_s") is not None and sim >= st["max_sim_s"]:
+            return "max_sim_s"
+        return None
 
     def _server_rps(self, st: dict):
         """A measured throughput of one server (req/s) for the speed numbers: the stage's or the file's server_rps."""
@@ -658,15 +667,22 @@ class Stages:
 
     def run(self) -> dict:
         t0 = time.perf_counter()
+        stopped = None
         try:
             for k in range(len(self.spec["stages"])):
-                self.run_stage(k)
+                rec = self.run_stage(k)
+                st = self.spec["stages"][k]
+                if rec.get("gate") is not None and not rec["gate"]["reached"] and st.get("on_gate_fail", "stop") == "stop" \
+                        and k + 1 < len(self.spec["stages"]):
+                    stopped = {"after": rec["stage"], "reason": "gate_not_reached"}
+                    break
         finally:
             from murmind.scenario import _close_backends
 
             _close_backends(self.backends)
         summary = {"stages": [{kk: v for kk, v in r.items() if kk not in ("members", "rules")}
-                              for r in self.done.values()], "wall_s": round(time.perf_counter() - t0, 2)}
+                              for r in self.done.values()], "wall_s": round(time.perf_counter() - t0, 2),
+                   **({"stopped": stopped} if stopped else {})}
         if self.out is not None:
             self.out.mkdir(parents=True, exist_ok=True)
             (self.out / "stages.json").write_text(json.dumps(summary, indent=1, default=_jsonable))
@@ -691,6 +707,51 @@ def _schedule(st: dict):
     if unknown:
         raise StageError(f"stage {st.get('name')}: loop_time_schedule takes steps, key, tol, not {sorted(unknown)}")
     return [float(x) for x in steps], str(d.get("key", "score.mean")), float(d.get("tol", 0.0))
+
+
+class Gate:
+    """A stage's skill-length gate: target_call_interval_s (simulated seconds per model call a round must reach; a
+    stage name: that stage's last value) and score_floor (none | first_round | a number: the round's score.mean may not
+    be below it). With a gate the stage runs rounds until the gate (and its until conditions, if any) hold; ended by a
+    cap first, its record has status gate_not_reached and the later stages do not run (on_gate_fail: stop | continue)."""
+
+    def __init__(self, st: dict):
+        self.target = st.get("target_call_interval_s")
+        self.floor = st.get("score_floor", "none")
+        self.on = self.target is not None
+        if self.on and not isinstance(self.target, str) and (isinstance(self.target, bool) or
+                                                             not isinstance(self.target, (int, float)) or self.target <= 0):
+            raise StageError(f"stage {st.get('name')}: target_call_interval_s must be positive seconds or a stage name")
+        if self.floor not in ("none", "first_round", None) and (isinstance(self.floor, bool) or
+                                                                not isinstance(self.floor, (int, float))):
+            raise StageError(f"stage {st.get('name')}: score_floor is none, first_round or a number")
+        if st.get("on_gate_fail", "stop") not in ("stop", "continue"):
+            raise StageError(f"stage {st.get('name')}: on_gate_fail is stop or continue")
+        self.ref = None  # set by the Stages that runs it, for a target given as a stage name
+
+    def _target(self):
+        return self.ref(self.target, "call_interval_s") if isinstance(self.target, str) and self.ref else self.target
+
+    def holds(self, rows: list) -> bool:
+        if not self.on:
+            return True
+        r = rows[-1]
+        t, x = self._target(), r.get("call_interval_s")
+        if t is None or x is None or x < t:
+            return False
+        if self.floor in ("none", None):
+            return True
+        f = _value(rows[0], "score.mean") if self.floor == "first_round" else float(self.floor)
+        s = _value(r, "score.mean")
+        return f is None or (s is not None and s >= f)
+
+    def summary(self, rows: list, end: str | None) -> dict:
+        if not self.on:
+            return {}
+        reached = bool(rows) and self.holds(rows)
+        return {"gate": {"target_call_interval_s": self._target(), "score_floor": self.floor, "reached": reached,
+                         "rounds": len(rows), "call_interval_s": rows[-1].get("call_interval_s") if rows else None,
+                         "status": "gate_reached" if reached else "gate_not_reached"}}
 
 
 class LoopSchedule:

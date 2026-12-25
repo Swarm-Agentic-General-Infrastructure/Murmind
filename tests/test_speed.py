@@ -230,3 +230,39 @@ def test_prompt_puts_the_library_ahead_of_the_observation():
     assert a.index('"skills"') < a.index('"event"') and shared > a.index('"event"')  # system and library shared
     c = default_prompt(0, Event(EventKind.HEARTBEAT, 1.0), obs(1.0, 2.0), "S", stable_first=False)
     assert c.index('"skills"') > c.index('"observation"')
+
+
+GATE: list = []
+
+
+def gate_round(stage, round, members, **_):
+    """A runner whose skills get longer every round: call_interval_s 10, 20, 30, ...; score 1.0 then 0.5 later."""
+    GATE.append((stage["name"], round))
+    return {"row": {"call_interval_s": 10.0 * (round + 1), "score": {"mean": 1.0 if round < 2 else 0.5}},
+            "members": [{"library": [], "alleles": {}, "score": 0.0} for _ in members]}
+
+
+def test_skill_length_gate(tmp_path):
+    import sys
+
+    call = f"{Path(__file__).resolve()}:gate_round"
+    two = [{"name": "solo", "agents": 2, "isolated": True, "duration": 10, "max_rounds": 6,
+            "target_call_interval_s": 25},
+           {"name": "g", "agents": 2, "duration": 10, "max_rounds": 1}]
+    r = Stages({"runner": {"call": call}, "stages": two}, out=tmp_path / "a").run()
+    solo = r["stages"][0]
+    assert solo["rounds"] == 3 and solo["end"] == "gate" and solo["gate"]["reached"] and len(r["stages"]) == 2
+    two[0]["score_floor"] = "first_round"  # round 3 reaches 30 s but its score fell: the gate never holds
+    two[0]["max_rounds"] = 4
+    r = Stages({"runner": {"call": call}, "stages": two}, out=tmp_path / "b").run()
+    assert r["stages"][0]["gate"]["status"] == "gate_not_reached" and r["stages"][0]["end"] == "max_rounds"
+    assert len(r["stages"]) == 1 and r["stopped"] == {"after": "solo", "reason": "gate_not_reached"}
+    two[0]["on_gate_fail"] = "continue"
+    r = Stages({"runner": {"call": call}, "stages": two}, out=tmp_path / "c").run()
+    assert len(r["stages"]) == 2 and "stopped" not in r
+    two[0]["score_floor"] = 0.4
+    assert Stages({"runner": {"call": call}, "stages": two}, out=tmp_path / "d").run()["stages"][0]["rounds"] == 3
+    with pytest.raises(StageError):
+        Stages({"runner": {"call": call}, "stages": [{"name": "s", "agents": 1, "duration": 1,
+                                                      "target_call_interval_s": -1}]})
+    assert sys.modules  # the runner module was loaded from this file
