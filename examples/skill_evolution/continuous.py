@@ -478,6 +478,8 @@ def main(argv=None) -> None:
                            clock=lambda: w.time, against=a.value_against,
                            measure="per_second" if a.value_per == "time" else "rate")
         value.later = Later(window=a.value_horizon)
+        if stage is not None and stage.get("values"):  # a stage's value_carry: skill values of the rounds before
+            value.seed(stage["values"])
     ctrl = (primitives.PrimitiveForagers if a.controller == "primitive" else foragers.EvolvingForagers)(scene, p, a.seed)
     sizes = [a.seeds // a.clusters + (1 if j < a.seeds % a.clusters else 0) for j in range(a.clusters)]
     xy = w.objects.pos.numpy()[scene.seed_ids, :2]
@@ -595,7 +597,7 @@ def main(argv=None) -> None:
     summary["speed"] = demo.meter.total(ran, demo.robot_s / ran if ran > 0 else 0.0, summary["wall_s"])
     (out / "summary.json").write_text(json.dumps(summary, indent=1, default=float))
     if stage is not None:
-        write_members(out, w, scene, libs)
+        write_members(out, w, scene, libs, values="values" in stage)
     backend.close()
 
 
@@ -624,7 +626,8 @@ def load_stage(a, libs) -> dict:
                                      keep=rules.get("keep", True), max_loop_time=rules.get("max_loop_time")))
     if st.get("loop_time_cap") is not None:  # a stage's loop_time_schedule: how long loops run in this round
         skillkit.set_limits(loop_time_cap=float(st["loop_time_cap"]))
-    return {"present": len(slots), "joins": joins, "skills": recs, "label": st.get("label") or {}}
+    return {"present": len(slots), "joins": joins, "skills": recs, "label": st.get("label") or {},
+            **({"values": st["values"]} if "values" in st else {})}
 
 
 def set_library(libs, k: int, m: dict) -> None:
@@ -687,9 +690,10 @@ def stage_measures(libs, alive) -> dict:
             "kept_social": sum(1 for s in held if "social" in skill_categories(s))}
 
 
-def write_members(out: Path, w, scene, libs) -> None:
+def write_members(out: Path, w, scene, libs, values: bool = False) -> None:
     """members.json: every slot's library, alleles and own deliveries in the run (slot k is member k of the stage),
-    and the pool records of the skills they hold (dependencies first)."""
+    and the pool records of the skills they hold (dependencies first); values: also the skill values at the end
+    (SkillValue.carried), for the next round of a stage with value_carry."""
     held = set()
     for lib in libs.libs:
         held |= set(lib)
@@ -710,12 +714,16 @@ def write_members(out: Path, w, scene, libs) -> None:
     members = [{"library": list(libs.libs[k]), "alleles": libs.alleles[k], "alive": bool(alive[k]),
                 "delivered": int(d[k])} for k in range(w.n)]
     skills = [{k: libs.pool[s][k] for k in ("name", "kind", "description", "definition")} for s in order]
-    (out / "members.json").write_text(json.dumps({"members": members, "skills": skills}, default=float))
+    got = {"members": members, "skills": skills}
+    if values:
+        got["values"] = libs.value.carried() if libs.value is not None else {}
+    (out / "members.json").write_text(json.dumps(got, default=float))
 
 
 def stage_round(stage: dict, round: int, members: list, present: int, joins: list, rules, seed: int, out, device: str,
                 pool: dict, args: list | None = None, urls: list | None = None, python: str | None = None, worlds: int = 1,
-                parallel: int | None = None, loop_time_cap: float | None = None, **_) -> dict:
+                parallel: int | None = None, loop_time_cap: float | None = None, values: dict | None = None,
+                **_) -> dict:
     """A round of a murmind stages stage run by this script (runner: {call: "continuous.py:stage_round", args: [...]}):
     members[:present] are there from the start, members[present:] join at the times `joins`; `args` are the flags of
     the run (world, model, operators), followed by --urls (`urls`, none: the mock model), --n, --seed, --hours (the
@@ -725,6 +733,9 @@ def stage_round(stage: dict, round: int, members: list, present: int, joins: lis
     own clock (out/w<k>, seed seed * 1000 + k), `parallel` of them at once (default all). A world steps at full speed
     until a robot waits for an answer; the worlds share the model servers, so their requests are batched together.
     Every world runs the stage's duration in its own simulated time.
+
+    values (a stage's value_carry): the skill values the runs start from; the result then has the values at the end
+    (summed over the worlds).
 
     Returns the round's row (means over its windows, the last window's libraries and diversity; with worlds, the
     robots' means over the worlds and one entry per world in "worlds"), the members' libraries at the end and the
@@ -745,7 +756,7 @@ def stage_round(stage: dict, round: int, members: list, present: int, joins: lis
         here = present if worlds == 1 else len(part)
         label = {"stage": stage.get("name"), "stage_index": stage.get("index"), "round": round,
                  **({"world": k} if worlds > 1 else {})}
-        _stage_file(o, part, here, joins if worlds == 1 else [], rules, pool, loop_time_cap, label)
+        _stage_file(o, part, here, joins if worlds == 1 else [], rules, pool, loop_time_cap, label, values)
         s = seed if worlds == 1 else seed * 1000 + k
         cmd = [python or sys.executable, str(Path(__file__).resolve()), *[str(x) for x in (args or [])],
                *(["--urls", *[str(u) for u in urls]] if urls else []), "--n", str(len(part)), "--seed", str(s),
@@ -764,17 +775,19 @@ def stage_round(stage: dict, round: int, members: list, present: int, joins: lis
             raise subprocess.CalledProcessError(p.returncode, cmd)
     wall = time.perf_counter() - t0
     rows, new = [], []
+    carried = {} if values is not None else None  # the skill values at the end, summed over the worlds
     for k, (o, _, n, s) in enumerate(runs):
-        row, got = _collect(o, pool, tag=f"r{round}w{k}")
+        row, got = _collect(o, pool, tag=f"r{round}w{k}", values=carried)
         rows.append((row, n, s))
         new += got
+    more = {"values": carried} if values is not None else {}
     if worlds == 1:
-        return {"row": rows[0][0], "members": new}
-    return {"row": _merge_rows(rows, float(stage["duration"]), wall, new), "members": new}
+        return {"row": rows[0][0], "members": new, **more}
+    return {"row": _merge_rows(rows, float(stage["duration"]), wall, new), "members": new, **more}
 
 
 def _stage_file(o: Path, members: list, present: int, joins: list, rules, pool: dict,
-                loop_time_cap: float | None = None, label: dict | None = None) -> None:
+                loop_time_cap: float | None = None, label: dict | None = None, values: dict | None = None) -> None:
     """stage.json of one run: the pool records its members hold (dependencies first), its slots and joins, the rules
     and the run-time cap of loops (a stage's loop_time_schedule)."""
     held = {s for m in members for s in m.get("library") or []}
@@ -800,18 +813,25 @@ def _stage_file(o: Path, members: list, present: int, joins: list, rules, pool: 
                                                     if getattr(rules, "max_loop_time", None) is not None else {})}}
     if loop_time_cap is not None:
         spec["loop_time_cap"] = float(loop_time_cap)
+    if values is not None:  # a stage's value_carry: the skill values this run starts from
+        spec["values"] = values
     if label:  # stage, stage_index, round (and world): copied into every window record, for timelines
         spec["label"] = {k: v for k, v in label.items() if v is not None}
     (o / "stage.json").write_text(json.dumps(spec, default=float))
 
 
-def _collect(o: Path, pool: dict, tag: str = "w") -> tuple[dict, list]:
+def _collect(o: Path, pool: dict, tag: str = "w", values: dict | None = None) -> tuple[dict, list]:
     """The row of one run (means over its windows) and its members; the skills it made join the pool (a definition
     new to the pool under a name the pool holds is renamed, murmind.stages.merge_records)."""
     from murmind.stages import merge_records
 
     got = json.loads((o / "members.json").read_text())
     names = merge_records(pool, got["skills"], tag=tag)
+    if values is not None:  # the run's skill values at the end (value_carry), under the pool's names, summed
+        for sk, t in (got.get("values") or {}).items():
+            d = values.setdefault(names.get(sk, sk), {})
+            for kk, v in t.items():
+                d[kk] = d.get(kk, 0.0) + float(v)
     rows = [json.loads(x) for x in open(o / "generations.jsonl") if x.strip()]
     summ = json.loads((o / "summary.json").read_text())
 

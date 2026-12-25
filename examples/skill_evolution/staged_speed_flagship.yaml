@@ -1,0 +1,55 @@
+# The settings of the speed demo: staged training in the continuing foraging world of continuous.py, tuned so the
+# robots learn long skills early and call the model less as the group grows. These are the demo's settings, not
+# defaults of murmind stages; staged_primitives.yaml is the plain example.
+#   murmind stages examples/skill_evolution/staged_speed_flagship.yaml --out runs/flagship --device cpu
+#   murmind stages examples/skill_evolution/staged_speed_flagship.yaml --set 'runner.urls=["http://host:8000/v1"]'
+# 1. individual: 10 robots alone until their skills cover 30 simulated seconds per model call (at least 4 rounds,
+#    at most 12), exploration decaying by 0.85 per round.
+# 2. groups of 10, 20, 40 and 80: rounds grow with the group (4, 6, 8, 10), exploration decays by 0.85 per round,
+#    a round worse than the best one so far (score or seconds per call, by more than 5%) is undone, skill values
+#    carry over from round to round (x 0.7), and each stage reports whether calls per minute and score converged.
+seed: 0
+runner:
+  call: continuous.py:stage_round
+  args: [--controller, primitive, --seeds, 60, --clusters, 2, --half-size, 5.4, --lifespan, 300, --first-life, 0.5, 1.5,
+         --regrow, 0.12, --window, 60, --heartbeat, 10, --replace, --keep-logs, 1, --latency, "fixed:2",
+         --value, shared, --value-against, others, --value-min, 10, --value-decay, 0.97, --value-forget]
+defaults:
+  group:
+    rounds: {log2: 2, min: 4}                                  # demo setting: 4 + 2 per doubling of the group
+    schedules:                                                 # demo setting: exploration decays per round
+      p_summarize: {start: 0.15, factor: 0.85, min: 0.02}
+      p_chain: {start: 0.15, factor: 0.85, min: 0.02}
+      p_edit: {start: 0.15, factor: 0.85, min: 0.02}
+    keep_best: {metric: both, tol: 0.05}                       # demo setting
+    value_carry: 0.7                                           # demo setting
+    converge: {k: 3, cv: 0.1, keys: [calls_per_min, score.mean]}
+    allowed: [environment, social]
+    duration: 300
+    runner: {args: [--social, --transfer, periodic, --transfer-pick, value, --transfer-accept, value,
+                    --create-needs, environment, social]}
+stages:
+  - name: individual
+    agents: 10
+    isolated: true
+    duration: 300
+    runner: {args: [--alone]}
+    gate: {target_call_interval_s: 30, min_rounds: 4, max_rounds: 12, on_gate_fail: continue}   # demo setting
+    schedules:
+      p_summarize: {start: 0.3, factor: 0.85, min: 0.05}
+      p_chain: {start: 0.3, factor: 0.85, min: 0.05}
+    keep_best: {metric: both, tol: 0.05}
+    value_carry: 0.7
+    converge: {k: 3, cv: 0.1}
+  - name: group_10
+    agents: 10
+    join: {from: individual, sample: diverse, start: 2, every_s: 30}
+  - name: group_20
+    agents: 20
+    join: {every_s: 15}
+  - name: group_40
+    agents: 40
+    join: {every_s: 7.5}
+  - name: group_80
+    agents: 80
+    join: {every_s: 3.75}

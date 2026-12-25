@@ -356,3 +356,114 @@ def test_rounds_fixed_and_scaled_with_the_robots(tmp_path):
                 {"rounds": {"step": 1}}):
         with pytest.raises(StageError):
             Stages({"runner": {"call": call}, "stages": [dict(stages[0], **bad)]})
+
+
+def plan_round(stage, round, members, out=None, args=None, values=None, p_edit=None, **_):
+    """A runner that records its options and plays `mock` rows; its skill library grows by one skill per round and its
+    values count one call per round on top of the carried ones."""
+    Path(out).mkdir(parents=True, exist_ok=True)  # what it was given, for the test
+    (Path(out) / "seen.json").write_text(json.dumps({"args": list(args or []), "values": values, "p_edit": p_edit}))
+    ci, sc, rf = stage["mock"][min(round, len(stage["mock"]) - 1)]
+    out = {"row": {"call_interval_s": ci, "score": {"mean": sc}, "realtime_factor": rf, "calls_per_min": 6.0 / ci},
+           "members": [{"library": list(m.get("library") or []) + [f"s{round}"], "alleles": {}, "score": 0.0}
+                       for m in members]}
+    if values is not None:
+        out["values"] = {"s0": {"calls": (values.get("s0") or {}).get("calls", 0.0) + 1.0, "hits": 1.0}}
+    return out
+
+
+def test_schedules_keep_best_value_carry_and_converge(tmp_path):
+    from murmind.stages import _scheduled
+
+    call = f"{Path(__file__).resolve()}:plan_round"
+    st = {"name": "solo", "agents": 2, "isolated": True, "duration": 10, "max_rounds": 5,
+          "runner": {"args": ["--p-summarize", 0.3], "p_edit": 0.5},
+          "schedules": {"p_summarize": {"start": 0.4, "factor": 0.5, "min": 0.06}, "p_edit": {"start": 0.5, "end": 0.1},
+                        "p_chain": [0.2, 0.1]},
+          "keep_best": {"metric": "both", "tol": 0.1}, "value_carry": 0.5,
+          "converge": {"k": 2, "cv": 0.05},
+          "mock": [(10.0, 1.0, 1.0), (12.0, 0.5, 1.0), (12.0, 1.0, 1.0), (12.0, 1.0, 1.0), (12.0, 1.0, 1.0)]}
+    r = Stages({"runner": {"call": call}, "stages": [st]}, out=tmp_path).run()
+    rows = [json.loads(x) for x in (tmp_path / "0_solo" / "generations.jsonl").read_text().splitlines()]
+    SEEN = [json.loads((tmp_path / "0_solo" / f"r{i:03d}" / "seen.json").read_text()) for i in range(5)]
+    # schedules: exponential (clamped at min), linear over max_rounds, a list per round; passed to the runner
+    assert [x["schedule"]["p_summarize"] for x in rows] == [0.4, 0.2, 0.1, 0.06, 0.06]
+    assert [x["schedule"]["p_edit"] for x in rows] == [0.5, 0.4, 0.3, 0.2, 0.1]
+    assert [x["schedule"]["p_chain"] for x in rows] == [0.2, 0.1, 0.1, 0.1, 0.1]
+    assert SEEN[1]["args"][-4:] == ["--p-summarize", 0.2, "--p-chain", 0.1] and SEEN[1]["p_edit"] == 0.4
+    # keep_best: round 1 lost half its score, so round 2 starts from round 0's libraries
+    assert rows[1]["keep_best"] == {"kept": False, "worse": ["score.mean"], "restored_from": 0}
+    solo = r["stages"][0]
+    assert solo["keep_best"]["restored"] == 1 and solo["keep_best"]["kept_round"] == 4
+    held = json.loads((tmp_path / "0_solo" / "stage.json").read_text())["members"][0]["library"]
+    assert held == ["s0", "s2", "s3", "s4"]
+    # value carry: the runner gets the values of the round before, times 0.5 (after a restore: the kept round's)
+    assert SEEN[0]["values"] == {} and SEEN[1]["values"] == {"s0": {"calls": 0.5, "hits": 0.5}}
+    assert SEEN[2]["values"] == {"s0": {"calls": 0.5, "hits": 0.5}} and rows[0]["values_carried"] == 1
+    # converge: calls per minute and score steady over the last 2 rounds from round 3 on
+    c = solo["converge"]
+    assert c["converged"] and c["first_round"] == 3 and c["keys"]["score.mean"]["cv"] == 0.0
+    assert solo["rounds"] == 5
+    st["converge"]["end"] = True
+    r = Stages({"runner": {"call": call}, "stages": [st]}, out=tmp_path / "b").run()
+    assert r["stages"][0]["rounds"] == 4 and r["stages"][0]["end"] == "converged"
+    assert _scheduled({"schedules": {"x": {"start": 1.0, "end": 0.0}}, "max_rounds": 1}, 0) == {"x": 1.0}
+
+
+def test_round_mechanisms_off_and_errors(tmp_path):
+    call = f"{Path(__file__).resolve()}:plan_round"
+    one = {"name": "s", "agents": 1, "isolated": True, "duration": 1, "max_rounds": 2, "mock": [(1.0, 1.0, 1.0)]}
+    r = Stages({"runner": {"call": call}, "stages": [one]}, out=tmp_path).run()
+    seen = json.loads((tmp_path / "0_s" / "r000" / "seen.json").read_text())
+    assert seen["values"] is None and seen["args"] == [] and not {"keep_best", "converge"} & set(r["stages"][0])
+    for bad in ({"schedules": {"p": {"start": 1}}}, {"schedules": {"p": []}}, {"keep_best": {"metric": "speed"}},
+                {"value_carry": 2}, {"converge": {"k": 1}}):
+        with pytest.raises(StageError):
+            Stages({"runner": {"call": call}, "stages": [dict(one, **bad)]})
+    with pytest.raises(StageError):  # keep_best and value_carry run with a runner
+        Stages({"scenario": {}, "stages": [dict(one, keep_best={"metric": "score"})]})
+
+
+def test_skill_value_carried_and_seeded():
+    from types import SimpleNamespace
+
+    from murmind.skilllearn.value import SkillValue
+
+    libs = SimpleNamespace(libs=[["a"], ["a", "b"]], n=2, generation=0, value=None)
+    v = SkillValue(libs, reference=0.5)
+    v.tally[v.origin[0]["a"]].update(calls=4.0, hits=3.0)
+    got = v.carried()
+    assert got["a"]["calls"] == 4.0 and got["a"]["hits"] == 3.0 and got["b"]["calls"] == 0.0
+    w = SkillValue(SimpleNamespace(libs=[["a"]], n=1, generation=0, value=None), reference=0.5)
+    w.seed({"a": {"calls": 2.0, "hits": 1.5, "skill": "x"}})
+    assert w.of(0, "a")["calls"] == 2.0 and w.of(0, "a")["hits"] == 1.5
+
+
+@pytest.mark.slow
+def test_value_carry_and_schedules_with_the_mock_model(tmp_path, monkeypatch):
+    """continuous.py rounds: the skill values at the end of a round seed the next round's SkillValue (value_carry), and
+    p_summarize follows its schedule as a flag of each run."""
+    import os
+
+    args = RUNNER_ARGS + ["--value", "shared", "--value-min", "1", "--first-life", "0.2", "0.4"]
+    spec = {"seed": 2, "runner": {"call": f"{EXAMPLES / 'continuous.py'}:stage_round", "args": args},
+            "stages": [{"name": "individual", "agents": 4, "isolated": True, "duration": 240, "rounds": 2,
+                        "value_carry": 0.5, "schedules": {"p_summarize": {"start": 1.0, "factor": 0.5}}}]}
+    monkeypatch.setenv("PYTHONPATH", str(Path(__file__).resolve().parents[1]) + os.pathsep + os.environ.get("PYTHONPATH", ""))
+    import importlib
+    import sys
+
+    for m in [m for m in list(sys.modules.values())
+              if str(getattr(m, "__file__", "")).endswith("skill_evolution/primitives.py")]:
+        importlib.reload(m)  # an earlier test's primitives left the registry (conftest), the module stayed loaded
+    Stages(spec, out=tmp_path, device="cpu").run()
+    o = tmp_path / "0_individual"
+    rows = [json.loads(x) for x in (o / "generations.jsonl").read_text().splitlines()]
+    assert [x["schedule"]["p_summarize"] for x in rows] == [1.0, 0.5]
+    end0 = json.loads((o / "r000" / "members.json").read_text())["values"]
+    start1 = json.loads((o / "r001" / "stage.json").read_text())["values"]
+    assert end0 and set(start1) == set(end0)
+    s = next(k for k in end0 if end0[k].get("calls"))
+    assert start1[s]["calls"] == pytest.approx(0.5 * end0[s]["calls"])
+    assert json.loads((o / "r000" / "stage.json").read_text())["values"] == {}
+    assert '"p_summarize": 0.5' in (o / "r001" / "run.json").read_text()  # the run took the scheduled flag

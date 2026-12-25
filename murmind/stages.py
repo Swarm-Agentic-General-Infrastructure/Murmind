@@ -38,6 +38,17 @@ A stage file names a scenario (with `libraries` and model-controlled agents) and
                speed_floor: previous_stage, max_rounds: 20}
                                        # optional floors that must all hold in one round (see Gate); its caps are
                                        # the stage's
+        schedules: {p_summarize: {start: 0.3, factor: 0.85, min: 0.02}, p_edit: {start: 0.2, end: 0.0},
+                    p_chain: [0.3, 0.2, 0.1]}
+                                       # per-round values of numeric options (exponential, linear over max_rounds, a
+                                       # list): runner stages pass them as runner options or --name flags, scenario
+                                       # stages as scenario keys; each round row has schedule
+        keep_best: {metric: both, tol: 0.05}   # runner stages: a round worse than the best so far (score,
+                                       # call_interval_s or both, by more than tol) is undone for the next round
+        value_carry: 0.7               # runner stages: the skill values at the end of a round (times 0.7) start the next
+        converge: {k: 3, cv: 0.1, keys: [calls_per_min, score.mean], end: false}
+                                       # converged: the last k rounds vary by less than cv (std / mean); end: true
+                                       # ends the stage there
         worlds: 5                      # runner stages: the members split into worlds with clocks of their own
         parallel: 5                    # worlds run at once (default all)
       - name: group_20
@@ -239,6 +250,14 @@ class Stages:
                 raise StageError(f"stage {s['name']}: worlds > 1 runs every member from the start (no join.every_s)")
             _schedule(s)
         for i, s in enumerate(self.spec["stages"]):
+            _check_schedules(s)
+            KeepBest(s)
+            Converge(s)
+            c = s.get("value_carry")
+            if c is not None and (isinstance(c, bool) or not isinstance(c, (int, float)) or not 0 <= c <= 1):
+                raise StageError(f"stage {s['name']}: value_carry is a factor in [0, 1]")
+            if (c is not None or s.get("keep_best")) and not (self.spec.get("runner") or s.get("runner")):
+                raise StageError(f"stage {s['name']}: keep_best and value_carry need a runner")
             Gate(s, names[:i])
             for key in GATE_CAPS:  # the gate's caps are the stage's
                 if key in (s.get("gate") or {}):
@@ -460,6 +479,7 @@ class Stages:
         groups = _as_list(st.get("until"))
         sched = LoopSchedule(st)
         gate = self._gate(k)
+        conv = Converge(st)
         meter = None
         for rnd in range(int(st.get("max_rounds", 10))):
             if sched.on:
@@ -467,7 +487,9 @@ class Stages:
             joins = [every * (i + 1) for i in range(queue) if every * (i + 1) < sc.spec.duration] if every > 0 else []
             if every <= 0:
                 queue = 0  # no interval: everyone is there from the start
-            sc, _ = self._scenario(st, len(members) - queue, joins)
+            plan = _scheduled(st, rnd)  # scheduled scenario keys of this round
+            sc, _ = self._scenario({**st, "set": {**(st.get("set") or {}), **plan}} if plan else st,
+                                   len(members) - queue, joins)
             shared["generation"] = rnd
             task = ScenarioTask(sc, (), out=(o / f"r{rnd:03d}") if o is not None and st.get("keep_rounds") else None,
                                 shared=shared)
@@ -494,15 +516,17 @@ class Stages:
                               wall_s=round(time.perf_counter() - tr, 2),
                               **self._measures(libs, alive, run, sc, slots, time.perf_counter() - tr), **speed,
                               **sched.record(), stage_index=k, wall_t0=round(w0, 3), wall_t1=round(time.time(), 3),
-                              sim_s=sc.spec.duration, **({"join_times": [float(t) for t in joins]} if joins else {}))
+                              sim_s=sc.spec.duration, **({"join_times": [float(t) for t in joins]} if joins else {}),
+                              **({"schedule": plan} if plan else {}))
             rows.append({**r["result"], **{kk: v for kk, v in row.items() if kk != "metric"}})
             sched.after(rows)
+            conv.holds(rows)
             if self.verbose:
                 print(json.dumps({"stage": name, "round": rnd, **r["result"], "call_interval_s": row["call_interval_s"],
                                   "kept_social": row["kept_social"], "bad_share": row["bad_share"]}), flush=True)
             for i, m in enumerate(members):
                 m["score"] = 0.5 * m.get("score", 0.0) + float(scores[slots[i]])
-            end = self._end(st, rows, rnd, queue, groups, t0, sim, gate)
+            end = self._end(st, rows, rnd, queue, groups, t0, sim, gate, conv)
             if end is not None:
                 break
             if evolve == "vary":
@@ -518,7 +542,7 @@ class Stages:
         rec = {"stage": name, "index": k, "agents": st["agents"], "rounds": len(rows), "end": end,
                "wall_s": round(time.perf_counter() - t0, 2), "sim_s": sim, "members": members, "rules": rules,
                "last": rows[-1] if rows else None, **self._totals(rows, sim, time.perf_counter() - t0), **sched.summary(),
-               **gate.summary(rows, end), **_rounds_record(st)}
+               **gate.summary(rows, end), **_rounds_record(st), **conv.summary(rows)}
         ft = st.get("finetune")
         if ft is not None:
             fn = _call(ft, self.base)
@@ -558,12 +582,19 @@ class Stages:
         groups = _as_list(st.get("until"))
         sched = LoopSchedule(st)
         gate = self._gate(k)
+        keep, conv = KeepBest(st), Converge(st)
+        carry = st.get("value_carry")
+        values = {} if carry is not None else None
         worlds = int(st.get("worlds", 1))
         extra = {"worlds": worlds, **({"parallel": int(st["parallel"])} if st.get("parallel") is not None else {})} \
             if worlds > 1 else {}
         for rnd in range(int(st.get("max_rounds", 10))):
             if sched.on:
                 extra["loop_time_cap"] = sched.cap
+            plan = _scheduled(st, rnd)
+            ropts = _with_schedule(opts, plan)
+            if values is not None:
+                extra["values"] = values
             if every <= 0:
                 queue = 0  # no interval: everyone is there from the start
             joins = [every * (i + 1) for i in range(queue) if every * (i + 1) < dur] if every > 0 else []
@@ -572,7 +603,7 @@ class Stages:
             w0 = time.time()
             res = fn(stage={**st, "duration": dur, "index": k}, round=rnd, members=took, present=here, joins=joins, rules=rules,
                      seed=self.seed * 100000 + k * 1000 + rnd, out=(o / f"r{rnd:03d}") if o is not None else None,
-                     device=self.device, pool=self.pool, **opts, **extra)
+                     device=self.device, pool=self.pool, **ropts, **extra)
             queue -= len(joins)
             for m, got in zip(took, res["members"]):
                 m["library"] = list(got.get("library") or [])
@@ -581,9 +612,19 @@ class Stages:
             sim += dur
             row = {"stage": name, "round": rnd, "members": len(took), **res["row"], **sched.record(),
                    "stage_index": k, "wall_t0": round(w0, 3), "wall_t1": round(time.time(), 3), "sim_s": dur,
-                   **({"join_times": [float(t) for t in joins]} if joins else {})}
+                   **({"join_times": [float(t) for t in joins]} if joins else {}),
+                   **({"schedule": plan} if plan else {})}
+            if values is not None:
+                values = _carry(res.get("values"), float(carry))
+                row["values_carried"] = len(values)
             rows.append(row)
             sched.after(rows)
+            back = keep.after(rnd, row, members, values)
+            if back is not None:
+                for m, snap in zip(members, back[0]):
+                    m.update(snap)
+                values = back[1]
+            conv.holds(rows)
             if o is not None:
                 o.mkdir(parents=True, exist_ok=True)
                 with open(o / "generations.jsonl", "a") as f:
@@ -591,7 +632,7 @@ class Stages:
             if self.verbose:
                 print(json.dumps({kk: row.get(kk) for kk in ("stage", "round", "members", "per_robot_per_min",
                                                              "call_interval_s", "kept_social", "bad_share")}), flush=True)
-            end = self._end(st, rows, rnd, queue, groups, t0, sim, gate)
+            end = self._end(st, rows, rnd, queue, groups, t0, sim, gate, conv)
             if end is not None:
                 break
         end = end or "max_rounds"
@@ -600,7 +641,8 @@ class Stages:
         rec = {"stage": name, "index": k, "agents": st["agents"], "rounds": len(rows), "end": end,
                "wall_s": round(time.perf_counter() - t0, 2), "sim_s": sim, "members": members, "rules": rules,
                "last": rows[-1] if rows else None, **self._totals(rows, sim, time.perf_counter() - t0), **sched.summary(),
-               **gate.summary(rows, end), **_rounds_record(st), **({"worlds": worlds} if worlds > 1 else {})}
+               **gate.summary(rows, end), **_rounds_record(st), **keep.summary(), **conv.summary(rows),
+               **({"worlds": worlds} if worlds > 1 else {})}
         self.done[name] = rec
         if o is not None:
             o.mkdir(parents=True, exist_ok=True)
@@ -613,9 +655,13 @@ class Stages:
             (o / "stage.json").write_text(json.dumps(out, indent=1, default=_jsonable))
         return rec
 
-    def _end(self, st: dict, rows: list, rnd: int, queue: int, groups: list, t0: float, sim: float, gate) -> str | None:
-        """Why the stage ends after this round, or None: its until conditions (and the gate, when set) hold, or a cap
-        is reached (max_wall_s, max_sim_s)."""
+    def _end(self, st: dict, rows: list, rnd: int, queue: int, groups: list, t0: float, sim: float, gate,
+             conv=None) -> str | None:
+        """Why the stage ends after this round, or None: its until conditions (and the gate, when set) hold, it
+        converged (converge.end), or a cap is reached (max_wall_s, max_sim_s)."""
+        if conv is not None and conv.on and conv.end and rnd + 1 >= int(st.get("min_rounds", 1)) and not queue \
+                and conv.first is not None:
+            return "converged"
         if (gate.on or groups) and rnd + 1 >= int(st.get("min_rounds", 1)) and not queue and gate.holds(rows) and \
                 (not groups or any(group_holds(g, rows, self._ref) for g in groups)):
             return "until" if groups or not gate.on else "gate"
@@ -890,6 +936,147 @@ class Gate:
                          "ended_by": "gate" if end in ("gate", "until") else "cap", "floors": floors, "held": each,
                          "call_interval_s": rows[-1].get("call_interval_s") if rows else None,
                          "status": "gate_reached" if reached else "gate_not_reached"}}
+
+
+def _scheduled(st: dict, rnd: int) -> dict:
+    """The values of a stage's `schedules` in round rnd: {name: {start, factor, min, max}} (start * factor ** rnd,
+    clamped), {name: {start, end}} (linear from start in the first round to end in round max_rounds - 1) or
+    {name: [v0, v1, ...]} (one per round, the last one after them)."""
+    out = {}
+    for name, v in (st.get("schedules") or {}).items():
+        if isinstance(v, list):
+            x = v[min(rnd, len(v) - 1)]
+        elif "factor" in v:
+            x = float(v["start"]) * float(v["factor"]) ** rnd
+            x = max(float(v.get("min", -np.inf)), min(float(v.get("max", np.inf)), x))
+        else:
+            n = int(st.get("max_rounds", 10))
+            x = float(v["start"]) + (float(v["end"]) - float(v["start"])) * (rnd / (n - 1) if n > 1 else 0.0)
+        out[name] = round(float(x), 6)
+    return out
+
+
+def _check_schedules(st: dict) -> None:
+    name = st.get("name")
+    sch = st.get("schedules")
+    if sch is None:
+        return
+    if not isinstance(sch, dict):
+        raise StageError(f"stage {name}: schedules maps option names to schedules")
+    for k, v in sch.items():
+        ok = (isinstance(v, list) and v and all(isinstance(x, (int, float)) and not isinstance(x, bool) for x in v)) or \
+            (isinstance(v, dict) and "start" in v and (("factor" in v and set(v) <= {"start", "factor", "min", "max"})
+                                                       or (set(v) == {"start", "end"})))
+        if not ok:
+            raise StageError(f"stage {name}: schedules.{k} is [v0, v1, ...], {{start, factor, min, max}} or {{start, end}}")
+
+
+class KeepBest:
+    """A stage's keep_best: {metric: score | call_interval_s | both, tol}. After each round the members' libraries are
+    kept when the round is not worse than the best round so far by more than tol (relative, per metric); otherwise the
+    next round starts from the libraries of the last kept round. Each round row records keep_best."""
+
+    KEYS = {"score": ("score.mean",), "call_interval_s": ("call_interval_s",), "both": ("score.mean", "call_interval_s")}
+
+    def __init__(self, st: dict):
+        d = st.get("keep_best")
+        self.on = d is not None and d is not False
+        if not self.on:
+            return
+        d = {} if d is True else dict(d)
+        if set(d) - {"metric", "tol"} or d.get("metric", "score") not in self.KEYS or \
+                not isinstance(d.get("tol", 0.0), (int, float)) or d.get("tol", 0.0) < 0:
+            raise StageError(f"stage {st.get('name')}: keep_best is {{metric: score | call_interval_s | both, tol}}")
+        self.keys, self.tol = self.KEYS[d.get("metric", "score")], float(d.get("tol", 0.0))
+        self.best: dict = {}  # metric -> best value so far
+        self.kept = None  # (round, snapshot of the members, carried values)
+        self.restored = 0
+
+    def after(self, rnd: int, row: dict, members: list, values) -> tuple[list, object] | None:
+        """Note round rnd; returns (members, values) to start the next round from when it was worse, else None."""
+        if not self.on:
+            return None
+        got = {k: _value(row, k) for k in self.keys}
+        worse = [k for k in self.keys if got[k] is not None and k in self.best
+                 and got[k] < self.best[k] - self.tol * abs(self.best[k])]
+        if worse and self.kept is not None:
+            self.restored += 1
+            row["keep_best"] = {"kept": False, "worse": worse, "restored_from": self.kept[0]}
+            return copy.deepcopy(self.kept[1]), copy.deepcopy(self.kept[2])
+        for k, v in got.items():
+            if v is not None:
+                self.best[k] = v if k not in self.best else max(self.best[k], v)
+        self.kept = (rnd, copy.deepcopy([{k: m.get(k) for k in ("library", "alleles")} for m in members]),
+                     copy.deepcopy(values))
+        row["keep_best"] = {"kept": True}
+        return None
+
+    def summary(self) -> dict:
+        return {"keep_best": {"restored": self.restored, "kept_round": self.kept[0] if self.kept else None,
+                              "best": dict(self.best)}} if self.on else {}
+
+
+class Converge:
+    """A stage's converge: {k: 3, cv: 0.1, keys: [calls_per_min, score.mean], end: false}. A key converged when the
+    coefficient of variation (std / |mean|) of its last k rounds is below cv; the stage record has converge with each
+    key's cv and the first round at which all keys converged; end: true ends the stage there."""
+
+    def __init__(self, st: dict):
+        d = st.get("converge")
+        self.on = d is not None
+        if not self.on:
+            return
+        d = dict(d)
+        if set(d) - {"k", "cv", "keys", "end"} or not isinstance(d.get("k", 3), int) or d.get("k", 3) < 2:
+            raise StageError(f"stage {st.get('name')}: converge is {{k >= 2, cv, keys, end}}")
+        self.k, self.cv = int(d.get("k", 3)), float(d.get("cv", 0.1))
+        self.keys, self.end = list(d.get("keys", ["calls_per_min", "score.mean"])), bool(d.get("end", False))
+        self.first = None
+
+    def _cv(self, rows: list, key: str):
+        v = [_value(r, key) for r in rows[-self.k:]]
+        if len(v) < self.k or any(x is None for x in v):
+            return None
+        m = float(np.mean(v))
+        return float(np.std(v)) / abs(m) if m else (0.0 if not np.std(v) else None)
+
+    def holds(self, rows: list) -> bool:
+        if not self.on:
+            return False
+        ok = all((c := self._cv(rows, key)) is not None and c < self.cv for key in self.keys)
+        if ok and self.first is None:
+            self.first = len(rows) - 1
+        return ok
+
+    def summary(self, rows: list) -> dict:
+        if not self.on:
+            return {}
+        cvs = {key: self._cv(rows, key) for key in self.keys}
+        return {"converge": {"k": self.k, "cv": self.cv, "end": self.end,
+                             "keys": {key: {"cv": None if c is None else round(c, 4),
+                                            "converged": c is not None and c < self.cv} for key, c in cvs.items()},
+                             "converged": all(c is not None and c < self.cv for c in cvs.values()),
+                             "first_round": self.first}}
+
+
+def _with_schedule(opts: dict, plan: dict) -> dict:
+    """The runner options of a round with its scheduled values: an option the runner has is replaced, any other
+    is appended to its args as --name-with-dashes value (the last flag of a command line wins)."""
+    if not plan:
+        return opts
+    out = {**opts, "args": list(opts.get("args") or [])}
+    for name, v in plan.items():
+        if name in out and name != "args":
+            out[name] = v
+        else:
+            out["args"] += [f"--{name.replace('_', '-')}", v]
+    return out
+
+
+def _carry(values: dict | None, factor: float) -> dict:
+    """Carried skill values (a runner's {skill: tally}) for the next round: every number multiplied by factor."""
+    return {s: {k: (v * factor if isinstance(v, (int, float)) and not isinstance(v, bool) else v) for k, v in t.items()}
+            for s, t in (values or {}).items()}
 
 
 class LoopSchedule:

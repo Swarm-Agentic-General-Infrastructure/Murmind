@@ -343,6 +343,32 @@ class SkillValue:
                 holders[o] = holders.get(o, 0) + 1
         return [{**t, "holders": holders.get(o, 0)} for o, t in self.tally.items()]
 
+    # ---- carried across runs -------------------------------------------------------------------------
+    COUNTS = ("calls", "hits", "ref_calls", "ref_hits", "time", "spans", "ref_time", "ref_spans", "succ", "ref_succ",
+              "succ_time", "ref_succ_time")
+
+    def carried(self) -> dict:
+        """The tallies of the skills the libraries hold, per skill name (the counts of its origins summed), for a
+        later run to start from (seed)."""
+        out: dict[str, dict] = {}
+        for o in sorted({o for org in self.origin for o in org.values()}):
+            t = self.tally.get(o)
+            if t is None:
+                continue
+            d = out.setdefault(t["skill"], {})
+            for k in self.COUNTS:
+                if k in t:
+                    d[k] = d.get(k, 0.0) + float(t[k])
+        return out
+
+    def seed(self, values: dict) -> None:
+        """Start the tallies of the skills held now from carried counts ({skill: {calls, hits, ...}}, e.g. an
+        earlier run's carried(), decayed); each origin of a skill gets them once."""
+        for t in self.tally.values():
+            for k, v in (values.get(t["skill"]) or {}).items():
+                if k in self.COUNTS:
+                    t[k] = t.get(k, 0.0) + float(v)
+
     # ---- checkpoints ----------------------------------------------------------------------------------
     def state_dict(self) -> dict:
         return {"tally": {str(o): dict(t) for o, t in self.tally.items()}, "origin": [dict(o) for o in self.origin],
