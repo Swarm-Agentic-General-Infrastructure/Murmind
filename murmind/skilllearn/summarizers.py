@@ -6,6 +6,8 @@ A summarizer is any callable `summarize(evidence) -> list[SkillProposal]`. How t
     PresetMiner    clusters parameter sets that worked (evolved traits, or the parameters of
                    successful calls) into named presets of the skill that ran them
     SequenceMiner  turns frequent successful sequences of skill calls into composite skills
+    LoopMiner      turns a segment of calls repeated back to back into a looped composite (the segment
+                   as one cycle, repeated until a condition holds or a time cap is up)
     LLMSummarizer  formats the evidence into a prompt, asks a model through any ModelBackend
                    (or a plain function), and parses proposals from its JSON answer; with
                    mode="playbooks" it proposes playbooks (guidance on when and how to use the
@@ -242,6 +244,67 @@ def _unit(rows: list) -> Step:
     ok = False if False in oks else (True if any(oks) else None)
     return Step(rows[0].composite, dict(rows[0].composite_args or {}), "failed" if ok is False else rows[-1].status, ok,
                 float(sum(r.duration for r in rows)), delta, None, rows[0].decision, rows[0].t0, rows[0].situation)
+
+
+# ---- loops from segments repeated back to back --------------------------------------------------------
+@dataclass
+class LoopMiner:
+    """A looped composite from a segment of calls that an agent ran at least `min_repeats` times back to back
+    (A, B, C, A, B, C: the segment A, B, C twice; A, A, A: the segment A three times), segments of `lengths` units
+    (a composite call is one unit, as for SequenceMiner). The segment that covers the most calls of the traces
+    becomes the body (built as SequenceMiner builds a composite from the repeats seen), run as one cycle again and
+    again (`loop`: repeat "inf") until one of the conditions `until` holds or `max_time` simulated seconds are up
+    (default skillkit.MAX_LOOP_TIME); a failed cycle fails the skill. `top`: proposals, best first."""
+
+    lengths: tuple = (1, 2, 3)
+    min_repeats: int = 2
+    until: tuple = ()
+    max_time: float | None = None
+    top: int = 1
+    namer: Callable | None = None
+    name: str = "loop_miner"
+
+    def segments(self, ev: Evidence) -> dict:
+        """Segment -> its cycles (each a list of units) across the traces, where it repeats back to back."""
+        occ: dict[tuple, list] = {}
+        for tr in ev.traces:
+            units = _units(tr.steps)
+            names = [u.skill for u in units]
+            for L in self.lengths:
+                i = 0
+                while i + L <= len(names):
+                    seg = tuple(names[i: i + L])
+                    if L > 1 and any(len(seg) % q == 0 and seg == seg[:q] * (L // q) for q in range(1, L)):
+                        i += 1  # a shorter segment repeated: counted at its own length
+                        continue
+                    k = 1
+                    while tuple(names[i + k * L: i + (k + 1) * L]) == seg:
+                        k += 1
+                    if k >= self.min_repeats:
+                        occ.setdefault(seg, []).extend(units[i + c * L: i + (c + 1) * L] for c in range(k))
+                        i += k * L
+                    else:
+                        i += 1
+        return occ
+
+    def __call__(self, ev: Evidence) -> list[SkillProposal]:
+        occ = self.segments(ev)
+        ranked = sorted(occ.items(), key=lambda kv: (-len(kv[1]) * len(kv[0]), -len(kv[0]), kv[0]))
+        out = []
+        miner = SequenceMiner(namer=self.namer)
+        for seq, cycles in ranked[: self.top]:
+            good = [[[u] for u in c] for c in cycles]
+            ok = sum(1 for c in cycles if not any(u.success is False for u in c))
+            p = miner._composite(seq, good, ok / len(cycles), len(cycles), ev)
+            p.name = f"{p.name}_loop"
+            lp = {"repeat": skillkit.INF, "until": list(self.until),
+                  "max_time": float(self.max_time if self.max_time is not None else skillkit.MAX_LOOP_TIME)}
+            p.definition["loop"] = skillkit.loop_short(lp)
+            p.description = "Again and again: " + p.description[:1].lower() + p.description[1:] + \
+                (f" Until {', '.join(self.until)}," if self.until else "") + f" at most {lp['max_time']:g} s."
+            p.provenance = provenance(self.name, ev.sources, evidence={"cycles": len(cycles), "length": len(seq)})
+            out.append(p)
+        return out
 
 
 # ---- a model as the summarizer -----------------------------------------------------------------------

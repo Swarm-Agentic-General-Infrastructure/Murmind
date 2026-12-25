@@ -1,0 +1,30 @@
+# Chain only against loops allowed, in the continuing foraging world of continuous.py (motion primitives, robots
+# alone), on simulated seconds per model call (call_interval_s, T_call) and score (per_robot_per_min).
+#   murmind stages examples/skill_evolution/loops_vs_chain.yaml --out runs/loops_vs_chain --device cpu
+#   murmind stages examples/skill_evolution/loops_vs_chain.yaml --set 'runner.urls=["http://host:8000/v1"]'
+# Both stages start from empty libraries and judge skills by own deliveries per simulated second from a call to the
+# next decision (--value-per time). chain_only makes skills by Summarize and Chain; loops also lets Summarize turn a
+# segment the robot ran twice back to back into a looped skill (--p-loop) and lets Edit wrap, unwrap and retime loops
+# (--edit-loops), every loop capped at --loop-time seconds. stages.json has one row per stage: call_interval_s,
+# score, loop_call_share (decisions whose skill runs a loop) and loop_cycles (cycles per loop).
+# The numbers are small defaults for the mock model; the stages run with different seeds (seed, stage index).
+seed: 0
+runner:
+  call: continuous.py:stage_round
+  args: [--controller, primitive, --alone, --seeds, 60, --clusters, 2, --half-size, 5.4, --lifespan, 300,
+         --first-life, 0.5, 1.5, --regrow, 0.12, --window, 60, --heartbeat, 30, --replace, --latency, "fixed:2",
+         --value, shared, --value-per, time, --value-min, 5, --value-decay, 0.97, --value-forget,
+         --p-summarize, 0.3, --p-chain, 0.3, --p-edit, 0.2]
+stages:
+  - name: chain_only
+    agents: 8
+    isolated: true
+    duration: 300
+    max_rounds: 2
+  - name: loops
+    agents: 8
+    isolated: true
+    duration: 300
+    max_rounds: 2
+    max_loop_time: 120
+    runner: {args: [--p-loop, 0.5, --edit-loops, 1.0, --loop-time, 60, --max-loop-time, 120]}

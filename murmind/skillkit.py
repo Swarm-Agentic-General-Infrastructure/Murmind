@@ -194,8 +194,11 @@ class Step:
         when / unless  conditions (murmind.conditions) that must all hold / none hold for the skill to run
         alts           further alternatives tried in order when one is held back or fails: [{"skill", "args",
                        "when", "unless"}] (a fallback inside the block)
-        repeat         runs of the block, at most (an int or "$param")
+        repeat         runs of the block, at most (an int, "$param", or "inf": no count, until a condition holds or the
+                       time cap is up; needs an until condition or max_time)
         until          conditions that end the block whenever they hold: "cond" (done), "cond -> fail", "cond -> wake"
+        max_time       simulated seconds the block may run in all, its repeats included; then it stops and wakes the
+                       controller. A block with repeat "inf" without it is bounded by MAX_LOOP_TIME
         on_fail        what a failed block does: "fail" (the composite fails), "next" (go on), "wake" (stop, wake)
         inno           innovation number: the block's lineage, kept through edits of its conditions and parameters
     """
@@ -211,11 +214,13 @@ class Step:
     until: list = field(default_factory=list)
     on_fail: str = "fail"
     inno: int | None = None
+    max_time: float | None = None
 
     @property
     def structured(self) -> bool:
         """Whether the block uses any field beyond (skill, args, timeout, on_timeout)."""
-        return bool(self.when or self.unless or self.alts or self.until) or self.repeat != 1 or self.on_fail != "fail"
+        return bool(self.when or self.unless or self.alts or self.until) or self.repeat != 1 or self.on_fail != "fail" \
+            or self.max_time is not None
 
     def options(self) -> list[dict]:
         """The block's alternatives in order: [{"skill", "args", "when", "unless"}], the step's own first."""
@@ -237,19 +242,25 @@ class Step:
         return d
 
 
-STEP_EXTRAS = {"when": [], "unless": [], "alts": [], "repeat": 1, "until": [], "on_fail": "fail", "inno": None}
+STEP_EXTRAS = {"when": [], "unless": [], "alts": [], "repeat": 1, "until": [], "on_fail": "fail", "inno": None,
+               "max_time": None}
 ON_FAIL = ("fail", "next", "wake")
+INF = "inf"  # repeat without a count: until a condition holds or the time cap is up
 MAX_BLOCKS = 16  # blocks of a structured composite
 MAX_ALTS = 4  # alternatives of a block (its own skill included)
 MAX_CONDS = 3  # conditions per when / unless / until list
 MAX_REPEAT = 16
-LIMITS = ("MAX_BLOCKS", "MAX_ALTS", "MAX_CONDS", "MAX_REPEAT", "MAX_DEPTH")
+MAX_LOOP_TIME = 300.0  # simulated seconds a loop runs at most: the cap of a loop without max_time, the ceiling of max_time
+LIMITS = ("MAX_BLOCKS", "MAX_ALTS", "MAX_CONDS", "MAX_REPEAT", "MAX_DEPTH", "MAX_LOOP_TIME")
 
 
 def set_limits(max_blocks: int | None = None, max_alts: int | None = None, max_conds: int | None = None,
-               max_repeat: int | None = None, max_depth: int | None = None) -> dict:
+               max_repeat: int | None = None, max_depth: int | None = None,
+               max_loop_time: float | None = None) -> dict:
     """Change the global bounds of composites (None: keep); returns the previous ones, to restore with
-    set_limits(**previous). Per-phase bounds that are lower: murmind.skilllearn.phases.PhaseRules."""
+    set_limits(**previous). Per-phase bounds that are lower: murmind.skilllearn.phases.PhaseRules.
+    max_loop_time: simulated seconds a loop (a block with repeat "inf", or a composite's `loop`) runs at most before it
+    stops and wakes the controller; it is the cap of a loop without max_time and the ceiling of every max_time."""
     g = globals()
     prev = {k.lower(): g[k] for k in LIMITS}
     for k, v in (("MAX_BLOCKS", max_blocks), ("MAX_ALTS", max_alts), ("MAX_CONDS", max_conds),
@@ -258,7 +269,40 @@ def set_limits(max_blocks: int | None = None, max_alts: int | None = None, max_c
             if not isinstance(v, int) or isinstance(v, bool) or v < 1:
                 raise SkillError(f"{k.lower()} must be a positive integer, got {v!r}")
             g[k] = v
+    if max_loop_time is not None:
+        if not isinstance(max_loop_time, (int, float)) or isinstance(max_loop_time, bool) \
+                or not math.isfinite(max_loop_time) or max_loop_time <= 0:
+            raise SkillError(f"max_loop_time must be a positive number of seconds, got {max_loop_time!r}")
+        g["MAX_LOOP_TIME"] = float(max_loop_time)
     return prev
+
+
+def loop_cap(max_time: float | None, unbounded: bool) -> float:
+    """The simulated seconds a loop may run: its max_time (at most MAX_LOOP_TIME); without one, MAX_LOOP_TIME for an
+    unbounded loop and no cap (inf) for one with a count."""
+    if max_time is not None:
+        return min(float(max_time), MAX_LOOP_TIME)
+    return MAX_LOOP_TIME if unbounded else math.inf
+
+
+LOOP_KEYS = {"repeat": INF, "until": [], "max_time": None}
+
+
+def loop_dict(loop) -> dict | None:
+    """A composite's loop in its full form {"repeat", "until", "max_time"} (None: no loop)."""
+    if loop is None:
+        return None
+    if not isinstance(loop, dict) or set(loop) - set(LOOP_KEYS):
+        raise SkillError(f"a loop is {{repeat, until, max_time}}, got {loop!r}")
+    return {"repeat": loop.get("repeat", INF), "until": list(loop.get("until") or []), "max_time": loop.get("max_time")}
+
+
+def loop_short(loop: dict | None) -> dict | None:
+    """A loop without the fields at their defaults (how it is saved)."""
+    if loop is None:
+        return None
+    d = loop_dict(loop)
+    return {k: v for k, v in d.items() if v != LOOP_KEYS[k] or k == "repeat"}
 
 
 @dataclass
@@ -271,6 +315,7 @@ class Composite:
     description: str = ""
     tool: str | None = None
     meta: dict = field(default_factory=dict)
+    loop: dict | None = None  # the whole body repeated: {"repeat", "until", "max_time"} (see composite)
     kind = "composite"
 
 
@@ -380,21 +425,30 @@ def preset(name: str, base: str | SkillSpec, values: dict, description: str = ""
 
 
 def composite(name: str, steps: list[Step | dict], params: dict | None = None, description: str = "",
-              tool: str | None | bool = True, meta: dict | None = None) -> Composite:
+              tool: str | None | bool = True, meta: dict | None = None, loop: dict | None = None) -> Composite:
     """Register a skill made of a sequence of skill calls (declarative; no compilation). Blocks may carry conditions,
-    alternatives and repeats (see Step); such a composite is checked by murmind.genes.check_blocks."""
+    alternatives and repeats (see Step); such a composite is checked by murmind.genes.check_blocks.
+
+    loop: the whole sequence runs again and again as one cycle, {"repeat": "inf" (default) | n | "$param", "until":
+    [conditions as a block's until, checked at the start and while it runs], "max_time": simulated seconds, after which
+    it stops and wakes the controller}. An unbounded loop needs an until condition or max_time, and MAX_LOOP_TIME
+    bounds it in any case. A failed cycle fails the composite (a block's on_fail decides otherwise)."""
     st = [s if isinstance(s, Step) else Step(**s) for s in steps]
     for s in st:
         assert s.on_timeout in ("wake", "next"), f"on_timeout must be 'wake' or 'next', got {s.on_timeout!r}"
         for k in s.skills():
             get(k)
     ps = {k: _param(v) for k, v in (params or {}).items()}
-    if any(s.structured for s in st):
-        from murmind.genes import check_blocks
+    lp = loop_dict(loop)
+    if any(s.structured for s in st) or lp is not None:
+        from murmind.genes import check_blocks, check_loop
 
         check_blocks(st, ps)
+        if lp is not None:
+            check_loop(lp, ps)
     _check_nesting(name, st)
-    c = Composite(name, st, ps, description, name if tool is True else (tool or None), dict(meta or {}))
+    c = Composite(name, st, ps, description, name if tool is True else (tool or None), dict(meta or {}),
+                  loop_short(lp))
     _add(c)
     return c
 
@@ -842,8 +896,11 @@ def to_dict(name: str) -> dict:
                 "uses": list(p.uses), "meta": p.meta}
     s = REGISTRY[name]
     if isinstance(s, Composite):
-        return {"kind": "composite", "name": s.name, "description": s.description, "tool": s.tool, "meta": s.meta,
-                "params": {k: _p_dict(p) for k, p in s.params.items()}, "steps": [st.to_dict() for st in s.steps]}
+        d = {"kind": "composite", "name": s.name, "description": s.description, "tool": s.tool, "meta": s.meta,
+             "params": {k: _p_dict(p) for k, p in s.params.items()}, "steps": [st.to_dict() for st in s.steps]}
+        if s.loop is not None:
+            d["loop"] = dict(s.loop)
+        return d
     if s.learned is not None:
         return {"kind": "learned", "name": s.name, "description": s.description, "tool": s.tool, "meta": s.meta,
                 "params": {k: _p_dict(p) for k, p in s.params.items()}, **s.learned.to_dict()}

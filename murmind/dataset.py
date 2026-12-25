@@ -300,6 +300,31 @@ class Later:
             return x - t
         return None
 
+    def count(self, r: dict, until: float) -> int | None:
+        """The individual's matching events after the decision r (strictly after r["t"]) up to `until` (inclusive),
+        or None while events are not known up to `until` (horizon)."""
+        if until > self.horizon:
+            return None
+        key = self.who(r) if self.who is not None else r["agent"]
+        ts, bs = self.times.get(key, ()), self.borns.get(key, ())
+        t = float(r["t"])
+        nb = None
+        if self.who is None:
+            if r.get("born") is not None:
+                self._birth(r["agent"], float(r["born"]))
+            b = self.births.get(r["agent"], ())
+            k = bisect.bisect_right(b, t)
+            nb = b[k] if k < len(b) else None
+        mine, n = r.get("born"), 0
+        for k in range(bisect.bisect_right(ts, t), len(ts)):
+            x = ts[k]
+            if x > until or (nb is not None and x >= nb):
+                break
+            if self.who is None and bs[k] is not None and bs[k] != mine:
+                continue
+            n += 1
+        return n
+
     def __call__(self, r: dict) -> bool | None:
         return self.label(r)["hit"]
 

@@ -148,7 +148,12 @@ def _body(p: SkillProposal) -> str:
                           + (f", at most {s['timeout']} s, then {s.get('on_timeout', 'wake')}" if s.get("timeout") else "")
                           for n, s in enumerate(d.get("steps", [])))
         params = ", ".join(f"`{k}`" for k in d.get("params", {}))
-        return (f"{p.description}\n\nRuns these skills one after another:\n\n{steps}\n\n"
+        loop = ""
+        if d.get("loop") is not None:
+            from murmind.genes import loop_text
+
+            loop = f"These steps run as one cycle, again and again:{loop_text(d['loop'])}.\n\n"
+        return (f"{p.description}\n\nRuns these skills one after another:\n\n{steps}\n\n" + loop
                 + (f"Parameters: {params}.\n\n" if params else "")
                 + "The definition is in [assets/murmind.json](assets/murmind.json).")
     return f"{p.description}\n\nThe definition is in [assets/murmind.json](assets/murmind.json)."

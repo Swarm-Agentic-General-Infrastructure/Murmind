@@ -72,7 +72,9 @@ class Fingerprints:
         kind, defn = d
         if kind == "composite":
             steps = [self._step(s, depth) for s in defn.get("steps", [])]
-            fp = _h(["composite", [b for b, _ in steps], defn.get("params", {})])
+            loop = defn.get("loop")
+            fp = _h(["composite", [b for b, _ in steps], defn.get("params", {})]
+                    + ([skillkit.loop_short(loop)] if loop is not None else []))  # a loop is content
             blocks = [x for b, sub in steps for x in [b] + sub]
         elif kind == "playbook":
             fp = _h(["playbook", defn.get("instructions", "")])

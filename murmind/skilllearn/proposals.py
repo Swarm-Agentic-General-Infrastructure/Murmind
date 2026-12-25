@@ -5,7 +5,7 @@ A proposal is a candidate skill in one of these forms (design 11.10), from safes
     playbook   guidance for model controllers on when and how to use        {"instructions", "uses"}
                the registered skills and messaging (no motion primitive; the body of an Agent Skills SKILL.md)
     preset     a registered skill with a named set of parameter values      {"base", "values", "expose"}
-    composite  a sequence of registered skills, composites included (declarative)  {"steps", "params"}
+    composite  a sequence of registered skills, composites included (declarative)  {"steps", "params"[, "loop"]}
     learned    a trained policy run as a skill executor (murmind.learned)   {"policy", "params", "scale",
                                                                              "termination", "executor"}
 
@@ -70,7 +70,8 @@ class SkillProposal:
                                    expose=d.get("expose"), meta=meta)
         if self.kind == "composite":
             params = {k: v if isinstance(v, Param) else Param(**v) for k, v in (d.get("params") or {}).items()}
-            return skillkit.composite(self.name, [dict(s) for s in d["steps"]], params, self.description, tool, meta=meta)
+            return skillkit.composite(self.name, [dict(s) for s in d["steps"]], params, self.description, tool, meta=meta,
+                                      loop=d.get("loop"))
         if self.kind == "playbook":
             return skillkit.playbook(self.name, self.description, d.get("instructions", ""), d.get("uses"), meta=meta)
         if self.kind == "learned":
@@ -281,7 +282,7 @@ def _check_learned(p, d, errors):
 
 
 def _check_composite(p, d, ctx, local_inputs, errors, warnings):
-    extra = set(d) - {"steps", "params"}
+    extra = set(d) - {"steps", "params", "loop"}
     if extra:
         errors.append(f"unknown keys in composite definition: {', '.join(sorted(extra))}")
     steps = d.get("steps")
@@ -378,6 +379,20 @@ def _check_composite(p, d, ctx, local_inputs, errors, warnings):
             except (SkillError, TypeError) as e:
                 errors.append(f"step {n}: {e}")
         seq.append((_runs_name(sub), tuple(sorted(lit))) + ((json.dumps(extra, sort_keys=True, default=str),) if extra else ()))
+    loop = d.get("loop")
+    if loop is not None:
+        try:
+            from murmind.genes import check_loop
+
+            check_loop(loop, {k: None for k in params})
+            lp = skillkit.loop_dict(loop)
+            if isinstance(lp["repeat"], str) and lp["repeat"].startswith("$"):
+                used.add(lp["repeat"][1:])
+            for t in lp["until"]:
+                used.update(m[1:] for m in re.findall(r"\$[A-Za-z_][A-Za-z0-9_]*", str(t)))
+            seq.append(("loop", json.dumps(skillkit.loop_short(lp), sort_keys=True, default=str)))
+        except (SkillError, TypeError) as e:
+            errors.append(str(e))
     for k in set(params) - used:
         warnings.append(f"parameter '{k}' is not used by any step")
     if errors:
@@ -391,12 +406,14 @@ def _check_composite(p, d, ctx, local_inputs, errors, warnings):
                                                                                if k in skillkit.STEP_EXTRAS and k != "inno"})
                         else ())
                      for st in s.steps]
+            if s.loop is not None:
+                other.append(("loop", json.dumps(skillkit.loop_short(s.loop), sort_keys=True, default=str)))
             same = [a[0] for a in seq] == [b[0] for b in other]
             if same:
                 nearest = (s.name, 0.0 if seq == other else 0.5)
                 if seq == other:
                     errors.append(f"duplicate of composite '{s.name}' (same steps and arguments)")
-    if len(seq) == 1:
+    if len(seq) == 1 and loop is None:
         warnings.append("a one-step composite; a preset would do")
     return nearest
 

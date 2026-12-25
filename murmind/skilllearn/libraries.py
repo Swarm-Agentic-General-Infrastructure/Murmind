@@ -160,14 +160,26 @@ class Summarize:
     """With probability `p`, summarize the lineage's own recent evidence and add the first new proposal(s).
     min_steps / max_steps: lengths of the call sequences the default summarizer mines (2 and 3).
     needs: categories (murmind.skilllearn.phases) of which a new skill must use at least one (None: any), e.g.
-    ["environment", "social"] in a group phase, where new skills of core content alone are left to the individuals."""
+    ["environment", "social"] in a group phase, where new skills of core content alone are left to the individuals.
+    p_loop: with this probability a call first looks for a segment of calls the lineage ran at least `loop_repeats`
+    times back to back (LoopMiner, segments of 1 to max_steps units) and makes it a looped skill: the segment as one
+    cycle, repeated until one of `loop_until` holds (conditions of categories the phase does not allow are left out)
+    or `loop_time` simulated seconds are up (default skillkit.MAX_LOOP_TIME); without such a segment it summarizes as
+    usual. 0, the default, never (no random draw)."""
 
     name = "summarize"
 
     def __init__(self, summarizer: Callable[[Evidence], list] | None = None, p: float = 0.1, per_call: int = 1,
-                 name: str | None = None, min_steps: int = 2, max_steps: int = 3, needs: list | None = None):
+                 name: str | None = None, min_steps: int = 2, max_steps: int = 3, needs: list | None = None,
+                 p_loop: float = 0.0, loop_repeats: int = 2, loop_until: list | None = None,
+                 loop_time: float | None = None):
         if not 2 <= min_steps <= max_steps:
             raise ValueError("Summarize: 2 <= min_steps <= max_steps")
+        if loop_repeats < 2:
+            raise ValueError("Summarize: loop_repeats >= 2")
+        self.p_loop, self.loop_repeats, self.loop_until, self.loop_time = float(p_loop), int(loop_repeats), \
+            list(loop_until or []), loop_time
+        self.loop_lengths = tuple(range(1, max_steps + 1))
         self.summarizer = summarizer or chain(
             SequenceMiner(lengths=tuple(range(min_steps, max_steps + 1)), min_support=3, min_success=0.5, top=3, namer=short_namer()),
             PresetMiner(min_calls=3, namer=preset_namer()))
@@ -189,6 +201,10 @@ class Summarize:
         if ev is None or not ev.traces:
             return []
         self.calls += 1
+        if self.p_loop > 0 and rng.random() < self.p_loop:
+            out = self._loop(libs, agent, ev)
+            if out:
+                return out
         try:
             props = self.summarizer(ev)
         except ValueError:  # e.g. a model answer without proposals
@@ -203,6 +219,31 @@ class Summarize:
                 if len(out) >= self.per_call:
                     break
         return out
+
+
+    def _loop(self, libs: "SkillLibraries", agent: int, ev) -> list[dict]:
+        """A looped skill from a segment the lineage repeated back to back (see p_loop), added to the library."""
+        from murmind.skilllearn.summarizers import LoopMiner
+
+        until = list(self.loop_until)
+        rules = getattr(libs, "rules", None)
+        cap = skillkit.MAX_LOOP_TIME
+        if rules is not None:
+            from murmind.skilllearn.phases import condition_category
+
+            until = [c for c in until if rules.may(condition_category(c))]
+            if rules.max_loop_time is not None:
+                cap = min(cap, rules.max_loop_time)
+        t = min(self.loop_time, cap) if self.loop_time is not None else cap
+        miner = LoopMiner(lengths=self.loop_lengths, min_repeats=self.loop_repeats, until=tuple(until[: skillkit.MAX_CONDS]),
+                          max_time=t, top=3, namer=short_namer())
+        for p in miner(ev):
+            if self.needs is not None and not _uses(p.kind, p.definition, self.needs):
+                continue
+            name = libs.adopt(p, agent, self.name)
+            if name is not None and libs.add(agent, name):
+                return [{"op": self.name, "agent": agent, "added": name, "loop": True}]
+        return []
 
 
 class Chain:
@@ -506,6 +547,8 @@ class SkillLibraries:
                     r = skillkit.to_dict(dup)
                     d = {"steps": r["steps"], "params": r["params"]} if r["kind"] == "composite" else \
                         {"base": r["base"], "values": r["values"]}
+                    if r.get("loop") is not None:
+                        d["loop"] = r["loop"]
                     self._enter(dup, r["kind"], operator, agent, d, r["description"], False)
                 self._keys[k] = dup
                 return dup

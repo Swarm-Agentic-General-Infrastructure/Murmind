@@ -1,7 +1,7 @@
 """Editing genes: the genetic operators on the blocks of composite skills (murmind.genes).
 
 A gene's definition is {"steps": [block, ...], "params": {...}}, a list of blocks, so every edit is a list
-operation. `apply_edit(definition, edit)` returns the edited definition (a new dict); an edit is a dict:
+operation (a looped gene also has "loop": {"repeat", "until", "max_time"}, see skillkit.composite). `apply_edit(definition, edit)` returns the edited definition (a new dict); an edit is a dict:
 
     {"op": "insert", "at": i, "block": {...}}             a new block before position i (len: at the end)
     {"op": "delete", "at": i}                            remove block i (a gene keeps at least one block)
@@ -13,6 +13,11 @@ operation. `apply_edit(definition, edit)` returns the edited definition (a new d
     {"op": "add_alt", "at": i, "alt": {"skill", "args", "when", "unless"}}
     {"op": "remove_alt", "at": i, "index": k}             k >= 1 (0 is the block's own skill)
     {"op": "set_on_fail", "at": i, "on_fail": "fail" | "next" | "wake"}
+    {"op": "wrap_loop", "until": [c, ...], "max_time": s}   the whole backbone repeated as one cycle ("repeat":
+                                                         "inf" unless given), until a condition holds or s seconds
+    {"op": "unwrap_loop"}                                  the backbone runs once again
+    {"op": "set_max_time", "max_time": s}                  the loop's time cap (with "at": i, block i's)
+    {"op": "add_cond", "slot": "loop", "cond": c}          a loop until condition (remove_cond: take one away)
 
 New blocks (insert, replace) get a fresh innovation number (`inno`); edits of a block's regulation keep
 its number, so the edited block stays homologous to its ancestor. A block without a number is known by
@@ -46,7 +51,8 @@ from murmind import registry, skillkit
 from murmind.skilllearn.proposals import SkillProposal
 
 EDIT_OPS = ("insert", "delete", "replace", "set_arg", "add_cond", "remove_cond", "set_repeat", "add_alt", "remove_alt",
-            "set_on_fail")
+            "set_on_fail", "wrap_loop", "unwrap_loop", "set_max_time")
+LOOP_OPS = ("wrap_loop", "unwrap_loop", "set_max_time", "loop_until")  # Edit kinds of loops (weight `loops`)
 
 
 class EditError(ValueError):
@@ -63,8 +69,12 @@ def definition(name: str, libs=None) -> dict:
         if r["kind"] != "composite":
             raise EditError(f"'{name}' is not a composite")
         d = {"steps": copy.deepcopy(r["steps"]), "params": copy.deepcopy(r["params"])}
+        if r.get("loop") is not None:
+            d["loop"] = copy.deepcopy(r["loop"])
     d["steps"] = [skillkit.Step(**s).to_dict() for s in d["steps"]]
     d.setdefault("params", {})
+    if d.get("loop") is None:
+        d.pop("loop", None)
     return d
 
 
@@ -116,6 +126,41 @@ def apply_edit(defn: dict, e: dict, new_inno: Callable[[], int] | None = None) -
         k = e.get("alt", 0)
         tgt = st[i] if not k else _alt(st[i], k)
         tgt.setdefault("args", {})[e["key"]] = e["value"]
+    elif op in ("add_cond", "remove_cond") and e.get("slot") == "loop":
+        cond = e.get("cond")
+        if d.get("loop") is None or not isinstance(cond, str):
+            raise EditError("a loop condition edit needs a looped gene and cond (text)")
+        lp = skillkit.loop_dict(d["loop"])
+        if op == "add_cond":
+            if cond in lp["until"]:
+                raise EditError(f"the loop already has until {cond}")
+            lp["until"].append(cond)
+        else:
+            if cond not in lp["until"]:
+                raise EditError(f"the loop has no until {cond}")
+            lp["until"].remove(cond)
+        d["loop"] = skillkit.loop_short(lp)
+    elif op == "wrap_loop":
+        if d.get("loop") is not None:
+            raise EditError("the gene is a loop already")
+        until, mt = list(e.get("until") or []), e.get("max_time")
+        if not all(isinstance(c, str) for c in until):
+            raise EditError("wrap_loop: until is a list of condition texts")
+        d["loop"] = skillkit.loop_short({"repeat": e.get("repeat", skillkit.INF), "until": until, "max_time": mt})
+    elif op == "unwrap_loop":
+        if d.get("loop") is None:
+            raise EditError("the gene is not a loop")
+        del d["loop"]
+    elif op == "set_max_time":
+        mt = e.get("max_time")
+        if e.get("at") is not None:
+            st[_at(st, e)]["max_time"] = mt
+        else:
+            if d.get("loop") is None:
+                raise EditError("set_max_time without a block (at) needs a looped gene")
+            lp = skillkit.loop_dict(d["loop"])
+            lp["max_time"] = mt
+            d["loop"] = skillkit.loop_short(lp)
     elif op in ("add_cond", "remove_cond"):
         i = _at(st, e)
         slot, cond = e.get("slot"), e.get("cond")
@@ -235,7 +280,10 @@ class Edit:
     """With probability `p`, one random edit of one of the agent's genes (see the module text). `weights`: edit kind
     -> weight. `skills`: fn(libs, agent) -> skill names that may enter (default: the agent's offered skills).
     `conditions`: condition texts that may be added (default: every registered condition, with default parameters).
-    `keep`: the parent stays (duplication, then divergence of the copy). `tries`: attempts before giving up."""
+    `keep`: the parent stays (duplication, then divergence of the copy). `tries`: attempts before giving up.
+    `loops`: weight of each loop edit (wrap_loop, unwrap_loop, set_max_time, a loop until condition; 0, the default,
+    none). A wrapped loop repeats without a count, with a condition drawn from `conditions` (half of the time) and
+    the time cap `loop_time` (default skillkit.MAX_LOOP_TIME); set_max_time halves or doubles the cap."""
 
     name = "edit"
     WEIGHTS = {"insert": 1.0, "delete": 1.0, "add_cond": 2.0, "remove_cond": 1.0, "set_repeat": 1.0, "add_alt": 1.0,
@@ -243,13 +291,24 @@ class Edit:
 
     def __init__(self, p: float = 0.1, weights: dict | None = None, skills: Callable | None = None,
                  conditions: list[str] | None = None, keep: bool = False, tries: int = 5, name: str | None = None,
-                 max_repeat: int = 8, allowed=None, compress_on_full: bool = False):
+                 max_repeat: int = 8, allowed=None, compress_on_full: bool = False, loops: float = 0.0,
+                 loop_time: float | None = None):
         self.allowed = None if allowed is None else set(allowed)  # categories it may add or remove (phases)
         self.compress_on_full = compress_on_full  # a full gene makes room by moving a repeated part into a sub-gene
         self.p, self.weights = p, dict(weights or self.WEIGHTS)
         self.skills, self.conditions, self.keep, self.tries = skills, conditions, keep, tries
         self.name = name or ("duplicate" if keep else self.name)
         self.max_repeat = max_repeat
+        self.loop_time = loop_time
+        if loops > 0:
+            self.weights.update({k: float(loops) for k in LOOP_OPS if k not in (weights or {})})
+
+    def _loop_time(self, libs) -> float:
+        cap = skillkit.MAX_LOOP_TIME
+        rules = _rules(self, libs)
+        if rules is not None and getattr(rules, "max_loop_time", None) is not None:
+            cap = min(cap, rules.max_loop_time)
+        return min(self.loop_time, cap) if self.loop_time is not None else cap
 
     def _skills(self, libs, agent) -> list[str]:
         if self.skills is not None:
@@ -305,6 +364,24 @@ class Edit:
             return {"op": "add_alt", "at": i, "alt": {"skill": skills[int(rng.integers(len(skills)))]}}
         if kind == "remove_alt" and st[i].get("alts"):
             return {"op": "remove_alt", "at": i, "index": int(rng.integers(len(st[i]["alts"]))) + 1}
+        lp = defn.get("loop")
+        if kind == "wrap_loop" and lp is None:
+            until = [conds[int(rng.integers(len(conds)))]] if conds and rng.random() < 0.5 else []
+            return {"op": "wrap_loop", "until": until, "max_time": self._loop_time(libs)}
+        if kind == "unwrap_loop" and lp is not None:
+            return {"op": "unwrap_loop"}
+        if kind == "set_max_time" and lp is not None:
+            cur = skillkit.loop_dict(lp)["max_time"] or self._loop_time(libs)
+            new = round(min(cur * (0.5 if rng.random() < 0.5 else 2.0), self._loop_time(libs)), 3)
+            if new != cur:
+                return {"op": "set_max_time", "max_time": new}
+        if kind == "loop_until" and lp is not None and conds:
+            have = skillkit.loop_dict(lp)["until"]
+            c = conds[int(rng.integers(len(conds)))]
+            if c in have:
+                return {"op": "remove_cond", "slot": "loop", "cond": c}
+            if len(have) < skillkit.MAX_CONDS:
+                return {"op": "add_cond", "slot": "loop", "cond": c}
         return None
 
     def __call__(self, libs, agent: int, rng) -> list[dict]:
@@ -589,17 +666,31 @@ Answer with one JSON object: {{"edits": [...]}}, at most {max_edits} edits, appl
 {{"op": "add_cond", "at": i, "slot": "when" | "unless" | "until", "cond": c}}, {{"op": "remove_cond", "at": i, "slot": ..., "cond": c}},
 {{"op": "set_repeat", "at": i, "repeat": n}}, {{"op": "add_alt", "at": i, "alt": {{"skill": s, "when": [c]}}}}, {{"op": "remove_alt", "at": i, "index": k}}."""
 
-EDIT_SCHEMA = {"type": "object", "required": ["edits"], "properties": {"edits": {"type": "array", "items": {
-    "type": "object", "required": ["op"], "properties": {"op": {"enum": list(EDIT_OPS)}}}}}}
+LOOP_HELP = """
+A skill may also run its blocks as one cycle, again and again, until a condition holds or a time cap (seconds) is up, then the robot's controller is asked: {{"op": "wrap_loop", "until": [c], "max_time": s}}, {{"op": "unwrap_loop"}}, {{"op": "set_max_time", "max_time": s}}, {{"op": "add_cond", "slot": "loop", "cond": c}}, {{"op": "remove_cond", "slot": "loop", "cond": c}}. The time cap is at most {cap:g} s."""
+
+
+def _edit_schema(ops) -> dict:
+    return {"type": "object", "required": ["edits"], "properties": {"edits": {"type": "array", "items": {
+        "type": "object", "required": ["op"], "properties": {"op": {"enum": list(ops)}}}}}}
+
+
+EDIT_SCHEMA = _edit_schema(EDIT_OPS[:10])
+LOOP_EDIT_SCHEMA = _edit_schema(EDIT_OPS)
 
 
 def numbered(name: str) -> str:
     """A gene's blocks one per line, numbered."""
     from murmind.genes import block_text
 
+    from murmind.genes import loop_text
+
     c = skillkit.get(name)
     head = f"{c.tool or c.name}({', '.join(c.params)})"
-    return head + "\n" + "\n".join(f"  {i}: {block_text(s)}" for i, s in enumerate(c.steps))
+    out = head + "\n" + "\n".join(f"  {i}: {block_text(s)}" for i, s in enumerate(c.steps))
+    if c.loop is not None:
+        out += "\n  the blocks above run as one cycle, again and again:" + loop_text(c.loop)
+    return out
 
 
 class Revise:
@@ -614,9 +705,10 @@ class Revise:
 
     def __init__(self, backend, p: float = 1.0, max_edits: int = 3, template: str = REVISE_TEMPLATE, always: bool = False,
                  skills: Callable | None = None, model: str | None = None, max_tokens: int = 512, allowed=None,
-                 compress_on_full: bool = False, every: int = 0):
+                 compress_on_full: bool = False, every: int = 0, loops: bool = False):
         self.allowed = None if allowed is None else set(allowed)  # categories it may add or remove (phases)
         self.compress_on_full = compress_on_full  # as Edit's
+        self.loops = loops  # the prompt also offers the loop edits (wrap_loop, unwrap_loop, set_max_time)
         self.every = int(every)
         self.revised: dict[int, int] = {}  # agent -> libs.windows at its last revision
         self.backend, self.p, self.max_edits, self.template, self.always = backend, p, max_edits, template, always
@@ -636,7 +728,8 @@ class Revise:
             return self.backend(prompt)
         from murmind.inference import Request
 
-        t = self.backend.submit(Request(-1, prompt, self.max_tokens, submit_time=0.0, model=self.model, schema=EDIT_SCHEMA))
+        t = self.backend.submit(Request(-1, prompt, self.max_tokens, submit_time=0.0, model=self.model,
+                                        schema=LOOP_EDIT_SCHEMA if self.loops else EDIT_SCHEMA))
         self.backend.drain(0.0)
         return t.text or ""
 
@@ -659,8 +752,14 @@ class Revise:
             names = [s for s in names if all(rules.may(c) for c in skill_categories(s))]
             conds = [c for c in PREDICATES if rules.may(condition_category(c))]
         skills = "\n".join(f"- {s}: {skillkit.get(s).description}" for s in names if s != gene)
-        return self.template.format(gene=numbered(gene), stats=stats, skills=skills,
-                                    conditions="\n".join(f"- {x}" for x in vocabulary(conds)), max_edits=self.max_edits)
+        out = self.template.format(gene=numbered(gene), stats=stats, skills=skills,
+                                   conditions="\n".join(f"- {x}" for x in vocabulary(conds)), max_edits=self.max_edits)
+        if self.loops:
+            cap = skillkit.MAX_LOOP_TIME
+            if rules is not None and getattr(rules, "max_loop_time", None) is not None:
+                cap = min(cap, rules.max_loop_time)
+            out += LOOP_HELP.format(cap=cap)
+        return out
 
     def __call__(self, libs, agent: int, rng) -> list[dict]:
         if rng.random() >= self.p:

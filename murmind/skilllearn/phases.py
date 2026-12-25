@@ -20,7 +20,12 @@ A phase (`PhaseRules`) limits what may enter the libraries:
                 the core blocks are never removed or replaced, only wrapped by conditions, given alternatives, or
                 joined by new blocks.
     keep        conditions that blocks brought into the phase are kept (remove_cond only removes conditions added
-                in this phase).
+                in this phase); so are the until conditions of loops brought into it.
+
+Loops (a gene's whole backbone repeated, skillkit.composite's `loop`): wrap_loop may add only until conditions of
+allowed categories; unwrap_loop takes the loop's conditions away, so each must be of an allowed category and not kept;
+the blocks stay as they are either way. max_loop_time bounds the max_time of new loops and, while the phase is set
+(start_phase), the time cap of every loop (skillkit.MAX_LOOP_TIME).
 
     start_phase(libs, PhaseRules(forbidden={"social"}, allowed={"core", "environment"}))   # individual phase
     start_phase(libs, PhaseRules(allowed={"environment", "social"}))                      # group phase
@@ -71,6 +76,7 @@ def categories_of(defn: dict, depth: int = 0, own: str | None = None) -> set:
             out |= skill_categories(o["skill"], depth + 1)
             out |= {condition_category(c) for c in list(o.get("when") or []) + list(o.get("unless") or [])}
         out |= {condition_category(c) for c in st.get("until") or []}
+    out |= {condition_category(c) for c in (defn.get("loop") or {}).get("until") or []}
     return out
 
 
@@ -82,7 +88,7 @@ def skill_categories(name: str, depth: int = 0) -> set:
     if s is None or depth > skillkit.MAX_DEPTH:
         return {"core"}
     if isinstance(s, skillkit.Composite):
-        return categories_of({"steps": [st.to_dict() for st in s.steps]}, depth) or {"core"}
+        return categories_of({"steps": [st.to_dict() for st in s.steps], "loop": s.loop}, depth) or {"core"}
     if isinstance(s, skillkit.Playbook):
         return set().union(*[skill_categories(u, depth + 1) for u in s.uses]) if s.uses else {"core"}
     base = getattr(s, "base", None)
@@ -158,6 +164,7 @@ class PhaseRules:
     min_length: int | None = None  # length of a new composite, counted as `length`
     max_length: int | None = None
     length: str = "blocks"  # blocks (top-level blocks) | primitives (every level expanded, repeats included)
+    max_loop_time: float | None = None  # simulated seconds: the most a loop's max_time may be, and its cap while set
 
     CAPS = ("max_blocks", "max_alts", "max_conds", "max_repeat", "max_depth", "min_length", "max_length")
 
@@ -170,6 +177,9 @@ class PhaseRules:
                 raise ValueError(f"{k} must be a positive integer, got {v!r}")
         if self.length not in ("blocks", "primitives"):
             raise ValueError(f"length is counted as blocks or primitives, not {self.length!r}")
+        v = self.max_loop_time
+        if v is not None and (not isinstance(v, (int, float)) or isinstance(v, bool) or not v > 0 or v == float("inf")):
+            raise ValueError(f"max_loop_time must be a positive number of seconds, got {v!r}")
 
     def may(self, category: str) -> bool:
         return category not in self.forbidden and (self.allowed is None or category in self.allowed)
@@ -202,6 +212,10 @@ class PhaseRules:
             names = [k for s in st for k in [s["skill"]] + [a["skill"] for a in s.get("alts") or []]]
             if names and _depth(names) > self.max_depth:
                 out.append(f"nesting deeper than {self.max_depth}")
+        if self.max_loop_time is not None:
+            times = [s.get("max_time") for s in st] + [(d.get("loop") or {}).get("max_time")]
+            if any(isinstance(t, (int, float)) and t > self.max_loop_time for t in times):
+                out.append(f"a loop time cap above {self.max_loop_time:g} s")
         if self.min_length is not None or self.max_length is not None:
             n = length_of(d, self.length)
             if self.max_length is not None and n > self.max_length:
@@ -237,6 +251,18 @@ class PhaseRules:
             k = e.get("index")
             alts = (blk or {}).get("alts") or []
             return isinstance(k, int) and 1 <= k <= len(alts) and ok(alts[k - 1]["skill"])
+        if op in ("add_cond", "remove_cond") and e.get("slot") == "loop":
+            c = e.get("cond")
+            if not isinstance(c, str) or not self.may(condition_category(c)):
+                return False
+            return not (op == "remove_cond" and self.keep and c in self.frozen.get(LOOP_KEY, ()))
+        if op == "wrap_loop":
+            u = e.get("until") or []
+            return isinstance(u, list) and all(isinstance(c, str) and self.may(condition_category(c)) for c in u)
+        if op == "unwrap_loop":
+            u = (defn.get("loop") or {}).get("until") or []
+            return all(self.may(condition_category(c)) and not (self.keep and c in self.frozen.get(LOOP_KEY, ()))
+                       for c in u)
         if op in ("add_cond", "remove_cond"):
             c = e.get("cond")
             if not isinstance(c, str) or not self.may(condition_category(c)):
@@ -248,7 +274,10 @@ class PhaseRules:
             k = e.get("alt", 0)
             tgt = blk if not k else ((blk.get("alts") or [None] * k)[k - 1] or {})
             return ok(tgt.get("skill"))
-        return True  # set_repeat, set_on_fail: regulation, no module enters or leaves
+        return True  # set_repeat, set_on_fail, set_max_time: regulation, no module enters or leaves
+
+
+LOOP_KEY = "loop"  # PhaseRules.frozen: the until conditions of the loops brought into the phase
 
 
 def _key(block: dict) -> str:
@@ -272,14 +301,18 @@ def start_phase(libs, rules: PhaseRules | None) -> PhaseRules | None:
         for name, rec in libs.pool.items():
             if rec.get("kind") != "composite" or name not in skillkit.REGISTRY:
                 continue
-            for b in definition(name, libs)["steps"]:
+            d = definition(name, libs)
+            for b in d["steps"]:
                 frozen.setdefault(_key(b), set()).update(_conds(b))
+            frozen.setdefault(LOOP_KEY, set()).update((d.get("loop") or {}).get("until") or [])
         rules.frozen = {k: sorted(v) for k, v in frozen.items() if v}
     old = getattr(libs, "rules", None)
     if rules is not None and old is not None:  # bounds the phase leaves open stay those of the libraries
-        for k in PhaseRules.CAPS:
+        for k in PhaseRules.CAPS + ("max_loop_time",):
             if getattr(rules, k) is None and getattr(old, k) is not None:
                 setattr(rules, k, getattr(old, k))
+    if rules is not None and rules.max_loop_time is not None:
+        skillkit.set_limits(max_loop_time=rules.max_loop_time)
     libs.rules = rules
     return rules
 
@@ -292,6 +325,8 @@ def limits(**caps) -> PhaseRules | None:
         return None
     up = {k: v for k, v in caps.items() if k in ("max_blocks", "max_alts", "max_conds", "max_repeat", "max_depth")
           and v > getattr(skillkit, k.upper())}
+    if "max_loop_time" in caps:  # the cap of every loop while these libraries run
+        up["max_loop_time"] = caps["max_loop_time"]
     if up:
         skillkit.set_limits(**up)
     return PhaseRules(**caps)

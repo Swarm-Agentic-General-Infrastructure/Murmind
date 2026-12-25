@@ -460,8 +460,9 @@ class Libraries:
     log: bool | str = _doc(True, "one line per generation: true (generations.jsonl in the output dir), a path or false")
     tree: bool | str = _doc(True, "every skill that enters the pool: true (skill_tree.jsonl), a path or false")
     limits: dict | None = _doc(None, "bounds of new composites: max_blocks, max_alts, max_conds, max_repeat, max_depth, "
-                                     "min_length, max_length, length (blocks | primitives); bounds above the global ones "
-                                     "raise those (murmind.skilllearn.phases.limits)")
+                                     "min_length, max_length, length (blocks | primitives), max_loop_time (seconds a "
+                                     "loop runs at most); bounds above the global ones raise those "
+                                     "(murmind.skilllearn.phases.limits)")
     transfer: Transfer | None = _doc(None, "skills sent between neighbors over the channel "
                                            "(murmind.skilllearn.SkillTransfer); needs cognition.channel")
 

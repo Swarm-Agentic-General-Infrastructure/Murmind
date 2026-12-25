@@ -123,12 +123,18 @@ class Demography:
         self.t_window = 0.0
         self.delivered_window = 0
         self.stats_before = {"decisions": 0, "invalid": 0, "wakes": 0, "births": 0, "deaths": 0, "http": 0}
+        self.prev_call: dict = {}  # robot -> [time, skill, born] of its last decision that called a skill
+        self.spans: dict = {}  # skill -> [calls with a known span, simulated seconds to the next decision]
+        self.loops_before = {"loops": 0, "loop_cycles": 0}
+        self.loop_calls = 0  # decisions whose first skill runs a loop (all windows)
+        self.call_rows = 0  # decisions that called a skill (all windows)
         from murmind import skillkit
         self.idle_ids = [int(skillkit.get(k).runs.id) for k in ("halt", "release", "stop")] if a.controller == "primitive" else []
 
     # checkpoint
     KEYS = ("val", "dtimes", "pending", "replaced", "value_forgotten", "credit", "last", "born", "death", "died", "refills", "seen", "births", "deaths", "window", "t_window", "delivered_window",
-            "stats_before", "pile", "acc", "t_last", "regrown", "idle_sum", "alive_sum")
+            "stats_before", "pile", "acc", "t_last", "regrown", "idle_sum", "alive_sum", "prev_call", "spans",
+            "loops_before", "loop_calls", "call_rows")
 
     def state_dict(self) -> dict:
         d = {k: getattr(self, k) for k in self.KEYS + (("new_births", "new_deliveries") if self.a.value == "shared" else ())}
@@ -147,6 +153,7 @@ class Demography:
                 setattr(self, k, d[k])
         self.pile = {int(k): int(v) for k, v in d["pile"].items()}
         self.dtimes = {int(k): v for k, v in self.dtimes.items()}
+        self.prev_call = {int(k): v for k, v in self.prev_call.items()}
         for k in ("credit", "last", "born", "death", "died", "acc"):
             setattr(self, k, np.asarray(getattr(self, k), float))
         self.rng.bit_generator.state = d["rng"]
@@ -292,6 +299,18 @@ def main(argv=None) -> None:
     ap.add_argument("--max-alts", type=int, default=None)
     ap.add_argument("--max-conds", type=int, default=None)
     ap.add_argument("--max-depth", type=int, default=None, help="levels of composites within composites")
+    ap.add_argument("--max-loop-time", type=float, default=None,
+                    help="simulated seconds a loop runs at most before it wakes the model: the cap of a loop without "
+                         "max_time and the ceiling of every max_time (skillkit.set_limits; default 300)")
+    ap.add_argument("--p-loop", type=float, default=0.0,
+                    help="Summarize: probability that a call first makes a segment the robot ran at least twice back to "
+                         "back into a looped skill (0: never)")
+    ap.add_argument("--loop-until", nargs="*", default=[], metavar="COND",
+                    help="--p-loop: conditions that end such a loop (e.g. seed_in_sight); without any, the time cap")
+    ap.add_argument("--loop-time", type=float, default=None,
+                    help="--p-loop and --edit-loops: the time cap of a new loop (default --max-loop-time)")
+    ap.add_argument("--edit-loops", type=float, default=0.0,
+                    help="Edit (--p-edit): weight of each loop edit (wrap_loop, unwrap_loop, set_max_time, loop until)")
     ap.add_argument("--min-length", type=int, default=None, help="length of a new composite (counted as --length)")
     ap.add_argument("--max-length", type=int, default=None)
     ap.add_argument("--length", choices=["blocks", "primitives"], default="blocks",
@@ -322,6 +341,9 @@ def main(argv=None) -> None:
                     help="--value shared: whose calls of the first primitive set a skill's reference rate")
     ap.add_argument("--value-margin", type=float, default=0.0, help="--value shared: worse means below the reference by more")
     ap.add_argument("--value-horizon", type=float, default=60.0, help="--value shared: seconds after a call a delivery counts")
+    ap.add_argument("--value-per", choices=["call", "time"], default="call",
+                    help="--value shared: a skill's value is its hit rate per call (call), or its own deliveries per "
+                         "simulated second from each call to the robot's next decision (time)")
     ap.add_argument("--frozen", action="store_true", help="no operators at all (not even Forget): libraries never change")
     ap.add_argument("--library", default="",
                     help="JSON file {skills: [{name, kind, description, definition}, ...] in dependency order, library: "
@@ -375,6 +397,8 @@ def main(argv=None) -> None:
         ap.error("--social needs --controller primitive")
     if a.value != "shared" and (a.transfer_pick == "value" or a.transfer_accept == "value"):
         ap.error("--transfer-pick value and --transfer-accept value need --value shared")
+    if a.value != "shared" and a.value_per != "call":
+        ap.error("--value-per time needs --value shared")
 
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -395,11 +419,13 @@ def main(argv=None) -> None:
         backend = FunctionBackend(mock, max_concurrency=8, model="mock", latency=lat)
     ops = [] if a.frozen else \
         [Forget(after=a.forget_after)] + ([] if a.control else [
-            Summarize(p=a.p_summarize, min_steps=a.min_steps, max_steps=a.max_steps, needs=a.create_needs),
+            Summarize(p=a.p_summarize, min_steps=a.min_steps, max_steps=a.max_steps, needs=a.create_needs,
+                      p_loop=a.p_loop, loop_until=a.loop_until, loop_time=a.loop_time),
             Chain(p=a.p_chain, max_length=a.chain_max_length, length=a.length, needs=a.create_needs)]
-            + ([Edit(p=a.p_edit, compress_on_full=True)] if a.p_edit > 0 else []))
+            + ([Edit(p=a.p_edit, compress_on_full=True, loops=a.edit_loops, loop_time=a.loop_time)] if a.p_edit > 0 else []))
     limits = {"max_blocks": a.max_blocks, "max_repeat": a.max_repeat, "max_alts": a.max_alts, "max_conds": a.max_conds,
-              "max_depth": a.max_depth, "min_length": a.min_length, "max_length": a.max_length}
+              "max_depth": a.max_depth, "min_length": a.min_length, "max_length": a.max_length,
+              "max_loop_time": a.max_loop_time}
     limits = {k: v for k, v in limits.items() if v is not None}
     if limits:
         limits["length"] = a.length
@@ -436,7 +462,8 @@ def main(argv=None) -> None:
         from murmind.dataset import Later
 
         value = SkillValue(libs, min_calls=a.value_min, decay=a.value_decay, margin=a.value_margin, shared=True,
-                           clock=lambda: w.time, against=a.value_against)
+                           clock=lambda: w.time, against=a.value_against,
+                           measure="per_second" if a.value_per == "time" else "rate")
         value.later = Later(window=a.value_horizon)
     ctrl = (primitives.PrimitiveForagers if a.controller == "primitive" else foragers.EvolvingForagers)(scene, p, a.seed)
     sizes = [a.seeds // a.clusters + (1 if j < a.seeds % a.clusters else 0) for j in range(a.clusters)]
@@ -463,7 +490,8 @@ def main(argv=None) -> None:
                           "lifespan_s": a.lifespan, "parents": "a random subset of the ready robots when slots are fewer"},
             "operators": [type(o).__name__ for o in ops], "p_summarize": 0.0 if a.control else a.p_summarize,
             **({"value": {"tally": "shared", "against": a.value_against, "min_calls": a.value_min, "decay": a.value_decay,
-                          "margin": a.value_margin, "horizon_s": a.value_horizon, "forget": a.value_forget}}
+                          "margin": a.value_margin, "horizon_s": a.value_horizon, "forget": a.value_forget,
+                          **({"per": "time"} if a.value_per == "time" else {})}}
                if a.value == "shared" else {}),
             "p_chain": 0.0 if a.control else a.p_chain}
     if a.resume and ckpt.exists():
@@ -533,7 +561,9 @@ def main(argv=None) -> None:
                "final_library": dict(libs.frequencies(w.alive.numpy().astype(bool)).most_common()),
                "gateway": backend.stats.summary(), "timing": backend.timing,
                "http_error_reasons": dict(getattr(backend, "reasons", {})),
-               "tradeoff": _tradeoff(demo.trade)}
+               "tradeoff": _tradeoff(demo.trade), "skill_time": skill_time(demo),
+               "loops": {"call_share": round(demo.loop_calls / demo.call_rows, 4) if demo.call_rows else 0.0,
+                         **loop_cycles(ctrl.cog, None)}}
     (out / "summary.json").write_text(json.dumps(summary, indent=1, default=float))
     if stage is not None:
         write_members(out, w, scene, libs)
@@ -562,7 +592,7 @@ def load_stage(a, libs) -> dict:
     rules = st.get("rules")
     if rules is not None:
         start_phase(libs, PhaseRules(allowed=rules.get("allowed"), forbidden=set(rules.get("forbidden") or []),
-                                     keep=rules.get("keep", True)))
+                                     keep=rules.get("keep", True), max_loop_time=rules.get("max_loop_time")))
     return {"present": len(slots), "joins": joins, "skills": recs}
 
 
@@ -682,7 +712,9 @@ def stage_round(stage: dict, round: int, members: list, present: int, joins: lis
             "joins": [{"t": float(t), "library": m.get("library") or [], "alleles": m.get("alleles") or {}}
                       for t, m in zip(joins, members[present:])],
             "rules": None if rules is None else {"allowed": None if rules.allowed is None else sorted(rules.allowed),
-                                                 "forbidden": sorted(rules.forbidden), "keep": rules.keep}}
+                                                 "forbidden": sorted(rules.forbidden), "keep": rules.keep,
+                                                 **({"max_loop_time": rules.max_loop_time}
+                                                    if getattr(rules, "max_loop_time", None) is not None else {})}}
     (out / "stage.json").write_text(json.dumps(spec, default=float))
     hours = float(stage["duration"]) / 3600.0
     cmd = [python or sys.executable, str(Path(__file__).resolve()), *[str(x) for x in (args or [])],
@@ -709,6 +741,7 @@ def stage_round(stage: dict, round: int, members: list, present: int, joins: lis
            "per_robot_per_min": mean("per_robot_per_min"), "second_half": mean("per_robot_per_min", half),
            "calls_per_min": mean("calls_per_min"), "call_interval_s": mean("call_interval_s"),
            "realtime_factor": mean("realtime_factor"), "bad_share": mean("bad_share", half),
+           "loop_call_share": mean("loop_call_share", half), "loop_cycles": mean("loop_cycles", half),
            "kept_social": last.get("kept_social"), "learned_call_share": mean("learned_call_share", half),
            "library": last.get("library"), "diversity": last.get("diversity"),
            "score": {"mean": mean("per_robot_per_min", half)}, "wall_s": summ.get("wall_s")}
@@ -728,7 +761,7 @@ def _tradeoff(rows: list) -> dict:
     """Mean over the windows of the score-versus-calls numbers (task score: deliveries per robot per minute)."""
     out = {}
     for k in ("per_robot_per_min", "calls_per_min", "call_interval_s", "realtime_factor", "bad_share",
-              "effective_genotypes"):
+              "effective_genotypes", "loop_call_share", "loop_cycles"):
         v = [r[k] for r in rows if r.get(k) is not None]
         out[k] = round(float(np.mean(v)), 4) if v else None
     return out
@@ -753,6 +786,43 @@ def population(a, scene, demo) -> PopulationPolicy | None:
               "tournament": lambda: {"type": "tournament", "score": score, "k": int(o[0]) if o else 3, **cost, **lex},
               "local": lambda: {"type": "local", "radius": float(o[0]) if o else 3.0}}[name]()
     return PopulationPolicy(mode, int(v[0]) if v else None, float(v[1]) if len(v) > 1 else 0.05, parent)
+
+
+def call_spans(demo, rows) -> dict:
+    """Simulated seconds from each decision that called a skill to the robot's next decision, per skill (its first
+    call): this window's {skill: [calls, seconds]}, also added to demo.spans (all windows)."""
+    out: dict = {}
+    for r in sorted((r for r in rows if r.get("type") is None and r.get("agent") is not None and r.get("t") is not None),
+                    key=lambda r: float(r["t"])):
+        ag, t = int(r["agent"]), float(r["t"])
+        prev = demo.prev_call.pop(ag, None)
+        if prev is not None and prev[2] == r.get("born") and t >= prev[0]:
+            for d in (out, demo.spans):
+                e = d.setdefault(prev[1], [0, 0.0])
+                e[0] += 1
+                e[1] += t - prev[0]
+        c = (r.get("decision") or {}).get("skill_calls")
+        if c and r.get("error") is None:
+            demo.prev_call[ag] = [t, c[0]["skill"], r.get("born")]
+    return out
+
+
+def skill_time(demo, spans=None) -> dict:
+    """Mean simulated seconds per call of each skill (T_call): {skill: {"calls", "seconds_per_call"}}, most calls first."""
+    sp = demo.spans if spans is None else spans
+    return {k: {"calls": v[0], "seconds_per_call": round(v[1] / v[0], 3)}
+            for k, v in sorted(sp.items(), key=lambda kv: (-kv[1][0], kv[0])) if v[0]}
+
+
+def loop_cycles(cog, demo) -> dict:
+    """Loops the robots started and the mean cycles per loop (all of the run, or since the last window with demo)."""
+    st = cog.genes.stats if getattr(cog, "genes", None) is not None else {}
+    now = {"loops": int(st.get("loops", 0)), "loop_cycles": int(st.get("loop_cycles", 0))}
+    if demo is not None:
+        d = {k: now[k] - demo.loops_before.get(k, 0) for k in now}
+        demo.loops_before = now
+        now = d
+    return {"started": now["loops"], "cycles_per_loop": round(now["loop_cycles"] / now["loops"], 3) if now["loops"] else None}
 
 
 def value_update(a, w, libs, demo, rows, alive) -> None:
@@ -833,6 +903,13 @@ def window_end(a, w, scene, ctrl, libs, life, log, demo, backend, out, wall) -> 
     demo.stats_before = now
     dec_rows = [r for r in rows if r.get("type") is None and (r.get("decision") or {}).get("skill_calls")]
     learned_calls = sum(1 for r in dec_rows if r["decision"]["skill_calls"][0]["skill"] not in libs.base)
+    from murmind.genes import looped
+
+    loop_calls = sum(1 for r in dec_rows if looped(r["decision"]["skill_calls"][0]["skill"]))
+    demo.loop_calls += loop_calls
+    demo.call_rows += len(dec_rows)
+    spans = call_spans(demo, rows)
+    lc = loop_cycles(ctrl.cog, demo)
     held = [s for k, lib in enumerate(libs.libs) if alive[k] for s in lib]
     depths = []
     for s in held:
@@ -855,6 +932,9 @@ def window_end(a, w, scene, ctrl, libs, life, log, demo, backend, out, wall) -> 
                       credit_mean=round(float(demo.credit[alive].mean()), 3) if n_alive else 0.0,
                       decisions_per_delivery=round(dlt["decisions"] / demo.delivered_window, 3) if demo.delivered_window else None,
                       calls=len(dec_rows), learned_call_share=round(learned_calls / len(dec_rows), 4) if dec_rows else 0.0,
+                      loop_call_share=round(loop_calls / len(dec_rows), 4) if dec_rows else 0.0,
+                      loop_cycles=lc["cycles_per_loop"], loops_started=lc["started"],
+                      seconds_per_call=skill_time(demo, spans),
                       idle_share=round(idle, 4) if idle is not None else None,
                       depth={"mean": round(float(np.mean(depths)), 3) if depths else 0.0, "max": int(max(depths, default=0))},
                       regrown=demo.regrown, seeds_left=len(demo.pile), replaced=demo.replaced + (life.refills if a.replace else 0), value_forgotten=demo.value_forgotten,
@@ -866,7 +946,8 @@ def window_end(a, w, scene, ctrl, libs, life, log, demo, backend, out, wall) -> 
                       call_interval_s=round(span * n_alive / dlt["decisions"], 3) if dlt["decisions"] else None,
                       realtime_factor=round(span / wall, 3) if wall > 0 else None,
                       **(stage_measures(libs, alive) if a.stage else {}))
-    demo.trade.append({k: row[k] for k in ("per_robot_per_min", "calls_per_min", "call_interval_s", "realtime_factor")}
+    demo.trade.append({k: row[k] for k in ("per_robot_per_min", "calls_per_min", "call_interval_s", "realtime_factor",
+                                           "loop_call_share", "loop_cycles")}
                       | {"bad_share": row.get("bad_share"),
                          "effective_genotypes": (row.get("diversity") or {}).get("effective_genotypes")})
     print(json.dumps({"window": demo.window, "t": round(w.time), "alive": n_alive, "delivered": demo.delivered_window,

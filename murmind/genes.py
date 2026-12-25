@@ -6,9 +6,10 @@ that may carry, besides (skill, args, timeout, on_timeout):
     when / unless   activators and repressors: conditions (murmind.conditions) that must all hold / none
                     hold for an alternative to run
     alts            further alternatives, tried in order (a fallback inside the block)
-    repeat          how many times the block runs at most ("$p": the gene's parameter p)
+    repeat          how many times the block runs at most ("$p": the gene's parameter p; "inf": no count)
     until           conditions that end the block as soon as they hold, at entry or while it runs:
                     "cond" (the block is done), "cond -> fail", "cond -> wake"
+    max_time        simulated seconds the block runs in all; then it stops and wakes the controller
     on_fail         a failed block: "fail" (the gene fails), "next" (go on), "wake" (stop and wake the controller)
     inno            innovation number: the block's lineage (kept through edits of its conditions and parameters)
 
@@ -20,6 +21,14 @@ succeeded runs again until `repeat` runs are done or an until condition holds; a
 alternative is admitted ends the repeats. The timeout bounds the whole block. A block whose skill is
 another gene runs it as a sub-gene: its success or failure is that alternative's. Nesting is by
 reference only.
+
+Loops: a gene may repeat its whole backbone as one cycle (the composite's `loop`: {"repeat": "inf" | n,
+"until": [...], "max_time": s}). The cycle starts over after its last block until the count is done or a
+loop until condition holds (checked at the start and while any block runs: done, fail or wake as for a
+block); a failed cycle fails the gene. A loop with repeat "inf", and a block with repeat "inf", needs an
+until condition or max_time, and stops and wakes the controller when its time cap is up: max_time, at most
+skillkit.MAX_LOOP_TIME, which is also the cap of an unbounded loop without max_time. Cycles that take no
+time end at the interpreter's bound (MAX_ADVANCE).
 
 A composite without any of these fields runs as before (skillkit.expand_calls), unchanged. One that uses
 them (directly or through the genes it references) is structured and runs in the block interpreter
@@ -58,16 +67,40 @@ def check_blocks(steps: list[Step], params: dict) -> None:
             for slot in ("when", "unless"):
                 _check_conds(o[slot], params, f"{where} {slot}", parse_cond)
         _check_conds(s.until, params, f"{where} until", lambda t: parse_until(t)[0])
-        r = s.repeat
-        if isinstance(r, str):
-            if not r.startswith("$") or r[1:] not in params:
-                raise SkillError(f"{where}: repeat {r!r} must be a number or a parameter of the gene ($name)")
-        elif not isinstance(r, int) or isinstance(r, bool) or not 1 <= r <= skillkit.MAX_REPEAT:
-            raise SkillError(f"{where}: repeat must be an integer in 1..{skillkit.MAX_REPEAT}, got {r!r}")
+        _check_repeat(s.repeat, params, where)
+        _check_max_time(s.max_time, where)
+        if s.repeat == skillkit.INF and not s.until and s.max_time is None:
+            raise SkillError(f"{where}: a block that repeats without a count needs an until condition or max_time")
         if s.on_fail not in ON_FAIL:
             raise SkillError(f"{where}: on_fail must be one of {', '.join(ON_FAIL)}, got {s.on_fail!r}")
         if s.inno is not None and (not isinstance(s.inno, int) or isinstance(s.inno, bool)):
             raise SkillError(f"{where}: inno must be an integer")
+
+
+def _check_repeat(r, params: dict, where: str) -> None:
+    if r == skillkit.INF:
+        return
+    if isinstance(r, str):
+        if not r.startswith("$") or r[1:] not in params:
+            raise SkillError(f"{where}: repeat {r!r} must be a number, \"inf\" or a parameter of the gene ($name)")
+    elif not isinstance(r, int) or isinstance(r, bool) or not 1 <= r <= skillkit.MAX_REPEAT:
+        raise SkillError(f"{where}: repeat must be an integer in 1..{skillkit.MAX_REPEAT} or \"inf\", got {r!r}")
+
+
+def _check_max_time(t, where: str) -> None:
+    if t is not None and (not isinstance(t, (int, float)) or isinstance(t, bool) or not np.isfinite(t) or t <= 0):
+        raise SkillError(f"{where}: max_time must be a positive number of seconds, got {t!r}")
+
+
+def check_loop(loop: dict, params: dict) -> None:
+    """Raise SkillError if a composite's loop ({"repeat", "until", "max_time"}) breaks a rule or a bound: an unbounded
+    loop needs an until condition or max_time."""
+    lp = skillkit.loop_dict(loop)
+    _check_repeat(lp["repeat"], params, "loop")
+    _check_conds(lp["until"], params, "loop until", lambda t: parse_until(t)[0])
+    _check_max_time(lp["max_time"], "loop")
+    if lp["repeat"] == skillkit.INF and not lp["until"] and lp["max_time"] is None:
+        raise SkillError("loop: a loop without a count needs an until condition or max_time")
 
 
 def _check_args(args: dict, params: dict, where: str) -> None:
@@ -100,7 +133,20 @@ def structured(name: str, depth: int = 0) -> bool:
     c = composite_of(name)
     if c is None or depth > skillkit.MAX_DEPTH:
         return False
+    if c.loop is not None:
+        return True
     return any(st.structured for st in c.steps) or any(structured(k, depth + 1) for st in c.steps for k in st.skills())
+
+
+def looped(name: str, depth: int = 0) -> bool:
+    """Whether a skill runs a loop: a gene with a `loop`, or a block that repeats without a count (in it or in a gene
+    it references)."""
+    c = composite_of(name)
+    if c is None or depth > skillkit.MAX_DEPTH:
+        return False
+    if c.loop is not None or any(st.repeat == skillkit.INF for st in c.steps):
+        return True
+    return any(looped(k, depth + 1) for st in c.steps for k in st.skills())
 
 
 def conditions_of(name: str, depth: int = 0) -> list[str]:
@@ -109,6 +155,7 @@ def conditions_of(name: str, depth: int = 0) -> list[str]:
     out = []
     if c is None or depth > skillkit.MAX_DEPTH:
         return out
+    out += [parse_until(u)[0].name for u in (c.loop or {}).get("until") or []]
     for st in c.steps:
         for o in st.options():
             out += [parse_cond(t).name for t in o["when"] + o["unless"]]
@@ -143,13 +190,12 @@ def block_text(st: Step) -> str:
     alts = [_call(o["skill"], o["args"]) + _gates(o["when"], o["unless"]) for o in st.options()]
     out = alts[0] if len(alts) == 1 else f"({' | '.join(alts)})"
     if st.repeat != 1:
-        out += f" ×{_num(st.repeat)}"
-    tail = []
-    for u in st.until:
-        c, o = parse_until(u)
-        tail.append(f"until {c.text()}" + (f" -> {o}" if o != "done" else ""))
+        out += f" ×{_rep(st.repeat)}"
+    tail = _until_text(st.until)
     if st.timeout:
         tail.append(f"≤{_num(st.timeout)}s" + (" then wake" if st.on_timeout == "wake" else ""))
+    if st.max_time is not None:
+        tail.append(f"at most {_num(st.max_time)}s in all then wake")
     if st.on_fail != "fail":
         tail.append(f"on fail {st.on_fail}")
     if tail:
@@ -157,12 +203,37 @@ def block_text(st: Step) -> str:
     return out
 
 
+def _rep(r) -> str:
+    return "∞" if r == skillkit.INF else _num(r)
+
+
+def _until_text(until) -> list[str]:
+    out = []
+    for u in until:
+        c, o = parse_until(u)
+        out.append(f"until {c.text()}" + (f" -> {o}" if o != "done" else ""))
+    return out
+
+
+def loop_text(loop: dict) -> str:
+    """The loop part of a gene's text: ` ×∞ [until c; at most 120s then wake]`."""
+    lp = skillkit.loop_dict(loop)
+    tail = _until_text(lp["until"])
+    if lp["max_time"] is not None:
+        tail.append(f"at most {_num(lp['max_time'])}s then wake")
+    return f" ×{_rep(lp['repeat'])}" + (f" [{'; '.join(tail)}]" if tail else "")
+
+
 def line(name: str) -> str:
-    """A gene in one line: `name(params): block → block → ...`."""
+    """A gene in one line: `name(params): block → block → ...`; a looped gene: `name(params): loop(block → ...) ×∞
+    [until c; at most 120s then wake]`."""
     c = composite_of(name)
     if c is None:
         raise SkillError(f"'{name}' is not a composite skill")
-    return f"{c.tool or c.name}({', '.join(c.params)}): " + " → ".join(block_text(st) for st in c.steps)
+    body = " → ".join(block_text(st) for st in c.steps)
+    if c.loop is not None:
+        body = f"loop({body}){loop_text(c.loop)}"
+    return f"{c.tool or c.name}({', '.join(c.params)}): " + body
 
 
 def vocabulary(names=None) -> list[str]:
@@ -197,27 +268,36 @@ class _Root:
     """The calls of one decision as a gene: one block per call (literal arguments, the call's timeout)."""
 
     def __init__(self, calls):
-        self.name, self.tool, self.params = None, None, {}
+        self.name, self.tool, self.params, self.loop = None, None, {}, None
         self.steps = [Step(c.skill, dict(c.args or {}), c.timeout, "wake") for c in calls]
 
 
 class Frame:
     """One gene running on one agent: where it is and the values of its parameters."""
 
-    __slots__ = ("gene", "vals", "i", "k", "runs", "deadline", "scope")
+    __slots__ = ("gene", "vals", "i", "k", "runs", "deadline", "scope", "cap", "lcap", "it")
 
     def __init__(self, gene, vals: dict):
         self.gene, self.vals = gene, vals
         self.i, self.k, self.runs, self.deadline = 0, -1, 0, np.inf
+        self.cap, self.lcap, self.it = np.inf, np.inf, 0  # time caps of the block's and the gene's loop, cycles done
         self.scope = gene.name
 
     def block(self) -> Step:
         return self.gene.steps[self.i]
 
+    def due(self) -> float:
+        """The earliest time at which something of this frame is up (block timeout, block or gene loop cap)."""
+        return min(self.deadline, self.cap, self.lcap)
+
     def state(self) -> dict:
-        return {"gene": self.gene.name, "steps": None if self.gene.name else [s.to_dict() for s in self.gene.steps],
-                "vals": self.vals, "i": self.i, "k": self.k, "runs": self.runs,
-                "deadline": None if not np.isfinite(self.deadline) else float(self.deadline)}
+        d = {"gene": self.gene.name, "steps": None if self.gene.name else [s.to_dict() for s in self.gene.steps],
+             "vals": self.vals, "i": self.i, "k": self.k, "runs": self.runs,
+             "deadline": None if not np.isfinite(self.deadline) else float(self.deadline)}
+        if np.isfinite(self.cap) or np.isfinite(self.lcap) or self.it:
+            d.update(cap=None if not np.isfinite(self.cap) else float(self.cap),
+                     lcap=None if not np.isfinite(self.lcap) else float(self.lcap), it=self.it)
+        return d
 
 
 class Runner:
@@ -249,18 +329,23 @@ class Runner:
     def _holds(self, f: Frame, text: str, a: int) -> bool:
         return self.cond.value(a, self._col(f, text, a))
 
-    def _until(self, f: Frame, a: int) -> str | None:
-        for u in f.block().until:
+    def _until(self, f: Frame, a: int, conds=None) -> str | None:
+        for u in f.block().until if conds is None else conds:
             if self._holds(f, u.partition("->")[0].strip(), a):
                 return parse_until(u)[1]
         return None
 
+    def _loop_until(self, f: Frame, a: int) -> str | None:
+        """The outcome of the gene's loop until condition that holds, if any."""
+        lp = f.gene.loop
+        return self._until(f, a, lp.get("until") or []) if lp else None
+
     def _rewatch(self, a: int) -> None:
         cols, dl = [], np.inf
         for f in self.stack.get(a, []):
-            for u in f.block().until:
+            for u in list((f.gene.loop or {}).get("until") or []) + list(f.block().until):
                 cols.append(self._col(f, u.partition("->")[0].strip(), a))
-            dl = min(dl, f.deadline)
+            dl = min(dl, f.due())
         if self.watch.shape[1] < len(self.cond.conds):
             w = np.zeros((self.watch.shape[0], len(self.cond.conds)), bool)
             w[:, : self.watch.shape[1]] = self.watch
@@ -312,7 +397,27 @@ class Runner:
         st = f.block()
         f.runs, f.k = 0, -1
         f.deadline = self.cog.world.time + st.timeout if st.timeout else np.inf
+        if st.max_time is not None or st.repeat == skillkit.INF:
+            f.cap = self.cog.world.time + skillkit.loop_cap(st.max_time, st.repeat == skillkit.INF)
         self._round(a, f)
+
+    def _begin(self, a: int, f: Frame) -> None:
+        """Start a gene's frame: a looped gene gets its time cap and checks its loop until first."""
+        lp = f.gene.loop
+        if lp is not None:
+            f.lcap = self.cog.world.time + skillkit.loop_cap(lp.get("max_time"), lp.get("repeat", skillkit.INF) == skillkit.INF)
+            self.stats["loops"] = self.stats.get("loops", 0) + 1
+            out = self._loop_until(f, a)
+            if out is not None:
+                return self._end_loop(a, f, out)
+        self._enter(a, f)
+
+    def _end_loop(self, a: int, f: Frame, outcome: str, reason: str = "until") -> None:
+        """f's gene loop ends (f is the top frame): done or fail end the gene, wake stops and wakes the controller."""
+        if outcome == "wake":
+            self.stats["aborted"] += 1
+            return self._stop(a, aborted_kind(), {"reason": reason, "skill": f.gene.name, "cycles": f.it})
+        self._end_frame(a, "fail" if outcome == "fail" else "done")
 
     def _round(self, a: int, f: Frame) -> None:
         if not self._guard(a):
@@ -354,7 +459,7 @@ class Runner:
                 return self._invalid(a, str(e))
             g = Frame(sub, vals)
             self.stack[a].append(g)
-            return self._enter(a, g)
+            return self._begin(a, g)
         from murmind.cognition import _Step
 
         s = skillkit.get(o["skill"])
@@ -380,7 +485,7 @@ class Runner:
     def _end_block(self, a: int, f: Frame, outcome: str, until: bool = False) -> None:
         """f's current block ended: done (or skipped), fail or wake."""
         st = f.block()
-        f.deadline = np.inf
+        f.deadline = f.cap = np.inf
         if outcome == "wake":
             self.stats["aborted"] += 1
             return self._stop(a, aborted_kind(), {"reason": "until", "skill": f.gene.name, "block": f.i})
@@ -394,7 +499,21 @@ class Runner:
                 return self._end_frame(a, "fail")
         f.i += 1
         if f.i >= len(f.gene.steps):
-            return self._end_frame(a, "done")
+            lp = f.gene.loop
+            if lp is None:
+                return self._end_frame(a, "done")
+            f.it += 1  # one cycle done: the next one starts, unless the count is done or a loop until holds
+            self.stats["loop_cycles"] = self.stats.get("loop_cycles", 0) + 1
+            r = lp.get("repeat", skillkit.INF)
+            n = np.inf if r == skillkit.INF else int(f.vals[r[1:]]) if isinstance(r, str) else int(r)
+            if f.it >= n:
+                return self._end_loop(a, f, "done")
+            if not self._guard(a):
+                return
+            out = self._loop_until(f, a)
+            if out is not None:
+                return self._end_loop(a, f, out)
+            f.i = 0
         self._enter(a, f)
 
     def _end_frame(self, a: int, outcome: str) -> None:
@@ -415,7 +534,7 @@ class Runner:
             return self._try(a, f, f.k + 1)
         f.runs += 1
         r = f.block().repeat
-        n = int(f.vals[r[1:]]) if isinstance(r, str) else int(r)
+        n = np.inf if r == skillkit.INF else int(f.vals[r[1:]]) if isinstance(r, str) else int(r)
         if f.runs >= n:
             return self._end_block(a, f, "done")
         self._round(a, f)
@@ -453,8 +572,17 @@ class Runner:
         from murmind.agents import EventKind
 
         stack = self.stack[a]
-        d = next(d for d, f in enumerate(stack) if now >= f.deadline)  # the outermost block whose time is up
+        d = next(d for d, f in enumerate(stack) if now >= f.due())  # the outermost frame whose time is up
         f = stack[d]
+        if now >= f.lcap or now >= f.cap:  # a loop's time cap: it stops and wakes the controller
+            gene = now >= f.lcap
+            del stack[d + 1:]
+            self.leaf.pop(a, None)
+            self.stats["loop_capped"] = self.stats.get("loop_capped", 0) + 1
+            if gene:
+                return self._end_loop(a, f, "wake", "max_time")
+            self.stats["aborted"] += 1
+            return self._stop(a, aborted_kind(), {"reason": "max_time", "skill": f.gene.name, "block": f.i})
         if f.block().on_timeout == "next":
             del stack[d + 1:]
             self.leaf.pop(a, None)
@@ -469,7 +597,15 @@ class Runner:
         stack = self.stack.get(a)
         if not stack:
             return
-        for d, f in enumerate(stack):  # the outermost block whose until holds
+        for d, f in enumerate(stack):  # the outermost loop or block whose until holds
+            out = self._loop_until(f, a)
+            if out is not None:
+                del stack[d + 1:]
+                self.leaf.pop(a, None)
+                self._n = 0
+                self._end_loop(a, f, out)
+                self._settle(a)
+                return
             out = self._until(f, a)
             if out is not None:
                 del stack[d + 1:]
@@ -504,6 +640,9 @@ class Runner:
                 f = Frame(g, dict(fd["vals"]))
                 f.i, f.k, f.runs = fd["i"], fd["k"], fd["runs"]
                 f.deadline = np.inf if fd["deadline"] is None else fd["deadline"]
+                f.cap = np.inf if fd.get("cap") is None else fd["cap"]
+                f.lcap = np.inf if fd.get("lcap") is None else fd["lcap"]
+                f.it = int(fd.get("it", 0))
                 st.append(f)
             self.stack[int(a)] = st
         for a, (skill, args, gene, blk) in d["leaf"].items():

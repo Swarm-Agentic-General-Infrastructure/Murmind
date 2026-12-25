@@ -23,6 +23,7 @@ A stage file names a scenario (with `libraries` and model-controlled agents) and
         until: [{plateau: {...}, at_least: {kept_social: 1, call_interval_s: individual}, at_most: {bad_share: 0.1}}]
         max_blocks: 16                 # bounds of new composites (also max_alts, max_conds, max_repeat, max_depth,
                                        # min_length, max_length, length); never below an earlier stage's
+        max_loop_time: 120             # simulated seconds a loop runs at most in this stage (skillkit.MAX_LOOP_TIME)
         selection: {type: tournament, k: 2, lexicographic: 0.1}   # with evolve: select
       - name: group_20
         agents: 20
@@ -50,7 +51,10 @@ first `present` members from the start and one more at each join time, and retur
 (examples/skill_evolution/continuous.py:stage_round runs the continuing foraging world with them).
 
 A bound given as a stage name (call_interval_s: individual) is that stage's last value. Each stage also reports its
-trade-off: calls_per_min, call_interval_s, realtime_factor, bad_share, score, effective_genotypes.
+trade-off: calls_per_min, call_interval_s (simulated seconds per model call, T_call), realtime_factor, bad_share,
+score, effective_genotypes, and its loops: loop_call_share (decisions whose skill runs a loop) and loop_cycles
+(cycles per loop started). A runner stage's value of skills is the runner's (continuous.py: --value shared
+--value-per time in the stage's runner args).
 
     murmind stages <file> --out runs/staged [--set key=value ...] [--device cpu]
     murmind stages <file> --grid-file sweep.yaml --out runs/sweep            # one row per run and stage
@@ -241,10 +245,20 @@ class Stages:
         iso = st.get("isolated", False)
         allowed = st.get("allowed", DEFAULT_ISOLATED["allowed"] if iso else None)
         forbidden = st.get("forbidden", DEFAULT_ISOLATED["forbidden"] if iso else [])
-        caps = {k: st[k] for k in PhaseRules.CAPS + ("length",) if st.get(k) is not None}
+        caps = {k: st[k] for k in PhaseRules.CAPS + ("length", "max_loop_time") if st.get(k) is not None}
         if allowed is None and not forbidden and not caps:
             return None
         return PhaseRules(allowed=allowed, forbidden=set(forbidden), keep=st.get("keep", True), **caps)
+
+    def run_stage(self, k: int) -> dict:
+        """Stage k (see the module text); a stage's max_loop_time holds while it runs."""
+        mlt = self.spec["stages"][k].get("max_loop_time")
+        prev = skillkit.set_limits(max_loop_time=mlt) if mlt is not None else None
+        try:
+            return self._run_stage(k)
+        finally:
+            if prev is not None:
+                skillkit.set_limits(**prev)
 
     def _members(self, k: int, st: dict) -> tuple[list[dict], int]:
         """The members of stage k at its start (carried ones first, then newcomers), and how many are there at t=0."""
@@ -347,7 +361,7 @@ class Stages:
         opts["args"] = list((a or {}).get("args") or []) + list((b or {}).get("args") or [])
         return _call(opts, self.base), {kk: v for kk, v in opts.items() if kk != "call"}
 
-    def run_stage(self, k: int) -> dict:
+    def _run_stage(self, k: int) -> dict:
         if self._runner(self.spec["stages"][k]) is not None:
             return self.run_stage_with(k)
         from murmind import bench
@@ -549,7 +563,22 @@ class Stages:
         val = libs.value
         bad = sum(1 for a in ids if val is not None and any(val.worse(a, s) for s in libs.libs[a]))
         return {**out, "kept_social": sum(1 for s in held if "social" in skill_categories(s)),
-                "bad_share": round(bad / len(ids), 4) if ids else 0.0}
+                "bad_share": round(bad / len(ids), 4) if ids else 0.0, **Stages._loops(run, ids)}
+
+    @staticmethod
+    def _loops(run, ids) -> dict:
+        """loop_call_share: the members' decisions whose first skill runs a loop (murmind.genes.looped), of those that
+        called a skill; loop_cycles: cycles per loop started in the round."""
+        from murmind.genes import looped
+
+        rows = getattr(getattr(run, "decision_log", None), "rows", None) or []
+        mine = set(ids)
+        first = [c[0]["skill"] for r in rows if r.get("type") is None and r.get("agent") in mine
+                 and (c := (r.get("decision") or {}).get("skill_calls"))]
+        st = run.cognition.genes.stats if run.cognition is not None and run.cognition.genes is not None else {}
+        n = st.get("loops", 0)
+        return {"loop_call_share": round(sum(map(looped, first)) / len(first), 4) if first else 0.0,
+                "loop_cycles": round(st.get("loop_cycles", 0) / n, 3) if n else None}
 
     @staticmethod
     def _totals(rows: list, sim: float, wall: float) -> dict:
@@ -561,6 +590,7 @@ class Stages:
 
         last = rows[-1] if rows else {}
         return {"calls_per_min": mean("calls_per_min"), "call_interval_s": mean("call_interval_s"),
+                "loop_call_share": mean("loop_call_share"), "loop_cycles": mean("loop_cycles"),
                 "realtime_factor": round(sim / wall, 3) if wall > 0 else None, "bad_share": last.get("bad_share"),
                 "score": (last.get("score") or {}).get("mean"),
                 "effective_genotypes": (last.get("diversity") or {}).get("effective_genotypes")}
@@ -646,7 +676,7 @@ def sweep(path, grid: dict, base: dict, seeds: int, out, device: str, verbose: b
             for st in r["stages"]:
                 row = {"grid": gp, "seed": seed, **{x: st.get(x) for x in
                        ("stage", "rounds", "end", "score", "calls_per_min", "call_interval_s", "realtime_factor",
-                        "bad_share", "effective_genotypes")}}
+                        "bad_share", "effective_genotypes", "loop_call_share", "loop_cycles")}}
                 rows.append(row)
                 if verbose:
                     print(json.dumps(row), flush=True)
