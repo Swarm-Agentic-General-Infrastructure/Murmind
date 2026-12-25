@@ -67,6 +67,9 @@ class SkillValue:
     decay: tallies are multiplied by it at every update. margin: worse means below the reference by more than this.
     shared: copies share their origin's tally (False: each copy counts on its own from a copy of it).
     clock: fn() -> the current time (e.g. lambda: world.time), to note when a newborn takes a slot.
+    against: whose calls of the reference skill count for an origin's reference rate: "holders" (the agents that hold
+    the origin, default), "others" (the agents that do not hold the skill: a holder's later decisions, shaped by the
+    skill itself, do not set its bar) or "all" (every agent).
 
     A slot that a newborn takes over holds another individual with other skills: decision rows of an earlier
     occupant (an older `born`, or none, after a birth of the slot; the decision records' `born` field, or the time
@@ -79,13 +82,16 @@ class SkillValue:
 
     def __init__(self, libs, reference: Callable[[str], str | float] | float | None = None, min_calls: float = 5.0,
                  decay: float = 1.0, margin: float = 0.0, shared: bool = True, clock: Callable[[], float] | None = None,
-                 measure: str = "rate", call_cost: float = 0.0):
+                 measure: str = "rate", call_cost: float = 0.0, against: str = "holders"):
         if measure not in ("rate", "per_time"):
             raise ValueError(f"measure: rate or per_time, not {measure!r}")
+        if against not in ("holders", "others", "all"):
+            raise ValueError('SkillValue.against must be "holders", "others" or "all"')
         self.measure, self.call_cost = measure, float(call_cost)
         self.last: dict[int, list] = {}  # agent -> [time of its last decision, its origins (own), (ref)]
         self.libs = libs
         self.reference = reference
+        self.against = against
         self.min_calls, self.decay, self.margin, self.shared = float(min_calls), float(decay), float(margin), shared
         self.tally: dict[int, dict] = {}  # origin -> {"skill", "ref", "calls", "hits", "ref_calls", "ref_hits", ...}
         self.origin: list[dict[str, int]] = [{} for _ in range(libs.n)]  # agent -> skill -> origin
@@ -164,6 +170,7 @@ class SkillValue:
             if r.get("born") is not None and r.get("agent") is not None:
                 a = int(r["agent"])
                 self.born[a] = max(self.born.get(a, -np.inf), float(r["born"]))
+        live = None  # origins some library holds (against "others" / "all")
         for r in rows:
             if r.get("type") is None and r.get("agent") is not None and r.get("t") is not None:
                 self._span(int(r["agent"]), float(r["t"]), r)
@@ -175,7 +182,14 @@ class SkillValue:
                 continue  # an earlier occupant of the slot
             org = self.origin[a]
             hits = [[org[s], "own"] for s in names if s in org]
-            hits += [[o, "ref"] for s in names for o in org.values() if self.tally[o]["ref"] == s]
+            if self.against == "holders":
+                hits += [[o, "ref"] for s in names for o in org.values() if self.tally[o]["ref"] == s]
+            else:
+                if live is None:
+                    live = {o for og in self.origin for o in og.values()}
+                mine = set(self.libs.libs[a])
+                hits += [[o, "ref"] for s in names for o in live if self.tally[o]["ref"] == s
+                         and (self.against == "all" or self.tally[o]["skill"] not in mine)]
             if hits:
                 self.pending.append([r, hits])
                 if r.get("t") is not None:

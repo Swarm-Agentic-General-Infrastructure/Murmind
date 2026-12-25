@@ -61,6 +61,7 @@ from murmind.inference import FunctionBackend, RemoteGateway, latency_model  # n
 from murmind.records import DecisionLog  # noqa: E402
 from murmind.skilllearn import (Chain, Forget, LeastRecentlyUsed, Periodic, SkillLibraries, SkillTransfer,  # noqa: E402
                                 Summarize)
+from murmind.skilllearn.value import SkillValue, ValueAtLeast  # noqa: E402
 from murmind.skilllearn.libraries import _depth  # noqa: E402
 
 
@@ -103,6 +104,8 @@ class Demography:
         self.trade: list = []  # per window: the score-versus-calls numbers (summary.json "tradeoff")
         self.replaced = 0
         self.value_forgotten = 0
+        self.new_births: list = []  # (slot, time) since the last window (--value shared: the outcome signal's births)
+        self.new_deliveries: list = []  # (robot, time) since the last window (--value shared: the outcome signal's events)
         self.deliveries_log = None  # an open file: one line per robot delivery (t, agent, n)
         self.idle_sum = 0.0  # robot-samples standing still after a skill ended (waiting for the model), this window
         self.alive_sum = 0.0
@@ -125,7 +128,7 @@ class Demography:
             "stats_before", "pile", "acc", "t_last", "regrown", "idle_sum", "alive_sum")
 
     def state_dict(self) -> dict:
-        d = {k: getattr(self, k) for k in self.KEYS}
+        d = {k: getattr(self, k) for k in self.KEYS + (("new_births", "new_deliveries") if self.a.value == "shared" else ())}
         d["pile"] = {str(k): v for k, v in self.pile.items()}
         d["dtimes"] = {str(k): v for k, v in self.dtimes.items()}
         d["rng"] = self.rng.bit_generator.state
@@ -136,7 +139,7 @@ class Demography:
         return d
 
     def load_state_dict(self, d: dict) -> None:
-        for k in self.KEYS:
+        for k in self.KEYS + ("new_births", "new_deliveries"):
             if k in d:  # a checkpoint of an earlier version lacks the newer keys
                 setattr(self, k, d[k])
         self.pile = {int(k): int(v) for k, v in d["pile"].items()}
@@ -175,6 +178,8 @@ class Demography:
         for c, q in zip(np.asarray(children).tolist(), np.asarray(parents).tolist()):
             self.val[c] = {k: list(v) for k, v in self.val[q].items()}
             self.dtimes.pop(c, None)
+            if self.a.value == "shared":
+                self.new_births.append((int(c), float(w.time)))
         paid = parents if refill is None or not refill.any() else parents[~refill]  # refills cost no credit
         self.credit[paid] = np.maximum(self.credit[paid] - self.a.credit, 0.0)
         self.credit[children] = 0.0
@@ -192,6 +197,8 @@ class Demography:
         got = np.flatnonzero(d > self.last)
         for k in got.tolist():
             self.dtimes.setdefault(k, []).append(w.time)
+            if self.a.value == "shared":
+                self.new_deliveries.append((k, w.time))
         if len(got) and self.deliveries_log is not None:  # who delivered, when (records only)
             for k in got.tolist():
                 self.deliveries_log.write(json.dumps({"t": round(w.time, 2), "agent": k, "n": int(d[k] - self.last[k])}) + "\n")
@@ -304,6 +311,14 @@ def main() -> None:
                          "primitive it starts with leaves the library (needs --value-min calls of both)")
     ap.add_argument("--value-min", type=float, default=5.0)
     ap.add_argument("--value-decay", type=float, default=0.9, help="per window")
+    ap.add_argument("--value", choices=["lineage", "shared"], default="lineage",
+                    help="lineage: each robot's own lineage tally per skill (value_update); shared: the framework SkillValue, "
+                         "one tally per origin pooled over every holder of its copies (murmind.skilllearn.value), outcome "
+                         "an own delivery within --value-horizon s; --value-forget then forgets every window")
+    ap.add_argument("--value-against", choices=["holders", "others", "all"], default="holders",
+                    help="--value shared: whose calls of the first primitive set a skill's reference rate")
+    ap.add_argument("--value-margin", type=float, default=0.0, help="--value shared: worse means below the reference by more")
+    ap.add_argument("--value-horizon", type=float, default=60.0, help="--value shared: seconds after a call a delivery counts")
     ap.add_argument("--frozen", action="store_true", help="no operators at all (not even Forget): libraries never change")
     ap.add_argument("--library", default="",
                     help="JSON file {skills: [{name, kind, description, definition}, ...] in dependency order, library: "
@@ -319,6 +334,13 @@ def main() -> None:
                     help="periodic: every --transfer-every seconds each robot sends the learned skill it called most to "
                          "its neighbors (accepted, least recently used evicted)")
     ap.add_argument("--transfer-every", type=float, default=30.0)
+    ap.add_argument("--transfer-pick", choices=["most_used", "newest", "random", "value"], default="most_used",
+                    help="the skill a robot sends (value: best hit rate not judged worse, needs --value shared)")
+    ap.add_argument("--transfer-accept", choices=["lru", "value"], default="lru",
+                    help="lru: accept, the least recently used skill evicted; value: accept only skills whose carried hit "
+                         "rate reaches their reference (ValueAtLeast, needs --value shared)")
+    ap.add_argument("--sense-range", type=float, default=None, help="robots see free seeds within this many meters "
+                                                                    "(default: murmind.bench.foraging's)")
     ap.add_argument("--device", default="cuda:0")
     ap.add_argument("--out", default="runs/skill_evolution_continuous")
     ap.add_argument("--keep-logs", type=int, default=0, help="write the decision log of every k-th window")
@@ -329,6 +351,8 @@ def main() -> None:
     a = ap.parse_args()
     if a.replace and a.population:
         ap.error("--replace is --population fixed with its own parent rule: give one of them")
+    if a.value != "shared" and (a.transfer_pick == "value" or a.transfer_accept == "value"):
+        ap.error("--transfer-pick value and --transfer-accept value need --value shared")
 
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -336,6 +360,8 @@ def main() -> None:
     p = dict(Foraging.defaults)
     p.update(controller=a.controller, n=a.n, seeds=a.seeds, half_size=a.half_size, distribution="clustered",
              clusters=a.clusters, decide_every=0.25)
+    if a.sense_range is not None:
+        p["sense_range"] = a.sense_range
     if a.urls:
         backend = Gateway(a.urls, a.model, max_concurrency=a.max_concurrency, latency=lat, routing=a.routing,
                           extra_body={"chat_template_kwargs": {"enable_thinking": False}})
@@ -367,15 +393,22 @@ def main() -> None:
         for k in range(a.n):
             libs.libs[k] = list(spec["library"])
             libs.idle[k] = dict.fromkeys(spec["library"], 0)
+    value = None  # --value shared: built once the world exists (its clock)
     transfer = None
     if a.transfer == "periodic":
-        transfer = SkillTransfer(libs, triggers=[Periodic(every=a.transfer_every, pick="most_used")],
-                                 accept=LeastRecentlyUsed(), seed=a.seed)
+        transfer = SkillTransfer(libs, triggers=[Periodic(every=a.transfer_every, pick=a.transfer_pick)],
+                                 accept=ValueAtLeast() if a.transfer_accept == "value" else LeastRecentlyUsed(), seed=a.seed)
     log = DecisionLog(None, observations=False, meta={"scene": {"task": "foraging", "distribution": "clustered"}})
     foragers.CONFIG.update(backend=backend, libraries=libs, transfer=transfer, log=log, heartbeat=a.heartbeat, encounter=0,
                            pace=False, message_cooldown=a.message_cooldown)
     scene = build_scene(p, a.seed, a.device)
     w = scene.world
+    if a.value == "shared":
+        from murmind.dataset import Later
+
+        value = SkillValue(libs, min_calls=a.value_min, decay=a.value_decay, margin=a.value_margin, shared=True,
+                           clock=lambda: w.time, against=a.value_against)
+        value.later = Later(window=a.value_horizon)
     ctrl = (primitives.PrimitiveForagers if a.controller == "primitive" else foragers.EvolvingForagers)(scene, p, a.seed)
     sizes = [a.seeds // a.clusters + (1 if j < a.seeds % a.clusters else 0) for j in range(a.clusters)]
     xy = w.objects.pos.numpy()[scene.seed_ids, :2]
@@ -399,6 +432,9 @@ def main() -> None:
             "selection": {"rule": "local reproduction", "ready": f"own unspent deliveries >= {a.credit}",
                           "lifespan_s": a.lifespan, "parents": "a random subset of the ready robots when slots are fewer"},
             "operators": [type(o).__name__ for o in ops], "p_summarize": 0.0 if a.control else a.p_summarize,
+            **({"value": {"tally": "shared", "against": a.value_against, "min_calls": a.value_min, "decay": a.value_decay,
+                          "margin": a.value_margin, "horizon_s": a.value_horizon, "forget": a.value_forget}}
+               if a.value == "shared" else {}),
             "p_chain": 0.0 if a.control else a.p_chain}
     if a.resume and ckpt.exists():
         w.restore(str(ckpt), extra=extra)
@@ -557,7 +593,16 @@ def window_end(a, w, scene, ctrl, libs, life, log, demo, backend, out, wall) -> 
             keep.append(r)
     libs.generation = demo.window
     libs.observe(keep, alive=alive)
-    value_update(a, w, libs, demo, keep, alive)
+    if libs.value is not None and not a.frozen:  # --value shared
+        v = libs.value
+        v.later.add([{"agent": int(k), "t": float(t)} for k, t in demo.new_deliveries], horizon=w.time, births=demo.new_births)
+        demo.new_births, demo.new_deliveries = [], []
+        v.update(keep, v.later)
+        if a.value_forget:
+            for e in v.forget(alive=alive):
+                demo.value_forgotten += 1
+    else:
+        value_update(a, w, libs, demo, keep, alive)
     st = ctrl.cog.stats
     gs = backend.stats
     now = {"decisions": st["decisions"], "invalid": st["invalid"], "wakes": st["wakes"], "births": demo.births,
