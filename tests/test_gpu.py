@@ -48,3 +48,40 @@ def test_scale_smoke():
     p = w.pos.numpy()
     assert np.isfinite(p).all() and int(w.n_alive) == 100_000
     assert np.abs(p[:, :2]).max() <= w.cfg.half_size + 1e-3
+
+
+@pytest.mark.parametrize("alive", [False, True])
+@pytest.mark.parametrize("n,cell,half", [(1, 0.5, 2.0), (160, 0.3, 15.0), (500, 1.0, 40.0)])
+def test_one_launch_grid_matches_sort(n, cell, half, alive):
+    import warp as wp
+
+    from murmind.grid import Grid
+
+    rng = np.random.default_rng(n)
+    p = np.zeros((n, 3), np.float32)
+    p[:, :2] = rng.uniform(-1.3 * half, 1.3 * half, (n, 2))
+    p[: n // 4, :2] = p[0, :2]
+    pos = wp.array(p, dtype=wp.vec3, device="cuda:0")
+    al = wp.array((rng.random(n) < 0.7).astype(np.int32), dtype=int, device="cuda:0") if alive else None
+    a = Grid(n, cell, half, "cuda:0", alive=al, one_launch=False)
+    b = Grid(n, cell, half, "cuda:0", alive=al, one_launch=True)
+    for g in (a, b):
+        g.build(pos)
+    assert np.array_equal(a.ids.numpy()[:n], b.ids.numpy()[:n])
+    assert np.array_equal(a.starts.numpy(), b.starts.numpy()) and np.array_equal(a.ends.numpy(), b.ends.numpy())
+
+
+def test_foraging_graph_matches_eager():
+    """A foraging scene (objects, regions, skill switches between steps): graphs on and off give the same state."""
+    from murmind.bench.foraging import Foraging, build_scene
+
+    out = []
+    for graph in (False, True):
+        sc = build_scene(dict(Foraging.defaults, n=160, seeds=400, half_size=15.0, cuda_graph=graph), 0, "cuda:0")
+        w = sc.world
+        for k, s in enumerate(("search", "pick_up", "carry_home", "search")):
+            w.set_skill(np.arange(k, w.n, 3), s)
+            w.step(250 + k)
+        w.sync()
+        out.append((w.pos.numpy().copy(), w.objects.pos.numpy().copy(), w.status.numpy().copy()))
+    assert np.allclose(out[0][0], out[1][0], atol=1e-5) and np.allclose(out[0][1], out[1][1], atol=1e-5)

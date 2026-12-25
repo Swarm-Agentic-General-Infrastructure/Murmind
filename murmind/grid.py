@@ -4,7 +4,8 @@ Points are bucketed by the square cell they fall in; cells wrap onto a dim x dim
 arena may be larger than the table. A query visits the cells that overlap a disc, row by row,
 and within a cell the points in index order (the same order as warp.HashGrid, so results are
 unchanged). The build is made of kernel launches, a sort and a memset only, so it can be
-captured in a CUDA graph and replayed.
+captured in a CUDA graph and replayed. For few points on a CUDA device it is one launch that
+puts every point at its rank in the same order (the same ids and ranges as the sort).
 
 Queries are written out in the kernels that use them:
 
@@ -94,11 +95,54 @@ def _bucket_ranges(keys: wp.array(dtype=int), n: int, skip: int, starts: wp.arra
         ends[c] = n
 
 
+@wp.func
+def _point_key(pos: wp.array(dtype=wp.vec3), alive: wp.array(dtype=int), use_alive: int, j: int, inv: float, dim: int):
+    p = pos[j]
+    if use_alive != 0 and alive[j] == 0:
+        return dim * dim
+    return grid_bucket(grid_coord(p[0] * inv), grid_coord(p[1] * inv), dim)
+
+
+@wp.kernel
+def _rank_build(pos: wp.array(dtype=wp.vec3), alive: wp.array(dtype=int), use_alive: int, n: int, inv: float, dim: int,
+                ids: wp.array(dtype=int), starts: wp.array(dtype=int), ends: wp.array(dtype=int)):
+    """The whole build in one launch, for few points: point t goes to its rank in the order (bucket, index), which is
+    where the stable sort puts it; bucket t gets the range of the points before and in it (0, 0 when empty)."""
+    t = wp.tid()
+    if t < n:
+        k = _point_key(pos, alive, use_alive, t, inv, dim)
+        r = int(0)
+        for j in range(n):
+            kj = _point_key(pos, alive, use_alive, j, inv, dim)
+            if kj < k or (kj == k and j < t):
+                r += 1
+        ids[r] = t
+    if t < dim * dim:
+        lo = int(0)
+        c = int(0)
+        for j in range(n):
+            kj = _point_key(pos, alive, use_alive, j, inv, dim)
+            if kj < t:
+                lo += 1
+            elif kj == t:
+                c += 1
+        if c > 0:
+            starts[t] = lo
+            ends[t] = lo + c
+        else:
+            starts[t] = 0
+            ends[t] = 0
+
+
+RANK_WORK = 1 << 19  # points x max(points, buckets) up to which a CUDA build is one launch (_rank_build)
+
+
 class Grid:
     """Hash grid over `n` points with square cells of side `cell`, for an arena of half side `half_size`. With `alive`
     (an int array over the points) only the points with alive != 0 are put in the grid."""
 
-    def __init__(self, n: int, cell: float, half_size: float, device, alive: wp.array | None = None):
+    def __init__(self, n: int, cell: float, half_size: float, device, alive: wp.array | None = None,
+                 one_launch: bool | None = None):
         self.n = n
         self.device = device
         self.alive = alive
@@ -116,9 +160,21 @@ class Grid:
         self.view.ends = self.ends
         self.view.inv = float(np.float32(1.0) / np.float32(cell))
         self.view.dim = dim
+        # one_launch: the build as one kernel launch (_rank_build, the same result); by default on CUDA devices for
+        # few points, where a launch costs more than the work (the sort is several launches)
+        if one_launch is None:
+            one_launch = wp.get_device(device).is_cuda and n * max(n, dim * dim) <= RANK_WORK
+        self.one_launch = bool(one_launch)
+        self._no_alive = wp.zeros(1, dtype=int, device=device) if self.one_launch and alive is None else None
 
     def build(self, pos: wp.array) -> None:
         v = self.view
+        if self.one_launch:
+            al = self.alive if self.alive is not None else self._no_alive
+            wp.launch(_rank_build, dim=max(self.n, v.dim * v.dim),
+                      inputs=[pos, al, int(self.alive is not None), self.n, v.inv, v.dim, self.ids, self.starts, self.ends],
+                      device=self.device)
+            return
         if self.alive is None:
             wp.launch(_bucket_points, dim=self.n, inputs=[pos, v.inv, v.dim, self.keys, self.ids], device=self.device)
         else:

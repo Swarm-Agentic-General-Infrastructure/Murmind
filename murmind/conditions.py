@@ -104,11 +104,13 @@ def _add(spec: PredicateSpec) -> None:
     if spec.name in skillkit.REGISTRY:
         raise SkillError(f"'{spec.name}' is the name of a skill")
     PREDICATES[spec.name] = spec
+    _PARSED.clear()
     registry.register("predicate", spec.name, spec, replace=True, description=spec.description)
 
 
 def unregister_predicate(name: str) -> None:
     PREDICATES.pop(name, None)
+    _PARSED.clear()
 
 
 # ---- condition text -------------------------------------------------------------------------------
@@ -131,8 +133,19 @@ def _fmt(v) -> str:
     return v if isinstance(v, str) else f"{v:g}"
 
 
+_PARSED: dict = {}  # condition text -> Cond, for the predicates registered now (cleared when they change)
+
+
 def parse_cond(text: str) -> Cond:
     """"name" or "name(k=v, ...)" (v a number or "$param") -> Cond. Checked against the registered predicates."""
+    c = _PARSED.get(text) if isinstance(text, str) else None
+    if c is None:
+        c = _parse_cond(text)
+        _PARSED[text] = c
+    return c
+
+
+def _parse_cond(text: str) -> Cond:
     if not isinstance(text, str):
         raise SkillError(f"a condition is a string, got {text!r}")
     m = _COND.match(text)
@@ -230,6 +243,7 @@ class Conditions:
         self._dev: list = []  # per instance: device copy of values (device predicates)
         self._dirty: set = set()  # instances whose values changed since they were last evaluated
         self._out = None
+        self._launches: dict = {}  # instance -> (what its launch depends on, the recorded launch)
         self.table = np.zeros((world.n, 0), bool)
 
     def column(self, key) -> int:
@@ -287,6 +301,8 @@ class Conditions:
             return self.table
         dev = [k for k in cols if PREDICATES[self.conds[k].name].device]
         if dev:
+            from murmind.world import _ops_key
+
             if self._out is None or self._out.shape[1] < m:
                 self._out = wp.zeros((n, MAX_CONDITIONS), dtype=wp.uint8, device=w.cfg.device)
             ctx = skillkit.SkillContext()
@@ -300,7 +316,13 @@ class Conditions:
                     self._dev[k] = wp.array(self.values[k], dtype=float, device=c.device)
                 ins = [INPUTS[x.partition(":")[0]].bind(w, x.partition(":")[2])
                        for x in spec.inputs if x not in CORE_INPUTS]
-                wp.launch(kernel(spec), dim=n, inputs=[ctx, w.alive, self._dev[k], k, self._out, *ins], device=c.device)
+                args = [ctx, w.alive, self._dev[k], k, self._out, *ins]
+                key = (kernel(spec), _ops_key([(None, None, args)]))
+                hit = self._launches.get(k)
+                if hit is None or hit[0] != key:  # the arguments changed: pack them again
+                    hit = (key, wp.launch(key[0], dim=n, inputs=args, device=c.device, record_cmd=True))
+                    self._launches[k] = hit
+                hit[1].launch()
             out = self._out.numpy()
             self.table[:, dev] = out[:, dev].astype(bool)
         sel = np.arange(n) if ids is None else np.asarray(ids, int)

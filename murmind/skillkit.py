@@ -329,6 +329,8 @@ class Composite:
 
 REGISTRY: dict[str, SkillSpec | Composite] = {}  # registration order is the order models see
 _BY_ID: dict[int, SkillSpec] = {}
+_VERSION = [0]  # bumped whenever REGISTRY changes (caches derived from it check it)
+_TOOLS: list = [None, None]  # (version and size of REGISTRY, {tool name: [skills with that tool, registration order]})
 MAX_DEPTH = 8  # composites within composites, at most this many levels
 
 
@@ -414,6 +416,7 @@ def _add(spec, id: int | None = None) -> None:
         if spec.base is None:
             _BY_ID[spec.id] = spec
     REGISTRY[spec.name] = spec
+    _VERSION[0] += 1
 
 
 def preset(name: str, base: str | SkillSpec, values: dict, description: str = "", tool: str | None | bool = True,
@@ -549,6 +552,7 @@ def unregister(name: str, force: bool = False) -> None:
         if dep:
             raise SkillError(f"'{name}' is used by the composite skills {', '.join(dep)}; remove them first")
     REGISTRY.pop(name, None)
+    _VERSION[0] += 1
     if isinstance(s, SkillSpec) and s.learned is not None:
         _BY_ID.pop(s.id, None)
         from murmind import learned
@@ -748,12 +752,25 @@ def tools(names=None) -> list:
     return out
 
 
+def _with_tool(name: str) -> list:
+    """The registered skills whose tool name is `name`, in registration order (an index kept with REGISTRY)."""
+    key = (_VERSION[0], len(REGISTRY))
+    if _TOOLS[0] != key:
+        idx: dict = {}
+        for s in REGISTRY.values():
+            if s.tool:
+                idx.setdefault(s.tool, []).append(s)
+        _TOOLS[0], _TOOLS[1] = key, idx
+    return _TOOLS[1].get(name, ())
+
+
 def validate_call(name: str, args: dict | None, ctx, names=None) -> tuple[int, list[float]]:
     """A model's skill call -> (skill id, kernel parameters). ctx carries the agent's view: refs (local handle ->
     agent id as seen when it decided), visible (ids it sees now), max_speed, half_size, defaults."""
-    offered = tools(names)
-    spec = next((s for s in offered if s.tool == name), None)
+    # the first offered skill (tools(names), registration order) whose tool name is `name`
+    spec = next((s for s in _with_tool(name) if names is None or s.tool in names or s.name in names), None)
     if spec is None:
+        offered = tools(names)
         raise SkillError(f"unknown skill '{name}'; available: {', '.join(s.tool for s in offered)}")
     if isinstance(spec, Composite):
         raise SkillError(f"'{name}' is a composite skill; expand it with expand_calls")

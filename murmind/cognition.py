@@ -125,14 +125,54 @@ def localize(readings: list[dict], refs: dict) -> list[dict]:
     return out
 
 
-@dataclass
 class _Ctx:
-    agent: int
-    refs: dict  # local handle -> agent id, as the agent saw it when it decided
-    visible: set  # agent ids it sees now
-    max_speed: float
-    half_size: float
-    defaults: dict
+    """An agent's view for validating a call: refs (local handle -> agent id, as the agent saw it when it decided),
+    visible (agent ids it sees now; a set, or a function that gives it, called on first use), max_speed, half_size,
+    defaults."""
+
+    __slots__ = ("agent", "refs", "_visible", "max_speed", "half_size", "defaults")
+
+    def __init__(self, agent: int, refs: dict, visible, max_speed: float, half_size: float, defaults: dict):
+        self.agent, self.refs, self._visible = agent, refs, visible
+        self.max_speed, self.half_size, self.defaults = max_speed, half_size, defaults
+
+    @property
+    def visible(self) -> set:
+        if callable(self._visible):
+            self._visible = self._visible()
+        return self._visible
+
+
+class _State(dict):
+    """The world as of a check, fetched from the device one array at a time, on first use (see Cognition._full_state)."""
+
+    def __init__(self, world):
+        super().__init__()
+        self.world = world
+
+    def __missing__(self, key):
+        w = self.world
+        if key == "pos":
+            v = w.pos.numpy()[:, :2]
+        elif key == "vel":
+            v = w.vel.numpy()[:, :2]
+        elif key == "head":
+            v = w.heading.numpy()[:, :2]
+        elif key == "nbr":
+            v = w.nbr.numpy().reshape(-1, w.cfg.neighbor_capacity)
+        elif key == "skill":
+            v = w.skill.numpy()
+        elif key == "type":
+            v = np.asarray(w.type_id)
+        else:
+            raise KeyError(key)
+        self[key] = v
+        return v
+
+    def full(self) -> dict:
+        for k in ("pos", "vel", "head", "nbr", "skill", "type"):
+            self[k]
+        return self
 
 
 @dataclass
@@ -404,14 +444,12 @@ class Cognition:
         """The world as of the current check, observer side: arrays over all agent slots "pos", "vel", "head" (xy),
         "nbr" (neighbor ids, N x capacity), "skill" and "type". Fetched from the device once per check, on first use.
         For decision-log metrics and analysis; controllers get only their local observation."""
-        return self._full_state()
+        return self._full_state().full()
 
-    def _full_state(self):
+    def _full_state(self) -> _State:
+        """The world as of the current check; each array is fetched once, when first read."""
         if self._full is None:
-            w = self.world
-            cap = w.cfg.neighbor_capacity
-            self._full = dict(pos=w.pos.numpy()[:, :2], vel=w.vel.numpy()[:, :2], head=w.heading.numpy()[:, :2],
-                              nbr=w.nbr.numpy().reshape(-1, cap), skill=w.skill.numpy(), type=np.asarray(w.type_id))
+            self._full = _State(self.world)
         return self._full
 
     def _raise(self, agents: np.ndarray, kind: EventKind, info: dict | None = None) -> None:
@@ -661,7 +699,7 @@ class Cognition:
             if self.transfer is not None:
                 self.transfer.used(a, [c.skill for c in dec.skill_calls], w.time)
             self.cut.pop(a, None)  # the old plan's nested composite no longer bounds anything
-            self._apply_call(a, calls[0], refs)
+            self._apply_call(a, calls[0], refs, (skill, params))
             self.plans[a] = [(c, refs) for c in calls[1:]]
         self.retries[a] = 0
         if read:  # woken again with the text in the observation
@@ -715,7 +753,7 @@ class Cognition:
 
     def _ctx(self, a: int, refs: dict) -> _Ctx:
         s = self._full_state()
-        return _Ctx(a, refs, set(s["nbr"][a, : self.s_count[a]].tolist()), float(self.max_speed[a]),
+        return _Ctx(a, refs, lambda: set(s["nbr"][a, : self.s_count[a]].tolist()), float(self.max_speed[a]),
                     self.world.cfg.half_size, self.defaults)
 
     def _validate(self, a: int, call, refs: dict):
@@ -726,14 +764,19 @@ class Cognition:
         return skillkit.validate_call(call.skill, call.args, self._ctx(a, refs),
                                       self.offered[a][1] if a in self.offered else None)
 
-    def _apply_call(self, a: int, call, refs: dict) -> None:
-        try:
-            skill, params = self._validate(a, call, refs)
-        except SkillError as e:  # a later step of a plan no longer fits: ask again
-            self.errors[a] = str(e)
-            self.plans.pop(a, None)
-            self._raise(np.array([a]), EventKind.INVALID)
-            return
+    def _apply_call(self, a: int, call, refs: dict, checked: tuple | None = None) -> None:
+        """Start `call` on agent a. checked: its (skill, params) from _validate(a, call, refs) at this check, if the
+        caller has them (validation depends only on the call and what the agent sees now)."""
+        if checked is not None:
+            skill, params = checked
+        else:
+            try:
+                skill, params = self._validate(a, call, refs)
+            except SkillError as e:  # a later step of a plan no longer fits: ask again
+                self.errors[a] = str(e)
+                self.plans.pop(a, None)
+                self._raise(np.array([a]), EventKind.INVALID)
+                return
         self._updates[a] = (int(skill), params)
         self.current[a] = (int(skill), [float(x) for x in params])
         self.assign_tick[a] = self.world.tick
@@ -760,6 +803,8 @@ class Cognition:
     def _flush(self) -> None:
         if not self._updates:
             return
+        if self._full is not None:  # the state of this check holds the skills as they were before these updates
+            self._full["skill"]
         ids = np.array(list(self._updates), int)
         sk = np.array([self._updates[a][0] for a in ids], np.int32)
         pr = np.zeros((len(ids), max(len(v) for _, v in self._updates.values())), np.float32)

@@ -72,6 +72,20 @@ class _Keys(set):
         return iter(sorted(set.__iter__(self), key=lambda k: json.dumps(k, default=str)))
 
 
+def _plain(x):
+    """x as json.loads(json.dumps(x, default=float)) gives it back: plain values as they are, containers rebuilt, anything
+    else through JSON."""
+    t = type(x)
+    if t is str or t is int or t is float or t is bool or x is None:
+        return x
+    if t is dict:
+        if all(type(k) is str for k in x):
+            return {k: _plain(v) for k, v in x.items()}
+    elif t is list or t is tuple:
+        return [_plain(v) for v in x]
+    return json.loads(json.dumps(x, default=float))
+
+
 class DecisionLog:
     """Writes decision, outcome, model and switch records as JSON lines.
 
@@ -131,7 +145,7 @@ class DecisionLog:
 
     def write(self, row: dict) -> None:
         if self.rows is not None:
-            self.rows.append(json.loads(json.dumps(row, default=float)))
+            self.rows.append(_plain(row))
         else:
             self.f.write(json.dumps(row, default=float) + "\n")
 
@@ -300,7 +314,7 @@ class DecisionLog:
 
     def _local(self, a: int) -> dict:
         cog = self.cog
-        s = cog.world_state()
+        s = cog._full_state() if hasattr(cog, "_full_state") else cog.world_state()
         m = {"x": float(s["pos"][a][0]), "y": float(s["pos"][a][1]), "neighbors": int(cog.s_count[a])}
         if self.metrics is not None:
             m.update(self.metrics(cog, a))

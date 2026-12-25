@@ -1,0 +1,198 @@
+"""Stepping with captured graphs (CPU graphs here): the same results as eager launches, a graph kept while the running
+skills change, the one-launch grid build equal to the sorted one, and the cached lookups of the host side."""
+import json
+
+
+import numpy as np
+import pytest
+import warp as wp
+
+from _util import EXAMPLES, json_lines, run_python
+from murmind import AgentSpec, Skill, World, WorldConfig, skillkit
+from murmind.grid import Grid
+from murmind.world import _can_capture
+
+needs_graph = pytest.mark.skipif(not _can_capture("cpu"), reason="this Warp cannot capture graphs on the CPU")
+
+
+@pytest.mark.parametrize("alive", [False, True])
+@pytest.mark.parametrize("n,cell,half", [(1, 0.5, 2.0), (37, 0.3, 2.0), (160, 0.3, 15.0), (300, 1.0, 40.0)])
+def test_one_launch_grid_matches_sort(n, cell, half, alive):
+    rng = np.random.default_rng(n)
+    p = np.zeros((n, 3), np.float32)
+    p[:, :2] = rng.uniform(-1.3 * half, 1.3 * half, (n, 2))  # some outside the arena: the table wraps
+    p[: n // 4, :2] = p[0, :2]  # several points in one cell
+    pos = wp.array(p, dtype=wp.vec3, device="cpu")
+    al = wp.array((rng.random(n) < 0.7).astype(np.int32), dtype=int, device="cpu") if alive else None
+    a = Grid(n, cell, half, "cpu", alive=al, one_launch=False)
+    b = Grid(n, cell, half, "cpu", alive=al, one_launch=True)
+    for g in (a, b):
+        g.ranges.fill_(-7)
+        g.ids.fill_(-7)
+        g.build(pos)
+    assert np.array_equal(a.ids.numpy()[:n], b.ids.numpy()[:n])
+    assert np.array_equal(a.starts.numpy(), b.starts.numpy())
+    assert np.array_equal(a.ends.numpy(), b.ends.numpy())
+
+
+class Every:
+    """An observer acting every `every` ticks: switches skills, kills and spawns (host code between graph periods)."""
+
+    def __init__(self, every):
+        self.every, self.calls = every, 0
+
+    def on_tick(self, w):
+        if w.tick % self.every or w.tick == 0:
+            return
+        self.calls += 1
+        k = self.calls
+        ids = np.arange(k % 5, w.n, 5)
+        w.set_skill(ids, [Skill.FLOCK, Skill.NAVIGATE, Skill.STOP][k % 3])
+        if k == 3:
+            w.kill(np.arange(4))
+        if k == 5:
+            w.spawn(np.arange(2), np.array([[1.5, -2.0], [0.6, 0.3]]), Skill.NAVIGATE, [])
+
+
+def stepped(graph: bool):
+    rng = np.random.default_rng(3)
+    w = World(WorldConfig(half_size=6.0, seed=5, device="cpu", cuda_graph=graph),
+              AgentSpec(pos=rng.uniform(-5, 5, (40, 2))))
+    w.add_objects(rng.uniform(-4, 4, (12, 2)), radius=0.2)
+    w.set_skill(slice(None), Skill.NAVIGATE)
+    w.attach(Every(30))
+    for k in (17, 200, 3, 400):  # steps that start and end mid period
+        w.step(k)
+        if k == 200:
+            w.set_skill(np.arange(10), Skill.FLOCK)
+    return w
+
+
+@needs_graph
+def test_cpu_graph_matches_eager():
+    a, b = stepped(False), stepped(True)
+    assert b._graph is not None and a._graph is None
+    for name in ("pos", "vel", "heading", "skill", "status", "nbr", "nbr_count"):
+        assert np.array_equal(getattr(a, name).numpy(), getattr(b, name).numpy(), equal_nan=True), name
+    assert np.array_equal(a.objects.pos.numpy(), b.objects.pos.numpy())
+
+
+def sensed_world(graph: bool):
+    """Every sensor kind, an ecology with resources, a field updated while the run goes on, objects, an obstacle."""
+    from murmind.ecology import EcologyConfig, uniform_resources
+    from murmind.environment import Environment
+    from murmind.fields import FieldGrid
+    from murmind.sensors import (Contact, FieldSensor, GaussianNoise, HomeVector, ImageCamera, Lidar, Neighbors,
+                                 ObjectSensor, Proprioception, RangeBearing, SemanticCamera)
+
+    rng = np.random.default_rng(1)
+    env = Environment(boxes=np.array([[2, 2, 3, 4]], np.float32), resources=uniform_resources(6.0, 50.0))
+    w = World(WorldConfig(half_size=6.0, seed=2, device="cpu", cuda_graph=graph, ecology=EcologyConfig()),
+              AgentSpec(pos=rng.uniform(-4, 4, (50, 2)), radius=0.2, sense_radius=3.0, type_id=np.arange(50) % 3), env)
+    g = FieldGrid.arena(6.0, 0.5)
+    w.add_field("food", g, init=np.ones(g.shape, np.float32),
+                update=lambda t, dt: np.full(g.shape, 1.0 + np.sin(t), np.float32), update_hz=5.0)
+    w.add_objects(rng.uniform(-3, 3, (8, 2)), radius=0.25)
+    for s in (Contact(), Lidar(n_beams=16), Neighbors(holding=True), Proprioception(attributes=()), RangeBearing(),
+              SemanticCamera(), ObjectSensor(), HomeVector(drift=0.05),
+              FieldSensor("food", patch=2, noise=GaussianNoise(0.05)),
+              ImageCamera(size=(8, 8), field="food", pixel_noise=2.0, on_demand=False, name="cam", rate_hz=10)):
+        w.add_sensor(s)
+    w.set_skill(slice(None), Skill.FLOCK)
+    for k in (33, 120, 7, 200):
+        w.sensors["rab"].send(np.arange(0, w.n, 2), np.full((25, 4), float(k)))
+        w.step(k)
+        w.set_skill(np.arange(k % 4, w.n, 4), [Skill.FORAGE, Skill.FLOCK, Skill.NAVIGATE][k % 3])
+    return w
+
+
+@needs_graph
+def test_cpu_graph_matches_eager_with_every_sensor():
+    a, b = sensed_world(False), sensed_world(True)
+    assert b._graph is not None
+    for name in ("pos", "vel", "heading", "status", "nbr"):
+        assert np.array_equal(getattr(a, name).numpy(), getattr(b, name).numpy(), equal_nan=True), name
+    for name, s in a.sensors.items():
+        for k in [*s.outputs, "valid"]:
+            assert np.array_equal(s.read(k), b.sensors[name].read(k), equal_nan=True), (name, k)
+    for k, v in a.attr.numpy().items():
+        assert np.array_equal(v, b.attr.numpy()[k], equal_nan=True), k
+    assert np.array_equal(a.fields["resource"].data.numpy(), b.fields["resource"].data.numpy())
+
+
+@needs_graph
+def test_graph_kept_while_running_skills_change():
+    rng = np.random.default_rng(0)
+    w = World(WorldConfig(half_size=6.0, seed=0, device="cpu"), AgentSpec(pos=rng.uniform(-5, 5, (20, 2))))
+    w.set_skill(slice(None), Skill.NAVIGATE)
+    w.step(20)
+    w.set_skill(np.arange(5), Skill.FLOCK)
+    w.step(20)
+    g = w._graph
+    for s in (Skill.NAVIGATE, Skill.FLOCK, Skill.NAVIGATE, Skill.FLOCK):  # skills launched before: no new capture
+        w.set_skill(np.arange(3), s)
+        w.step(20)
+        assert w._graph is g
+
+
+def test_validate_call_index_follows_the_registry():
+    from murmind.skillkit import SkillError
+
+    class Ctx:
+        refs, visible, max_speed, half_size, defaults = {}, set(), 1.0, 10.0, {}
+
+    sid, _ = skillkit.validate_call("explore", {}, Ctx())
+    assert sid == skillkit.get("explore").runs.id
+    with pytest.raises(SkillError, match="unknown skill 'explore'; available: stop"):
+        skillkit.validate_call("explore", {}, Ctx(), names=["stop"])
+    skillkit.preset("idx_probe", "explore", {}, tool="idx_probe_tool")
+    sid, _ = skillkit.validate_call("idx_probe_tool", {}, Ctx(), names=["idx_probe"])
+    assert sid == skillkit.get("explore").runs.id
+    skillkit.unregister("idx_probe")
+    with pytest.raises(SkillError):
+        skillkit.validate_call("idx_probe_tool", {}, Ctx())
+
+
+LIB = {"skills": [{"name": "fl_loop", "kind": "composite", "description": "forage again and again",
+                   "definition": {"params": {}, "loop": {"max_time": 20.0}, "steps": [
+                       {"skill": "search_step", "args": {}, "unless": ["seed_in_sight"],
+                        "alts": [{"skill": "grab", "args": {}, "when": ["seed_in_sight"]}], "repeat": "inf",
+                        "until": ["carrying"], "on_fail": "next"},
+                       {"skill": "carry_step", "args": {"tolerance": 1.0}, "repeat": "inf",
+                        "until": ["at_home(tolerance=1.0)"], "on_fail": "next"},
+                       {"skill": "release", "args": {}}]}}],
+       "library": ["fl_loop"]}
+
+
+@needs_graph
+@pytest.mark.slow
+def test_continuous_graph_matches_eager(tmp_path):
+    """skill_evolution/continuous.py (primitive controller, a looped skill in every library, births and deaths): graphs
+    on and off write the same records, decision logs included."""
+    (tmp_path / "lib.json").write_text(json.dumps(LIB))
+    files = ["generations.jsonl", "deliveries.jsonl", "births.jsonl", "skills.jsonl"] + \
+        [f"decisions_w{k:05d}.jsonl.gz" for k in range(3)]
+    args = ["--controller", "primitive", "--n", "24", "--seeds", "200", "--half-size", "6", "--clusters", "3",
+            "--lifespan", "40", "--window", "20", "--hours", str(60.5 / 3600), "--library", str(tmp_path / "lib.json"),
+            "--p-summarize", "1", "--keep-logs", "1", "--checkpoint-every", "0", "--device", "cpu", "--out", "o"]
+    got = {}
+    for graph in (False, True):
+        d = tmp_path / str(graph)
+        d.mkdir()
+        code = (f"import sys; sys.path.insert(0, {str(EXAMPLES / 'skill_evolution')!r})\n"
+                f"from murmind.bench.foraging import Foraging; Foraging.defaults['cuda_graph'] = {graph}\n"
+                f"import continuous; continuous.main({args!r})\n")
+        run_python(["-c", code], d)
+        out = {}
+        for f in files:
+            p = d / "o" / f
+            if f.endswith(".gz"):
+                import gzip
+
+                out[f] = json_lines(gzip.open(p, "rt").read(), {"wall_t0", "wall_t1", "speed"})
+            else:
+                out[f] = json_lines(p.read_text(), {"wall_t0", "wall_t1", "speed"})
+        got[graph] = out
+    assert got[True]["deliveries.jsonl"], "nothing delivered: the check would be weak"
+    for f in files:
+        assert got[False][f] == got[True][f], f"{f}: graphs changed the run"

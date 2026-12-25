@@ -4,8 +4,10 @@ All agent properties are stored per agent (structure of arrays on the GPU), so a
 swarm is just the special case where every agent has the same values.
 
 Rates: physics runs every tick; sensing and skills run every `physics_hz // skill_hz` ticks.
-On CUDA devices one such skill period (sensing, skills and its physics ticks) is captured once
-as a CUDA graph and replayed, which gives the same results with far fewer kernel launches.
+One such skill period (sensing, skills and its physics ticks) is captured once as a graph and
+replayed (a CUDA graph on CUDA devices, a Warp CPU graph on the CPU where Warp supports it), which
+gives the same results with far fewer kernel launches. Between two host interventions (a call of
+step(), an observer acting) the captured period is replayed without rebuilding its operations.
 
 The core holds what every agent has (position, velocity, heading, alive, body) and the physics.
 Everything else is added: per-agent attributes (`add_attribute`, murmind.attributes), fields over
@@ -16,6 +18,7 @@ Environment are fields too ("nav_direction", "nav_distance", "obstacle_repulsion
 
 from __future__ import annotations
 
+import importlib.util
 import warnings
 from dataclasses import dataclass, field
 
@@ -45,7 +48,7 @@ class WorldConfig:
     seed: int = 0
     device: str = "cuda:0"
     ecology: EcologyConfig | None = None  # energy and resources; None: agents never run out
-    cuda_graph: bool = True  # on CUDA devices, replay each skill period as one CUDA graph (same results, fewer launches)
+    cuda_graph: bool = True  # replay each skill period as one captured graph (CUDA, or a Warp CPU graph; same results)
 
 
 @dataclass
@@ -308,9 +311,8 @@ def _key(x, out: list) -> None:
         out.append(x.ptr)
     elif isinstance(x, (int, float)):
         out.append(x)
-    elif hasattr(x, "_cls") and hasattr(x._cls, "vars"):  # a Warp struct (e.g. a FieldView): its members
-        for name in x._cls.vars:
-            _key(getattr(x, name), out)
+    elif hasattr(x, "_cls") and hasattr(x._cls, "vars"):  # a Warp struct (e.g. a FieldView): the bytes a launch packs
+        out.append(bytes(x.__ctype__()))
     else:
         out.append(id(x))
 
@@ -322,6 +324,17 @@ def _ops_key(ops: list) -> tuple:
         for x in (op if isinstance(op[0], Grid) else (op[0], op[1], *op[2])):
             _key(x, out)
     return tuple(out)
+
+
+def _can_capture(device) -> bool:
+    """Whether Warp can capture and replay graphs on this device (CUDA; the CPU from Warp's API capture on)."""
+    dev = wp.get_device(device)
+    if dev.is_cuda:
+        return True
+    try:
+        return importlib.util.find_spec("warp._src.apic.capture") is not None
+    except ModuleNotFoundError:
+        return False
 
 
 class World:
@@ -403,9 +416,11 @@ class World:
         self._tick_zero = wp.zeros(1, dtype=int, device=d)
         self._tick_dev = wp.zeros(1, dtype=int, device=d)  # current tick on the device, for captured graphs
         self._tick_dev_value = None
-        self._graph_on = cfg.cuda_graph and wp.get_device(d).is_cuda
+        self._graph_on = cfg.cuda_graph and _can_capture(d)
         self._graph = None
         self._graph_key = None
+        self._graph_ok = False  # the captured graph matches the operations: no host code ran since they were checked
+        self._skill_set: set = set()  # with graphs: every skill run so far (a kernel for a skill nobody runs is a no-op)
         self.sensors: dict = {}  # name -> murmind.sensors.Sensor
         self._contact_acc = wp.zeros(1, dtype=float, device=d)  # set by a contact sensor
         self._contact_sectors = 0
@@ -605,21 +620,36 @@ class World:
         return ops
 
     def _skill_ops(self, seed: int, tick: wp.array) -> list:
-        """One kernel per skill in use; each acts only on the agents running it (see skillkit)."""
+        """One kernel per skill in use; each acts only on the agents running it (see skillkit).
+
+        With graphs, the kernels of every skill launched so far run too (sorted by id, as skills_in_use is): a skill
+        kernel that nobody runs changes nothing, and the captured graph is not redone each time the set of running
+        skills changes."""
         c = self.cfg
         ctx = skillkit.SkillContext()
         ctx.pos, ctx.vel, ctx.heading = self.pos, self.vel, self.heading
         ctx.nbr, ctx.nbr_dist, ctx.nbr_count, ctx.capacity = self.nbr, self.nbr_dist, self.nbr_count, c.neighbor_capacity
         ctx.half_size, ctx.seed, ctx.tick, ctx.dt = c.half_size, seed, tick, 1.0 / c.skill_hz
+        used = self.skills_in_use
+        sids = sorted(self._skill_set.union(used)) if self._graph_on else used
         ops = []
-        for sid in self.skills_in_use:
-            spec = skillkit.get(sid)
-            k = skillkit.kernel(spec)
+        for sid in sids:
+            try:
+                spec = skillkit.get(sid)
+                k = skillkit.kernel(spec)
+                inputs = skillkit.bind_inputs(spec, self)
+            except Exception:  # noqa: BLE001
+                if sid in used:
+                    raise
+                self._skill_set.discard(sid)  # no longer launchable (e.g. unregistered); nobody runs it
+                continue
             if k not in self._loaded:  # compile before a graph capture
                 wp.load_module(k.module, device=c.device)
                 self._loaded.add(k)
             ops.append((k, self.n, [ctx, sid, self.skill, self.alive, self.params, self.turn_rate, self.v_des, self.status,
-                                    self.heading_next, *skillkit.bind_inputs(spec, self)]))
+                                    self.heading_next, *inputs]))
+        if self._graph_on:
+            self._skill_set.update(used)
         return ops
 
     def _physics_ops(self) -> list:
@@ -648,10 +678,12 @@ class World:
 
     def step(self, n_ticks: int = 1) -> None:
         end = self.tick + n_ticks
+        self._graph_ok = False  # host code ran since the last step
         while self.tick < end:
             if self.tick + self.ticks_per_skill <= end and self._graph_fits():
                 self._launch_period()
                 continue
+            self._graph_ok = False
             if self.tick % self.ticks_per_skill == 0:
                 self._sense_and_act()
             self._physics()
@@ -673,11 +705,13 @@ class World:
 
     def _launch_period(self) -> None:
         k = self.ticks_per_skill
-        sense, phys = self._sense_ops(True), self._physics_ops()
-        key = _ops_key(sense + phys)
-        if self._graph is None or key != self._graph_key:
-            if not self._capture(sense, phys, key):
-                return  # graphs turned off; the caller's loop goes on tick by tick
+        if not self._graph_ok:  # host code ran: the operations may have changed (arrays, skills, extensions)
+            sense, phys = self._sense_ops(True), self._physics_ops()
+            key = _ops_key(sense + phys)
+            if self._graph is None or key != self._graph_key:
+                if not self._capture(sense, phys, key):
+                    return  # graphs turned off; the caller's loop goes on tick by tick
+            self._graph_ok = True
         if self._tick_dev_value != self.tick:
             self._tick_dev.assign(np.array([self.tick], np.int32))
         self.last_sense_tick = self.tick
@@ -686,6 +720,7 @@ class World:
         self._tick_dev_value = self.tick
         for o in self._observers:
             if self.tick % o.every == 0:
+                self._graph_ok = False  # an observer may change what the next period runs
                 o.on_tick(self)
 
     def _capture(self, sense: list, phys: list, key: tuple) -> bool:
@@ -694,7 +729,8 @@ class World:
             with wp.ScopedCapture(device=self.cfg.device) as cap:
                 self._run(sense + phys * self.ticks_per_skill + [(advance_tick, 1, [self._tick_dev, self.ticks_per_skill])])
         except Exception as e:  # noqa: BLE001
-            warnings.warn(f"CUDA graph capture failed, stepping without graphs: {e}")
+            if wp.get_device(self.cfg.device).is_cuda:
+                warnings.warn(f"CUDA graph capture failed, stepping without graphs: {e}")
             self._graph_on = False
             return False
         self._graph, self._graph_key = cap.graph, key

@@ -465,13 +465,14 @@ class Runner:
         s = skillkit.get(o["skill"])
         call = _Step(s.tool or s.name, args, None, "wake")
         call.block = f.i
+        refs = self.refs_of(a)
         try:
-            self.cog._validate(a, call, self.refs_of(a))
+            checked = self.cog._validate(a, call, refs)
         except SkillError as e:
             return self._invalid(a, str(e))
         self.leaf[a] = (call, f.gene.name, f.i)
         self.stats["leaves"] += 1
-        self.cog._apply_call(a, call, self.refs_of(a))
+        self.cog._apply_call(a, call, refs, checked)
 
     def refs_of(self, a: int) -> dict:
         return self.cog.refs.get(a, {})
