@@ -360,13 +360,18 @@ class ModelController:
         return PendingDecision(ticket, self.parse)
 
 
-def default_prompt(agent_id: int, event: Event, obs: Observation, system: str = "") -> str:
-    """A compact JSON prompt: system text, the offered playbooks (if any; ahead of what changes), the waking event,
-    the local observation and the text of playbooks the agent asked to read (if any)."""
+def default_prompt(agent_id: int, event: Event, obs: Observation, system: str = "", stable_first: bool = True) -> str:
+    """A compact JSON prompt, the parts that change least first so that a server's prefix cache reuses them: system
+    text, the offered playbooks, the offered skills (the agent's library), then the waking event, the local
+    observation and the text of playbooks the agent asked to read. stable_first=False keeps the offered skills inside
+    the observation."""
     d = {"system": system}
     if getattr(obs, "playbooks", None):
         d["playbooks"] = obs.playbooks
-    d.update(event=event.to_dict(), observation=obs.to_dict())
+    o = obs.to_dict()
+    if stable_first and "skills" in o:
+        d["skills"] = o.pop("skills")
+    d.update(event=event.to_dict(), observation=o)
     if getattr(obs, "playbook_text", None):
         d["playbook_text"] = obs.playbook_text
     return json.dumps(d, separators=(",", ":"))

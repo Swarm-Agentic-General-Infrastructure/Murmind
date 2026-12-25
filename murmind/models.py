@@ -109,13 +109,15 @@ def render_playbooks(playbooks: list[dict] | None, text: dict | None = None) -> 
 
 
 class JsonFormatter:
-    """The observation as one compact JSON object (same text as inference.default_prompt)."""
+    """The observation as one compact JSON object (same text as inference.default_prompt): system, playbooks and the
+    offered skills ahead of the event and the observation (stable_first=False: the skills inside the observation)."""
 
-    def __init__(self, system: str = ""):
+    def __init__(self, system: str = "", stable_first: bool = True):
         self.system = system
+        self.stable_first = stable_first
 
     def __call__(self, agent_id: int, event: Event, obs: Observation) -> str:
-        return default_prompt(agent_id, event, obs, self.system)
+        return default_prompt(agent_id, event, obs, self.system, self.stable_first)
 
 
 class TextFormatter:

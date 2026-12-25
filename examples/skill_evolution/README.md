@@ -82,7 +82,7 @@ The run is not paced to wall time. A model answer lands after a declared latency
 
 ## Model input
 
-The system message is the same for every robot and decision: the task, the answer format and the base skills. The user message starts with the robot's own learned skills (base skills first, then its own, in registration order), so robots with the same library share it, and ends with the observation. A server with prefix caching (vLLM) reuses the shared part. `foragers.py` holds the prompt, the formatter, the controller and a mock model that reads the same text and calls the longest offered learned skill that starts with the skill it would call anyway.
+The system message is the same for every robot and decision: the task, the answer format and the base skills. The user message starts with the robot's own learned skills (base skills first, then its own, in registration order), so robots with the same library share it, and ends with the observation. A server with prefix caching (vLLM) reuses the shared part; the speed records give its hit rate. murmind's own JSON prompt (`inference.default_prompt`, `models.JsonFormatter`) has the same order: system, playbooks, the offered skills, then the event and the observation (`stable_first=False` keeps the skills inside the observation). The wall latency of an answer grows with its output tokens: answers are JSON constrained by a schema (vLLM guided decoding), Qwen3's thinking is off unless `--thinking`, and `--max-tokens` caps the answer. `foragers.py` holds the prompt, the formatter, the controller and a mock model that reads the same text and calls the longest offered learned skill that starts with the skill it would call anyway.
 
 ## Usage
 

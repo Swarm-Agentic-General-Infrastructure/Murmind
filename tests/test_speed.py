@@ -214,3 +214,19 @@ def test_worlds_and_timeline_with_the_mock_model(tmp_path, monkeypatch):
     assert len(grp) == 3 and grp[0]["sim_start"] == 60.0 and min(x["wall_start"] for x in grp) >= \
         max(x["wall_end"] for x in tl["windows"] if x["stage"] == "individual")
     assert [j["robot"] for j in tl["joins"]] == [1, 2] and [j["sim"] for j in tl["joins"]] == [90.0, 120.0]
+
+
+def test_prompt_puts_the_library_ahead_of_the_observation():
+    from murmind.agents import Event, EventKind, Observation
+    from murmind.inference import default_prompt
+
+    def obs(t, x):
+        return Observation(time=t, type=0, position=(x, 0.0), heading=(1.0, 0.0), speed=0.0, skill="stop",
+                           skill_status="done", neighbors=[], inbox=[], memory={}, skills=["stop", "my_long_skill"])
+
+    a = default_prompt(0, Event(EventKind.HEARTBEAT, 1.0), obs(1.0, 2.0), "S")
+    b = default_prompt(1, Event(EventKind.HEARTBEAT, 7.0), obs(7.0, 3.0), "S")
+    shared = len(next((i for i, (x, y) in enumerate(zip(a, b)) if x != y), min(len(a), len(b))) * "x")
+    assert a.index('"skills"') < a.index('"event"') and shared > a.index('"event"')  # system and library shared
+    c = default_prompt(0, Event(EventKind.HEARTBEAT, 1.0), obs(1.0, 2.0), "S", stable_first=False)
+    assert c.index('"skills"') > c.index('"observation"')

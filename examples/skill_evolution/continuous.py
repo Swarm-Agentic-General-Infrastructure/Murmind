@@ -288,6 +288,10 @@ def main(argv=None) -> None:
     ap.add_argument("--routing", choices=["least_busy", "sticky"], default="least_busy",
                     help="sticky: each robot's requests go to the same server, which keeps its prompt prefix cached")
     ap.add_argument("--heartbeat", type=float, default=60.0)
+    ap.add_argument("--max-tokens", type=int, default=None,
+                    help="most output tokens per answer (default foragers.CONFIG's 160); fewer cut the wall latency")
+    ap.add_argument("--thinking", action="store_true",
+                    help="let the model think before it answers (Qwen3 chat template); off by default for short answers")
     ap.add_argument("--server-rps", type=float, default=None,
                     help="measured requests per second one server answers (murmind loadtest), for the speed numbers' "
                          "robots_per_server_realtime (default: the observed rate, a lower bound)")
@@ -414,7 +418,7 @@ def main(argv=None) -> None:
         p["sense_range"] = a.sense_range
     if a.urls:
         backend = Gateway(a.urls, a.model, max_concurrency=a.max_concurrency, latency=lat, routing=a.routing,
-                          extra_body={"chat_template_kwargs": {"enable_thinking": False}})
+                          extra_body={"chat_template_kwargs": {"enable_thinking": bool(a.thinking)}})
     else:
         from skill_evolution import nest_radius
 
@@ -458,6 +462,8 @@ def main(argv=None) -> None:
                            pace=False, message_cooldown=a.message_cooldown, social=a.social, neighbor_range=a.neighbor_range)
     if a.alone:
         foragers.CONFIG["alone"] = True
+    if a.max_tokens is not None:
+        foragers.CONFIG["max_tokens"] = a.max_tokens
     scene = build_scene(p, a.seed, a.device)
     w = scene.world
     if stage is not None and stage["present"] < a.n:  # the newcomers' slots stay empty until they join
