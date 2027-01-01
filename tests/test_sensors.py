@@ -245,6 +245,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
         pass
 
 
+class Server(http.server.ThreadingHTTPServer):
+    request_queue_size = 256  # the gateway opens many connections at once: a short backlog drops some on slow machines
+
+
 def _png_size(url):
     from PIL import Image
 
@@ -255,7 +259,7 @@ def _png_size(url):
 def test_vlm_remote_gateway_gets_images():
     pytest.importorskip("PIL")
     SEEN.clear()
-    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    srv = Server(("127.0.0.1", 0), Handler)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     url = f"http://127.0.0.1:{srv.server_address[1]}/v1"
     w = world(n=30)
@@ -273,6 +277,8 @@ def test_vlm_remote_gateway_gets_images():
     cog.close()
     srv.shutdown()
     gw.close()
+    # A failed request becomes an invalid decision that wakes the agent again, so it renders once more.
+    assert gw.stats.http_errors == 0, gw.stats.http_errors
     with_img = [s for s in SEEN if s["n_images"]]
     assert len(SEEN) > 20 and with_img and len(SEEN) > len(with_img), (len(SEEN), len(with_img))
     assert all(s["size"] == (32, 24) and s["first"].startswith("data:image/png;base64,") for s in with_img)
