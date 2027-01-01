@@ -40,12 +40,11 @@ pip install murmind
 pip install "murmind[yaml,viz]"   # extras: yaml (scenario files), viz (videos, Rerun), rerun, usd, rl (PyTorch), all
 ```
 
-From source:
+The example scripts, scenario files and tests are in this repository:
 
 ```bash
 git clone https://github.com/Swarm-Agentic-General-Infrastructure/Murmind.git
 cd Murmind
-pip install -e ".[yaml,viz]"
 ```
 
 ## Quick start
@@ -99,8 +98,10 @@ The [documentation](https://swarm-agentic-general-infrastructure.github.io/Murmi
 
 ## Running the tests
 
+In the repository:
+
 ```bash
-pip install -e ".[test]"
+pip install "murmind[test]"
 pytest              # fast tests on the CPU
 pytest -m slow      # checkpoint round trips and reproducibility of the examples
 pytest -m gpu       # tests that need CUDA

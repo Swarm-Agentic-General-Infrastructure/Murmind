@@ -1,6 +1,6 @@
 # Visualization
 
-The simulator never renders: it records (`Recorder`, a `.mrec` file) and runs headless at full speed. `murmind.viz` turns a recording into a top-down video, GIF or image, or opens it in the Rerun desktop viewer to scrub through time and click on agents. It is optional, `pip install murmind[viz]` (Pillow, SciPy and rerun-sdk; ffmpeg for MP4 and GIF). For photoreal renders, export to OpenUSD (`python -m murmind.export run.mrec --usd run.usd`) and render in Isaac Sim.
+The simulator never renders: it records (`Recorder`, a `.mrec` file) and runs headless at full speed. `murmind.viz` turns a recording into a top-down video, GIF or image, or opens it in the Rerun desktop viewer to scrub through time and click on agents. It is optional, `pip install "murmind[viz]"` (Pillow, SciPy and rerun-sdk; ffmpeg for MP4 and GIF). For photoreal renders, export to OpenUSD (`python -m murmind.export run.mrec --usd run.usd`) and render in Isaac Sim.
 
 ![viz](figures/viz.png)
 
