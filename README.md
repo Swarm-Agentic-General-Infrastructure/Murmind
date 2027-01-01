@@ -1,9 +1,9 @@
 # Murmind
 
 <p align="center">
-  <img src="assets/flocking.gif" width="32%" alt="flocking">
-  <img src="assets/informed_flock.gif" width="32%" alt="informed flock">
-  <img src="assets/warehouse.gif" width="32%" alt="warehouse">
+  <img src="https://raw.githubusercontent.com/Swarm-Agentic-General-Infrastructure/Murmind/main/assets/flocking.gif" width="32%" alt="flocking">
+  <img src="https://raw.githubusercontent.com/Swarm-Agentic-General-Infrastructure/Murmind/main/assets/informed_flock.gif" width="32%" alt="informed flock">
+  <img src="https://raw.githubusercontent.com/Swarm-Agentic-General-Infrastructure/Murmind/main/assets/warehouse.gif" width="32%" alt="warehouse">
 </p>
 
 *Left to right: 10,000 robots flocking at 17x real time on one GPU. Robots that know the goal (orange) lead the swarm there. News of a blocked aisle passes from robot to robot.*
@@ -110,7 +110,7 @@ pytest -m gpu       # tests that need CUDA
 
 Murmind is open source. We want it to be a shared platform for research on swarm robotics, collective behavior and embodied intelligence, and we welcome researchers to use it, build on it and help shape it.
 
-Murmind is released under the [Apache License 2.0](LICENSE).
+Murmind is released under the [Apache License 2.0](https://github.com/Swarm-Agentic-General-Infrastructure/Murmind/blob/main/LICENSE).
 
 ## Citation
 

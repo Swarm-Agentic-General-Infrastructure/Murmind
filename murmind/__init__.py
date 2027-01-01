@@ -8,7 +8,7 @@ _EXPORTS = {"AgentSpec": "world", "World": "world", "WorldConfig": "world", "Ski
             "Param": "skillkit", "SkillContext": "skillkit"}
 
 __all__ = sorted(_EXPORTS)
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 
 def __getattr__(name):
