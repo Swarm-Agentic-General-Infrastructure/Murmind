@@ -1,9 +1,9 @@
 # Murmind
 
 <p align="center">
-  <img src="https://swarm-agentic-general-infrastructure.github.io/Murmind-website/media/flocking.gif" width="32%" alt="flocking">
-  <img src="https://swarm-agentic-general-infrastructure.github.io/Murmind-website/media/informed_flock.gif" width="32%" alt="informed flock">
-  <img src="https://swarm-agentic-general-infrastructure.github.io/Murmind-website/media/warehouse.gif" width="32%" alt="warehouse">
+  <img src="assets/flocking.gif" width="32%" alt="flocking">
+  <img src="assets/informed_flock.gif" width="32%" alt="informed flock">
+  <img src="assets/warehouse.gif" width="32%" alt="warehouse">
 </p>
 
 *Left to right: 10,000 robots flocking at 17x real time on one GPU. Robots that know the goal (orange) lead the swarm there. News of a blocked aisle passes from robot to robot.*
